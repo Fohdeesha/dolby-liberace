@@ -16,10 +16,16 @@ def main(argv=None):
     if not argv or argv[0] == "gui":
         try:
             from .ui.gui import main as gui_main
+            return gui_main()
         except ImportError as e:
-            print("the window cannot open (%s). Try 'dolby-liberator --help'." % e)
-            return 2
-        return gui_main()
+            print("the window cannot open: this build has no tkinter (%s)." % e)
+        except Exception as e:
+            # Running it over ssh with no display is the ordinary way to meet
+            # this, and a Python traceback is not an answer to it.
+            print("the window cannot open: %s" % e)
+            print("if there is no display here, the command line does the same job.")
+        print("try: dolby-liberator --help")
+        return 2
     from .ui.cliapp import main as cli_main
     return cli_main(argv)
 

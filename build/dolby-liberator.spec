@@ -31,10 +31,7 @@ RUNTIME_TMPDIR = ("%LOCALAPPDATA%\\dolby-liberator\\run"
 BLOBS = os.path.join(root, "liberator", "blobs")
 
 # The hub-side scripts, the two static Linux binaries and the microcode go in
-# every build - they are used on the hub, not here. UEFIExtract and UEFIReplace
-# are the exception: only Windows builds of them exist in this tree, so a Linux
-# build leaves them out rather than carrying 6 MB it cannot run, and full mode
-# says so plainly.
+# every build - they are used on the hub, not here.
 #
 # Every blob named here is also pinned by sha256 in engine/blobs.py. A file
 # listed there but missing from this list is not an error at build time and was
@@ -49,8 +46,16 @@ datas = [
 for src, _dest in datas:
     if not os.path.exists(src):
         raise SystemExit("this build is missing %s" % src)
-if sys.platform.startswith("win") and os.path.isdir(os.path.join(BLOBS, "uefitool")):
-    datas.append((os.path.join(BLOBS, "uefitool"), "liberator/blobs/uefitool"))
+# UEFIExtract and UEFIReplace, one pair per platform. Windows uses LongSoft's
+# published binaries; Linux uses a pair built from source, because LongSoft
+# publish no Linux UEFIReplace - it lives only on the `old_engine` branch. Both
+# are statically linked on Linux, so there is nothing to install and nothing to
+# put on the loader's path.
+_uefitool = "uefitool" if sys.platform.startswith("win") else "uefitool-linux"
+if os.path.isdir(os.path.join(BLOBS, _uefitool)):
+    datas.append((os.path.join(BLOBS, _uefitool), "liberator/blobs/" + _uefitool))
+else:
+    raise SystemExit("this build is missing %s" % os.path.join(BLOBS, _uefitool))
 
 a = Analysis(
     [os.path.join(root, "dolby-liberator.py")],

@@ -23,9 +23,11 @@ It saves the unit's own 16 MB BIOS next to the program before writing anything,
 and reads every byte back off the chip afterwards. It doesn't touch the ME, the
 flash descriptor, the GbE region, the eMMC or the TPM.
 
-**The Linux build does all of that except the module rebuild.** That needs
-UEFIReplace and LongSoft don't ship a Linux build of it. Everything that unlocks
-the unit is in both.
+Windows and Linux do exactly the same thing. LongSoft don't ship a Linux
+UEFIReplace, so this builds one from their `old_engine` source and links it
+statically - same version as the Windows one, and the rebuilt firmware comes out
+byte for byte identical on both, which the tests check against known-good
+images.
 
 ## Commands
 
@@ -97,6 +99,10 @@ because the old one can't be read back. Use `--password` if you know it.
 
 PyInstaller, one file each. Builds go in `C:\work\` or `/tmp`, never the user
 profile.
+
+`build/build-uefitool-linux.sh` rebuilds the two UEFITool binaries that ship in
+`liberator/blobs/uefitool-linux/`, if you ever want to check them yourself. You
+don't need it to build the tool - they're already in the tree.
 
 ## Tests
 

@@ -216,30 +216,70 @@ def module_patches():
     ]
 
 
+WINDOWS = sys.platform.startswith("win")
+
+
+def tools_dir():
+    """Where this platform's UEFITool binaries live.
+
+    They are kept apart rather than in one folder because they are different
+    builds of different things: Windows uses LongSoft's published pair, and
+    Linux uses a UEFIExtract built from the A76 source plus a UEFIReplace built
+    from `old_engine`, which is the only branch that still has it. Both come
+    from the same 0.28.0 source as the Windows one, and both produce the same
+    bytes - checked against a known-good image rather than assumed.
+    """
+    return blobs.path("uefitool" if WINDOWS else "uefitool-linux")
+
+
+def _tool_name(name):
+    return name + (".exe" if WINDOWS else "")
+
+
+def tool_env():
+    """The environment UEFITool's binaries run in.
+
+    A Linux UEFIReplace linked against a shared Qt carries its libraries in a
+    `lib/` folder beside it; they go on the loader's path for the few seconds it
+    runs, and nowhere else. A static one has no such folder and this does
+    nothing.
+    """
+    env = dict(os.environ)
+    libs = os.path.join(tools_dir(), "lib")
+    if not WINDOWS and os.path.isdir(libs):
+        was = env.get("LD_LIBRARY_PATH")
+        env["LD_LIBRARY_PATH"] = libs + ((os.pathsep + was) if was else "")
+    return env
+
+
 def full_mode_available(tools=None):
     """Can full mode run here? It needs UEFIExtract and UEFIReplace."""
     for name in ("UEFIExtract", "UEFIReplace"):
-        exe = name + (".exe" if sys.platform.startswith("win") else "")
-        if not os.path.exists(os.path.join(tools or blobs.path("uefitool"), exe)):
+        if not os.path.exists(os.path.join(tools or tools_dir(), _tool_name(name))):
             return False
     return True
 
 
 def _tool(tools, name):
     """UEFITool's binary for this platform, checked before it is used."""
-    exe = name + (".exe" if sys.platform.startswith("win") else "")
-    p = os.path.join(tools or blobs.path("uefitool"), exe)
+    exe = _tool_name(name)
+    p = os.path.join(tools or tools_dir(), exe)
     if not os.path.exists(p):
         raise FixError(
             "full mode needs %s and this build does not have it at %s. nvram mode needs "
             "nothing extra." % (exe, p))
+    if not WINDOWS and not os.access(p, os.X_OK):
+        try:
+            os.chmod(p, 0o755)      # a bundle does not always keep the bit
+        except OSError:
+            pass
     return p
 
 
 def extract_body(tools, image, guid, work, tag):
     outdir = os.path.join(work, tag)
     r = subprocess.run([_tool(tools, "UEFIExtract"), image, guid, "-o", outdir, "-m", "body", "-t", "10"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=tool_env())
     p = os.path.join(outdir, "body.bin")
     if not os.path.exists(p):
         # say why, the way replace_body does: when this fails on somebody
@@ -252,7 +292,7 @@ def extract_body(tools, image, guid, work, tag):
 
 def replace_body(tools, image, guid, body_path, out):
     r = subprocess.run([_tool(tools, "UEFIReplace"), image, guid, "10", body_path, "-o", out],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=tool_env())
     if r.returncode != 0 or not os.path.exists(out):
         raise FixError(f"UEFIReplace failed for {guid}: {r.stdout} {r.stderr}")
 
