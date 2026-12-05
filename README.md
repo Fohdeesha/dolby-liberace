@@ -13,11 +13,11 @@ to check it. Press it again on a unit that's already done and it writes nothing.
 ## What it does
 
 - clears the setup password
-- turns Secure Boot off and invalidates the Platform Key, so it stays off
+- turns Secure Boot off
 - turns BIOS Lock off
 - rebuilds two firmware modules so none of that comes back when the coin cell dies
 - updates the CPU microcode, 0xC2 (2017) to 0xF0 (2021)
-- adds a one-shot USB-first boot entry
+- adds a one-shot USB-first boot entry so next boot is your OS installer usb key
 
 It saves the unit's own 16 MB BIOS next to the program before writing anything,
 and reads every byte back off the chip afterwards. It doesn't touch the ME, the
