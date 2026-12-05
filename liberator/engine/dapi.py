@@ -1,0 +1,397 @@
+"""The hub's own control channel, which asks for no credentials at all.
+
+The hub's web app talks to a Qt WebChannel. Its own JavaScript calls it
+`wss://localhost:12345`, but **it is bound to every interface**, there is no
+authentication of any kind, and the page has an explicit branch for being loaded
+from a non-local address. Measured on 2026-12-05: tcp/12345 (wss) and tcp/12347
+(ws) both answer from the network, and one `init` message returns **507 objects**
+- every configuration parameter as its own object, plus `device`,
+`configuration`, `authController`, `uiController`, `telephony` and the rest.
+
+What that gives, with nothing but network access:
+
+  * `configuration.rebootDevice()` - restarts the unit. This is the only
+    software cure for an epsh that has stopped serving shell sessions, which
+    otherwise needs somebody to unplug it. Verified: down in 8 s, back in 47 s.
+  * `configuration.getParameter` / `setParameter` - read or change any setting,
+    including `Authentication.Local.Admin`, which is returned as the same
+    reversible `openssl enc` blob the CLI stores and is marked changeable. So a
+    unit whose fleet changed its password does not need the DHCP and DNS
+    provisioning push at all.
+  * `uiController.restartNetwork` and `startProvisionDiscovery`, which are what
+    the provisioning route was reaching for by rebooting the unit.
+
+Protocol (QWebChannel): JSON over the socket. Message types are signal 1,
+propertyUpdate 2, init 3, idle 4, debug 5, invokeMethod 6, connectToSignal 7,
+disconnectFromSignal 8, setProperty 9, response 10.
+
+**Methods are always looked up by name.** `factoryResetDevice` sits at the index
+immediately after `rebootDevice` in the same object, so an index that moved
+between builds would be the difference between a restart and a wiped unit. Names
+on the refusal list below are never sent, whatever is asked for.
+"""
+import base64
+import json
+import os
+import re
+import socket
+import ssl
+import struct
+
+from . import log
+
+PORT_WSS = 12345
+PORT_WS = 12347
+
+INIT = 3
+INVOKE = 6
+SET_PROPERTY = 9
+RESPONSE = 10
+
+# never sent, whoever asks
+FORBIDDEN = frozenset((
+    "factoryReset", "factoryResetDevice", "factoryResetDeviceNextboot",
+    "resetParameter", "resetParameters", "deauthorize", "deleteLater",
+))
+
+
+class DapiError(Exception):
+    pass
+
+
+def available():
+    """Always. The client below is part of the tool, not a dependency."""
+    return True
+
+
+class _Socket:
+    """Just enough WebSocket to talk to this one server.
+
+    Written out rather than taken from a library so the control channel works in
+    every build with nothing extra to install. It handles what the hub actually
+    does and no more: one text channel, no extensions, no compression. The
+    pieces that are not optional are all here - client frames must be masked,
+    the init reply is about 188 KB so the 16-bit and 64-bit length forms and
+    continuation frames are all real, and the server pings.
+    """
+
+    TEXT, CONT, CLOSE, PING, PONG = 0x1, 0x0, 0x8, 0x9, 0xA
+
+    def __init__(self, host, port, tls, timeout):
+        self.timeout = timeout
+        raw = socket.create_connection((host, port), timeout=timeout)
+        if tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            try:
+                ctx.minimum_version = ssl.TLSVersion.TLSv1
+            except (AttributeError, ValueError):
+                pass
+            for suite in ("DEFAULT:@SECLEVEL=0", "ALL:@SECLEVEL=0", "DEFAULT"):
+                try:
+                    ctx.set_ciphers(suite)
+                    break
+                except ssl.SSLError:
+                    continue
+            raw = ctx.wrap_socket(raw, server_hostname=host)
+        self.sock = raw
+        self.sock.settimeout(timeout)
+        self._buf = b""
+        self._handshake(host, port)
+
+    def _handshake(self, host, port):
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = ("GET / HTTP/1.1\r\n"
+               "Host: %s:%d\r\n"
+               "Upgrade: websocket\r\n"
+               "Connection: Upgrade\r\n"
+               "Sec-WebSocket-Key: %s\r\n"
+               "Sec-WebSocket-Version: 13\r\n"
+               "\r\n" % (host, port, key))
+        self.sock.sendall(req.encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise DapiError("the control channel closed during the handshake")
+            head += chunk
+            if len(head) > 65536:
+                raise DapiError("the control channel sent no usable handshake")
+        head, _, rest = head.partition(b"\r\n\r\n")
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if "101" not in first:
+            raise DapiError("the control channel refused the upgrade: %s" % first)
+        self._buf = rest
+
+    def _read(self, n):
+        while len(self._buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise DapiError("the control channel closed")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _frame(self):
+        b0, b1 = self._read(2)
+        fin, opcode = b0 & 0x80, b0 & 0x0F
+        masked, length = b1 & 0x80, b1 & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", self._read(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", self._read(8))[0]
+        if length > 64 * 1024 * 1024:
+            raise DapiError("the control channel sent an implausible %d-byte frame" % length)
+        mask = self._read(4) if masked else None
+        payload = self._read(length) if length else b""
+        if mask:
+            payload = bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+        return bool(fin), opcode, payload
+
+    def send(self, text):
+        data = text.encode("utf-8")
+        mask = os.urandom(4)
+        body = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
+        n = len(data)
+        if n < 126:
+            head = struct.pack("!BB", 0x80 | self.TEXT, 0x80 | n)
+        elif n < (1 << 16):
+            head = struct.pack("!BBH", 0x80 | self.TEXT, 0x80 | 126, n)
+        else:
+            head = struct.pack("!BBQ", 0x80 | self.TEXT, 0x80 | 127, n)
+        self.sock.sendall(head + mask + body)
+
+    def recv(self):
+        """One complete text message, reassembling continuation frames."""
+        parts = []
+        while True:
+            fin, opcode, payload = self._frame()
+            if opcode == self.PING:
+                mask = os.urandom(4)
+                body = bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+                self.sock.sendall(struct.pack("!BB", 0x80 | self.PONG,
+                                              0x80 | len(payload)) + mask + body)
+                continue
+            if opcode == self.PONG:
+                continue
+            if opcode == self.CLOSE:
+                raise DapiError("the control channel hung up")
+            parts.append(payload)
+            if fin:
+                return b"".join(parts).decode("utf-8", "replace")
+
+    def settimeout(self, t):
+        self.sock.settimeout(t)
+
+    def close(self):
+        try:
+            self.sock.sendall(struct.pack("!BB", 0x80 | self.CLOSE, 0x80)
+                              + os.urandom(4))
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class Dapi:
+    """One connection to the hub's WebChannel. Use as a context manager."""
+
+    def __init__(self, host, port=PORT_WSS, timeout=25.0):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.ws = None
+        self._objects = None
+        self._next = 1
+
+    # ---- plumbing -------------------------------------------------------
+    def open(self):
+        tls = self.port == PORT_WSS
+        url = "%s://%s:%d" % ("wss" if tls else "ws", self.host, self.port)
+        try:
+            self.ws = _Socket(self.host, self.port, tls, self.timeout)
+        except DapiError:
+            raise
+        except (OSError, ssl.SSLError) as e:
+            raise DapiError("could not reach the hub's control channel at %s: %s"
+                            % (url, e))
+        log.debug("connected to %s" % url)
+        return self
+
+    def close(self):
+        if self.ws is not None:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+            self.ws = None
+
+    def __enter__(self):
+        return self.open()
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def _send(self, msg):
+        self._next += 1
+        msg = dict(msg, id=self._next)
+        self.ws.send(json.dumps(msg))
+        return self._next
+
+    def _recv(self, want_id, timeout=None):
+        """The response with this id, skipping signals and property updates."""
+        self.ws.settimeout(timeout or self.timeout)
+        for _ in range(200):
+            try:
+                raw = self.ws.recv()
+            except Exception as e:
+                raise DapiError("no reply from the control channel: %s" % e)
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            if msg.get("type") == RESPONSE and msg.get("id") == want_id:
+                return msg
+        raise DapiError("the control channel never answered message %d" % want_id)
+
+    # ---- the object model -----------------------------------------------
+    def objects(self, refresh=False):
+        if self._objects is None or refresh:
+            mid = self._send({"type": INIT})
+            self._objects = self._recv(mid).get("data") or {}
+            log.debug("the hub published %d objects" % len(self._objects))
+        return self._objects
+
+    def method_index(self, obj, name):
+        """The index of a method, by name, refusing anything on the list."""
+        if name in FORBIDDEN:
+            raise DapiError("%s is on this tool's refusal list and is never called" % name)
+        o = self.objects().get(obj)
+        if o is None:
+            raise DapiError("this hub has no %r object" % obj)
+        for m in o.get("methods") or []:
+            if isinstance(m, list) and len(m) >= 2 and m[0] == name:
+                return m[1]
+        raise DapiError("this hub's %s has no %s method" % (obj, name))
+
+    def call(self, obj, name, args=None):
+        idx = self.method_index(obj, name)
+        log.debug("calling %s.%s (index %d)" % (obj, name, idx))
+        mid = self._send({"type": INVOKE, "object": obj, "method": idx,
+                          "args": list(args or [])})
+        try:
+            return self._recv(mid, timeout=10).get("data")
+        except DapiError:
+            # a call that restarts the unit never answers, which is not an error
+            return None
+
+    # ---- parameters -----------------------------------------------------
+    @staticmethod
+    def object_for(parameter):
+        """`Authentication.Local.Admin` -> `AuthenticationLocalAdmin`.
+
+        The same mapping the page's own ConfigConstants does: the object name is
+        the parameter name with the dots taken out.
+        """
+        return parameter.replace(".", "")
+
+    def parameter(self, name):
+        """Everything the hub publishes about one setting, or None."""
+        o = self.objects().get(self.object_for(name))
+        if o is None:
+            return None
+        out = {}
+        for p in o.get("properties") or []:
+            if isinstance(p, list) and len(p) >= 4:
+                out[p[1]] = p[3]
+        return out
+
+    def value(self, name):
+        p = self.parameter(name)
+        return None if p is None else p.get("value")
+
+    def set_value(self, name, value):
+        """Change a setting. Returns what the hub said."""
+        return self.call("configuration", "setParameter", [name, value])
+
+    def changeable(self, name):
+        return bool(self.call("configuration", "isParameterChangeable", [name]))
+
+    # ---- what the tool actually wants -----------------------------------
+    INFO = (
+        ("serial", "Device.SerialNumber"),
+        ("model", "Device.Model"),
+        ("mac", "Device.MacAddress"),
+        ("user_agent", "Device.UserAgent"),
+        ("app_version", "Device.AppVersion"),
+        ("hostname", "Network.HostName"),
+        ("ip", "Network.IpAddress"),
+        ("devtools", "Device.PowerUser.DevToolsEnabled"),
+        ("uptime", "Device.SystemResource.SystemUptime"),
+        ("ssh", "Network.Services.SSHEnabled"),
+    )
+
+    def info(self):
+        """Everything worth knowing about the unit, with no credentials.
+
+        This is what makes the certificate optional: the serial the power user
+        key is computed from is right here, along with the software version that
+        otherwise needed the provisioning route or a CLI login.
+        """
+        out = {}
+        for key, param in self.INFO:
+            out[key] = self.value(param)
+        ua = out.get("user_agent") or ""
+        m = re.search(r"DolbyVoiceHub/(?P<ver>[\d.]+)", str(ua))
+        if m:
+            out["software"] = m.group("ver")
+        return out
+
+    def set_cli_password(self, password):
+        """Set `Authentication.Local.Admin`, the password epsh asks for.
+
+        This is the whole sealed-unit answer. A unit whose fleet changed its
+        password used to need a DHCP server, a DNS server, a fake provisioning
+        service and somebody to power-cycle the box to make it ask; it needs
+        none of that, because this parameter is writable by anyone who can reach
+        the unit. Verified on 2026-12-05: set to 1739, epsh then accepted 1739.
+
+        The hub stores it encrypted with its own device key, so the plaintext
+        that was there before cannot be read back or put back. Changing it is
+        therefore one-way, and the caller must say so out loud.
+        """
+        rc = self.call("configuration", "setParameter",
+                       ["Authentication.Local.Admin", password])
+        if rc not in (0, None):
+            raise DapiError("the hub refused the new CLI password (%s)" % _rc(rc))
+        return True
+
+    # ---- the one we came for --------------------------------------------
+    def reboot(self):
+        """Restart the unit. Nothing is authenticated, so nothing is needed."""
+        self.call("configuration", "rebootDevice")
+        return True
+
+
+RC = {0: "OK", -1: "no such parameter", -2: "not writable", -3: "invalid value"}
+
+
+def _rc(code):
+    return RC.get(code, "status %s" % (code,))
+
+
+def reachable(host, timeout=3.0):
+    """Is the control channel listening? Cheap enough to check before using."""
+    s = socket.socket()
+    s.settimeout(timeout)
+    try:
+        s.connect((host, PORT_WSS))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()

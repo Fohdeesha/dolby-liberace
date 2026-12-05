@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+
+# what the tool writes beside itself when it is run from this folder
+dolby-liberator-backups/
+dolby-liberator-*.log
+
+# build output
+dist/

@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Checks for the parts of the tool that need no hub.
+
+Each case here is something that was actually got wrong against the live unit
+first: the CLI's quoting, the wrapped command echo, the User-Agent form, the
+fix refusing on an already-fixed unit.
+
+usage: python -I tests/test_protocol.py [path-to-a-16MB-dump ...]
+"""
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import importlib.util  # noqa: E402
+
+from liberator.engine import blobs, control, identify as ident  # noqa: E402
+from liberator.engine import cli as epsh  # noqa: E402
+from liberator.engine import job, provision, pukey  # noqa: E402
+from liberator.engine import stage as flash  # noqa: E402
+
+
+def _hub_module(name):
+    """Import a hub-side script here, to check the wire formats it builds.
+
+    These run on the hub's Python 3.5 and ship as data rather than as part
+    of the package, so they are loaded by path.
+    """
+    path = blobs.path("hub", name)
+    spec = importlib.util.spec_from_file_location(name[:-3], path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+hub_smm = _hub_module("smm.py")
+
+FAILED = []
+
+
+def check(name, got, want):
+    if got == want:
+        print("  ok    %s" % name)
+    else:
+        print("  FAIL  %s\n          got  %r\n          want %r" % (name, got, want))
+        FAILED.append(name)
+
+
+def main(dumps):
+    print("power user key")
+    key, crc, X = pukey.build(2213)
+    # the key the live unit accepted: "Key is valid", expires 2038
+    check("serial 2213", pukey.fmt(key).upper(), "AE5D:3B1C:256D:F5E2")
+    check("scramble round-trips", pukey.scramble(key), X)
+    for devid in (1, 2213, 9999, 123456):
+        k, _, x = pukey.build(devid)
+        if pukey.scramble(k) != x:
+            FAILED.append("scramble %d" % devid)
+    print("  ok    scramble round-trips for 1, 2213, 9999, 123456")
+
+    print("serial parsing")
+    check("K0002213", ident.serial_id("K0002213"), 2213)
+    check("VPU9000-K0000001 tail", ident.serial_id("K0000001"), 1)
+    check("no letters", ident.serial_id("2213"), 2213)
+    check("nonsense", ident.serial_id("not-a-serial"), None)
+    check("empty", ident.serial_id(""), None)
+    check("certificate CN", ident.CN_RE.search(
+        "subject=C=US, O=Dolby Laboratories, CN=VPU9000-K0002213").groups(),
+        ("VPU9000", "K0002213"))
+    check("Dolby OUI", ident.is_dolby_mac("00:d0:46:0e:0e:7e"), True)
+    check("other OUI", ident.is_dolby_mac("00:11:22:33:44:55"), False)
+
+    print("CLI quoting (the hub refuses a bare inner quote, keeps a backslashed one)")
+    check("plain", epsh.quote_arg("a b"), '"a b"')
+    check("inner quote", epsh.quote_arg('exec /usr/bin/gui "$@"'),
+          '"exec /usr/bin/gui \\"$@\\""')
+
+    print("payload")
+    pay = control.payload("10.0.0.1", 8399)
+    for piece in ("--remote-debugging-port=9222", "--renderer-cmd-prefix=/bin/sh",
+                  "--browser-subprocess-path=" + control.FLAG_PATH,
+                  "http://10.0.0.1:8399/a", 'exec /usr/bin/gui "$@"'):
+        if piece not in pay:
+            FAILED.append("payload missing %s" % piece)
+    print("  ok    payload has every switch, the url and the exec")
+    check("payload has no newline", "\n" in pay, False)
+    check("no cdp port when asked", "--remote-debugging-port" in
+          control.payload("10.0.0.1", 8399, cdp_port=0), False)
+
+    print("reading the hub back")
+    # epsh breaks the echo of a long command wherever it likes, and the prompt
+    # can turn up inside it; the body must still come out clean
+    cmd = "devtools show-cmdline-switch"
+    wrapped = "devtools show-cmd\nline-switch\nCustom command line switches:\n--x=1\n"
+    check("wrapped echo stripped",
+          epsh.Session._strip_echo(epsh.Session, wrapped, cmd),
+          "Custom command line switches:\n--x=1\n")
+    check("switch value", job._switch_value("Custom command line switches:\n--x=1 --y=2"),
+          "--x=1 --y=2")
+    check("switch value, none set", job._switch_value("Custom command line switches:"), "")
+
+    print("provisioning identity")
+    seen = provision.Seen()
+    h = seen.note("1.2.3.4",
+                  "DolbyVoiceHub_SN:K0002213;MAC:00:d0:46:0e:0e:7e;"
+                  "VERSION:5.0.3.436;MODEL:VPU9000", "/dvcp-00d0460e0e7e.cfg")
+    check("serial from User-Agent", h.get("serial"), "K0002213")
+    check("version from User-Agent", h.get("software"), "5.0.3.436")
+    h2 = provision.Seen().note("1.2.3.5", "", "/dvcp-00d0460e0e7e.cfg")
+    check("mac from the request path", h2.get("mac"), "00:d0:46:0e:0e:7e")
+    h3 = provision.Seen().note("1.2.3.6", "curl/7.1", "/")
+    check("not a hub", h3.get("serial"), None)
+
+    print("SPI writer")
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dvhlib"))
+    hub_spi = _hub_module("spi.py")
+    # FGO is bit 16, FCYCLE is four bits at 17 (2 = write), FDBC is six bits at 24
+    check("write cycle word, 1 byte",
+          hub_spi.FGO | hub_spi.CYCLE_WRITE | ((1 - 1) << 24), 0x00050000)
+    check("write cycle word, 64 bytes",
+          hub_spi.FGO | hub_spi.CYCLE_WRITE | ((64 - 1) << 24), 0x3F050000)
+    check("read cycle word, 64 bytes",
+          hub_spi.FGO | hub_spi.CYCLE_READ | ((64 - 1) << 24), 0x3F010000)
+    check("status bits are the low word",
+          (hub_spi.FDONE | hub_spi.FCERR | hub_spi.AEL) < 0x10000, True)
+    check("FLOCKDN is bit 15", hub_spi.FLOCKDN, 1 << 15)
+    pf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_t.patch")
+    with open(pf, "w", newline="\n") as f:
+        f.write("# a comment\n\n0x0a013d3 0x01 0x00\n0xa020d7 0xd3 0x53   # trailing\n")
+    try:
+        check("patch file parsing", hub_spi.load_patch(pf),
+              [(0xA013D3, 1, 0), (0xA020D7, 0xD3, 0x53)])
+    finally:
+        os.unlink(pf)
+
+    print("DNS")
+    d = provision.Dns.__new__(provision.Dns)
+    d.advertise, d.http_port = "10.0.0.1", 80
+
+    def query(name, qtype):
+        q = b"\x12\x34" + b"\x01\x00" + b"\x00\x01\x00\x00\x00\x00\x00\x00"
+        return q + provision.Dns._encode(name) + struct.pack(">HH", qtype, 1)
+
+    a = d.answer(query("prov.dvh.local", 1))
+    check("A answer count", struct.unpack(">H", a[6:8])[0], 1)
+    check("A answer address", a[-4:], bytes([10, 0, 0, 1]))
+    srv = d.answer(query("_dcc._tcp.dvh.local", 33))
+    check("SRV answer count", struct.unpack(">H", srv[6:8])[0], 1)
+    check("SRV names our port", struct.pack(">H", 80) in srv, True)
+    aaaa = d.answer(query("prov.dvh.local", 28))
+    check("AAAA gets no bogus A record", struct.unpack(">H", aaaa[6:8])[0], 0)
+
+    print("DHCP: Dolby addresses only")
+    d = provision.Dhcp.__new__(provision.Dhcp)
+    d.advertise, d.pool, d.netmask = "10.0.0.1", "10.0.0.50", "255.255.255.0"
+    d.router, d.domain, d.http_port, d.lease = "10.0.0.1", "dvh.local", 80, 3600
+    d.oui, d.offered = provision.DOLBY_OUI, {}
+
+    def discover(mac):
+        pkt = bytearray(240)
+        pkt[0] = 1
+        pkt[28:34] = bytes(int(x, 16) for x in mac.split(":"))
+        pkt[236:240] = provision.Dhcp.MAGIC
+        pkt += bytes([53, 1, 1]) + b"\xff"
+        return bytes(pkt)
+
+    reply, mac = d.build(discover("00:d0:46:0e:0e:7e"))
+    check("answers a Dolby address", reply is not None, True)
+    check("offer carries our address", reply[20:24], bytes([10, 0, 0, 1]))
+    check("offer carries the lease address", reply[16:20], bytes([10, 0, 0, 50]))
+    check("offer names the domain", b"dvh.local" in reply, True)
+    other, _ = d.build(discover("00:11:22:33:44:55"))
+    check("ignores everything else", other, None)
+    check("ignores a non-DHCP packet", d.build(b"\0" * 240)[0], None)
+
+    for dump in dumps:
+        print("fix on %s" % os.path.basename(dump))
+        with open(dump, "rb") as f:
+            data = f.read()
+        img, patch, counts, log = flash.compute_patch(data)
+        check("every change clears bits only",
+              all(img[o] & ~old == 0 for o, old, new in patch), True)
+        check("every change is inside the BIOS region",
+              all(o >= 0xA00000 for o, _, _ in patch), True)
+        check("patch matches the image",
+              all(img[o] == new for o, _, new in patch), True)
+        print("  ..    %d bytes, sha256 %s" % (len(patch), flash.sha(bytes(img))[:16]))
+
+    print("SMM Communication ACPI table (the real 66 bytes off the hub)")
+    # the whole channel stayed silent until this was parsed properly: offset 52
+    # is a UINT16 DataOffset, not the SMI number, and the contents begin where
+    # it points. Reading the SMI number at 52 gave 0x36, which is just 54.
+    raw = bytes.fromhex(
+        "5545464942000000010e494e54454c2045444b3220202020020000002020202013000001"
+        "e2d88ec6c69dbd4c9d94db65acc5c33236000100000000c0fa8c00000000")
+    sw, ptr, d = hub_smm.parse_table(raw)
+    check("table length", len(raw), 66)
+    check("DataOffset", struct.unpack_from("<H", raw, 52)[0], 54)
+    check("SwSmiNumber is 1, not 0x36", sw, 1)
+    check("buffer pointer", ptr, 0x8CFAC000)
+
+    print("NVRAM SMM handler request layout")
+    # the handler reads the GUID at 0x08, attributes at 0x18, the name size at
+    # 0x20, the data size at 0x28, then the name and the data from 0x30
+    name, data = "Setup", b"\xaa\xbb\xcc"
+    wname = name.encode("utf-16-le") + b"\0\0"
+    p = (struct.pack("<Q", hub_smm.NV_SET_VARIABLE)
+         + hub_smm.guid_bytes(ident_guid := "EC87D643-EBA4-4BB5-A1E5-3F3E36B20DA9")
+         + struct.pack("<II", 3, 0)
+         + struct.pack("<QQ", len(wname), len(data)) + wname + data)
+    check("total size is 0x30 + name + data", len(p), 0x30 + len(wname) + len(data))
+    check("command at 0x00", struct.unpack_from("<Q", p, 0)[0], hub_smm.NV_SET_VARIABLE)
+    check("guid at 0x08", hub_smm.guid_text(p[8:24]), ident_guid)
+    check("attributes at 0x18", struct.unpack_from("<I", p, 0x18)[0], 3)
+    check("name size at 0x20", struct.unpack_from("<Q", p, 0x20)[0], 12)
+    check("data size at 0x28", struct.unpack_from("<Q", p, 0x28)[0], 3)
+    check("name at 0x30", p[0x30:0x30 + 12].decode("utf-16-le"), "Setup\0")
+    check("name ends in a NUL word", struct.unpack_from("<H", p, 0x30 + 12 - 2)[0], 0)
+    check("data follows the name", p[0x30 + 12:], data)
+    check("QueryVariableInfo is exactly 0x28",
+          len(struct.pack("<QIIQQQ", hub_smm.NV_QUERY_INFO, 7, 0, 0, 0, 0)), 0x28)
+    # a reply buffer that nobody touched must not read as EFI_SUCCESS
+    req, _ = hub_smm.var_request(hub_smm.F_GET_VARIABLE, "SecureBoot",
+                                 hub_smm.GLOBAL_VARIABLE_GUID, data_size=1)
+    check("an untouched reply is not SUCCESS",
+          struct.unpack_from("<Q", req, 8)[0] != 0, True)
+
+    print()
+    if FAILED:
+        print("%d FAILED: %s" % (len(FAILED), ", ".join(FAILED)))
+        return 1
+    print("all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

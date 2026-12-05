@@ -1,0 +1,1461 @@
+"""One unit, from an address on the network to a fixed BIOS. The one button.
+
+A resumable state machine. Every step records what it did in the unit's state
+file, every step is safe to run again, and nothing is rebooted until what was
+written has been read back and compared.
+
+Ported from the hand-driven tool's phases rather than rewritten: the order of
+operations here was worked out against real hardware and several parts of it are
+counter-intuitive. The comments that say why are kept with them.
+"""
+import contextlib
+import json
+import os
+import time
+import uuid
+
+from . import biosfix, blobs, cli, control, dapi, identify, log, pukey, stage, state
+
+CDP_PORT = 9222
+MICROCODE_BLOB = "ucode-06-4e-03.bin"
+GUI_BINARY = "/usr/bin/gui"
+
+HUB_LEFTOVERS = (
+    "/usr/dolby/data/flashrom", "/tmp/.dvh-agent", "/tmp/.dvh-agent.pid",
+    # markers the hand-driven work that came before this tool left behind
+    "/usr/dolby/data/ROOTED", "/usr/dolby/data/RECON", "/usr/dolby/data/FLASH_LOG",
+    "/usr/dolby/data/flash_read.bin", "/tmp/agent.sh", "/tmp/.flagent.pid",
+)
+
+
+class Options:
+    """Everything a run can be told. The defaults are what the button uses."""
+
+    def __init__(self, **kw):
+        # "auto" means the deepest fix this build can manage: full mode where
+        # the module rebuilder is present, nvram mode otherwise. There is no
+        # reason to make somebody choose - the deeper one is what stops the
+        # setup password coming back when the coin cell dies.
+        self.mode = "auto"
+        self.writer = "auto"
+        self.yes = False
+        self.confirm = None          # fn(question) -> bool; None means use `yes`
+        self.wait = 420
+        self.tries = 3
+        self.port = 8399
+        self.keep_bios_lock = False
+        self.keep_pk = False
+        self.flashrom = None
+        self.password = []
+        self.password_file = None
+        self.serial = None
+        self.refresh = False
+        self.fresh_payload = False
+        self.keep_payload = False
+        self.keep_agent = False
+        self.keep_cdp = False
+        self.no_cdp = False
+        self.no_gui_restart = False
+        self.no_write = False
+        self.boot_order = True
+        self.microcode = True
+        self.reboot = None
+        self.state_dir = None
+        for k, v in kw.items():
+            if not hasattr(self, k):
+                raise TypeError("no such option: %s" % k)
+            setattr(self, k, v)
+        if self.mode == "auto":
+            from . import biosfix
+            self.mode = "full" if biosfix.full_mode_available() else "nvram"
+        if self.state_dir is None:
+            self.state_dir = os.path.join(state.data_root(), "hubs")
+        if self.flashrom is None:
+            self.flashrom = blobs.path("flashrom-x86_64")
+
+
+class JobError(Exception):
+    """A run stopped for a reason worth showing the user."""
+
+
+class Job:
+    def __init__(self, host, opt=None, on_step=None):
+        self.host = host
+        self.opt = opt or Options()
+        self.on_step = on_step
+        self.st = state.State(self.opt.state_dir, host)
+        self.facts = {}
+
+    # ---- small helpers --------------------------------------------------
+    def step(self, name):
+        log.step(name)
+        if self.on_step:
+            self.on_step(self.host, name)
+
+    def ask(self, question):
+        if self.opt.confirm is not None:
+            return bool(self.opt.confirm(question))
+        if self.opt.yes:
+            log.info("%s -> yes" % question)
+            return True
+        log.warn("%s -> no (nothing said yes to it)" % question)
+        return False
+
+    def fail(self, msg):
+        raise JobError(msg)
+
+    # ---- 2. identify ----------------------------------------------------
+    def identify(self):
+        if self.st.get("serial") and not self.opt.refresh:
+            return self.st.d
+        self.step("identifying %s" % self.host)
+        res = identify.identify(self.host)
+        if not res["is_hub"]:
+            self.fail("%s is not a Voice Hub: no Dolby hardware address and no device "
+                      "certificate" % self.host)
+        # The unit will simply tell us, over its own control channel, with no
+        # credentials: serial, model, MAC and the software version. That is
+        # better than the certificate - it is the same source the CLI reads, and
+        # it works on a unit whose certificate cannot be parsed.
+        if dapi.reachable(self.host):
+            try:
+                with dapi.Dapi(self.host) as d:
+                    told = d.info()
+                sid = identify.serial_id(told.get("serial"))
+                if sid:
+                    if res.get("serial_id") and sid != res["serial_id"]:
+                        log.warn("the unit says serial id %d, its certificate said %d; "
+                                 "believing the unit" % (sid, res["serial_id"]))
+                    res["serial"], res["serial_id"] = told["serial"], sid
+                for k in ("model", "mac"):
+                    if told.get(k):
+                        res[k] = told[k]
+                res["software"] = told.get("software")
+                res["devtools"] = told.get("devtools")
+                res["uptime"] = told.get("uptime")
+                log.ok("the unit says it is %s-%s running %s, up %ss"
+                       % (told.get("model"), told.get("serial"),
+                          told.get("software"), told.get("uptime")))
+            except dapi.DapiError as e:
+                log.debug("the control channel did not answer: %s" % e)
+
+        if self.opt.serial:
+            res["serial"] = self.opt.serial.upper()
+            res["serial_id"] = identify.serial_id(self.opt.serial)
+            log.info("serial taken from the command line")
+        self.st.set(serial=res.get("serial"), serial_id=res.get("serial_id"),
+                    model=res.get("model"), mac=res.get("mac"), ports=res.get("ports"),
+                    cert_subject=res.get("cert_subject"),
+                    ssh_banner=res.get("ssh_banner"),
+                    software=res.get("software"))
+        log.ok("%s  %s" % (identify.describe(res), res["why"]))
+        if not res.get("serial_id"):
+            # not fatal: the CLI gives the serial too, and that is the source the
+            # power user key is taken from anyway
+            log.info("no serial yet; it will be read from the CLI instead")
+        return res
+
+    # ---- the control server --------------------------------------------
+    @contextlib.contextmanager
+    def control(self):
+        """The server the hub's agent calls home to, and the lock on this unit.
+
+        The lock is here rather than at each command because this is the one
+        thing every command that touches the hub goes through. A reboot does
+        not: it is the escape hatch, and it goes over the unit's own control
+        channel without an agent.
+        """
+        with state.one_at_a_time(self.host):
+            agent_id = self.st.get("agent_id") or uuid.uuid4().hex[:12]
+            ctl = control.Control(self.host, port=self.opt.port,
+                                  prefer=self.st.get("ctl_port"),
+                                  servedir=self.st.dir, uploaddir=self.st.dir,
+                                  runid=agent_id)
+            self.st.set(ctl_port=ctl.port, agent_id=agent_id)
+            with ctl:
+                yield ctl
+
+    def usable_agent(self, ctl):
+        """True when an agent is up and is not being restarted under us.
+
+        An agent in a restart loop answers a quick question and then dies in the
+        middle of a long one - a 16 MB flash read, say. The agent counts how many
+        have taken its slot since the hub booted, but that count also goes up
+        every time this tool legitimately lands a new one, so the count alone
+        means nothing: what matters is whether it is still climbing.
+        """
+        if self.opt.fresh_payload:
+            return False
+        try:
+            facts = ctl.call("facts", timeout=45)
+        except TimeoutError:
+            return False      # nothing there, which is the normal case
+        if not (facts and facts.get("ok") and facts.get("uid") == 0):
+            return False
+        pid, starts = facts.get("pid"), facts.get("starts")
+        if pid == self.st.get("agent_pid") and starts == self.st.get("agent_starts"):
+            return True
+        time.sleep(12)
+        try:
+            again = ctl.call("facts", timeout=45)
+        except TimeoutError:
+            return False
+        if again.get("pid") != pid or again.get("starts") != starts:
+            log.warn("the agent is being restarted under us (pid %s->%s, agent number "
+                     "%s->%s); replacing the payload through the CLI"
+                     % (pid, again.get("pid"), starts, again.get("starts")))
+            return False
+        self.st.set(agent_pid=pid, agent_starts=starts)
+        return True
+
+    def passwords(self):
+        explicit = [p for p in (list(self.opt.password or [])
+                                + [self.st.get("cli_password")]) if p]
+        return cli.candidate_passwords(explicit, self.opt.password_file)
+
+    # ---- 3-5. the CLI, developer mode, root ----------------------------
+    def phase_root(self, ctl, attempts=3):
+        """Get root, and treat a sulking shell as something to fix, not a failure.
+
+        epsh is the least reliable thing in this whole chain: its few session
+        slots, the wedge where it shows a prompt and never reads, the three
+        minute hold on a slot that a died session can hold for ever. All of it
+        clears on a restart - and since 1s the unit can be restarted over its
+        own control channel with no shell and no credentials.
+
+        So a CLI failure is not the end of the run: restart the unit and start
+        the phase again. Nothing has been written to the flash at this point, so
+        there is nothing to half-undo. Only channel failures are retried this
+        way; a hub that refuses the power user key is answered, not rebooted.
+        """
+        last = None
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._root_once(ctl)
+            except cli.CliError as e:
+                last = e
+                log.warn("the CLI would not cooperate: %s" % str(e)[:140])
+                if attempt >= attempts:
+                    break
+                if not dapi.reachable(self.host):
+                    log.fail("and its control channel is not reachable either, so there "
+                             "is no way to clear the shell from here")
+                    break
+                log.step("restarting the unit over its control channel to clear its "
+                         "shell, then trying again (attempt %d of %d)"
+                         % (attempt + 1, attempts))
+                try:
+                    with dapi.Dapi(self.host) as d:
+                        d.reboot()
+                except dapi.DapiError as de:
+                    log.fail("the restart failed: %s" % de)
+                    break
+                if not wait_for_reboot(self.host):
+                    log.warn("it did not come back on tcp/22 in time")
+                self._wait_until_ready()
+                self.st.set(cli_closed_at=None)
+        raise last
+
+    AFTER_REBOOT = 45
+    # How long to give the GUI to pick up a freshly set switch before restarting
+    # the unit instead.
+    #
+    # Measured on 2026-12-05 over three runs: with this at 150 s, **not one
+    # agent fetch arrived during the whole wait**, and a burst arrived 2.6 s
+    # after the restart was asked for - every time, to within half a second. So
+    # on this firmware `set-cmdline-switch` does not restart the GUI, whatever
+    # it reports, and the restart is what runs the payload. The wait was 150 s
+    # of dead time on every run.
+    #
+    # Not dropped to nothing, because a unit whose GUI does restart itself
+    # deserves the chance to save a reboot, and the original note said "within a
+    # minute or it is not going to". A wrong guess here costs one reboot and
+    # nothing else: nothing has been written to the flash yet.
+    PAYLOAD_WAIT = 60
+    # How long the hub has to have been up before epsh will serve a session.
+    # tcp/22 answers long before that - dropbear is up in seconds while the GUI
+    # that epsh belongs to is still starting - so waiting on the port is what
+    # made a fresh reboot look like it still had its slots full. The uptime is
+    # readable over the control channel for nothing, which beats guessing.
+    READY_UPTIME = 120
+
+    def _wait_until_ready(self, limit=300):
+        """Wait until the unit has been up long enough to serve a shell.
+
+        The channel is not listening in the first seconds after a reboot
+        either, so this keeps asking rather than deciding on one refusal and
+        falling back to a guess.
+        """
+        start = time.time()
+        said = False
+        while time.time() - start < limit:
+            up = None
+            try:
+                with dapi.Dapi(self.host, timeout=6.0) as d:
+                    up = int(d.value("Device.SystemResource.SystemUptime"))
+            except Exception:
+                up = None
+            if up is not None and up >= self.READY_UPTIME:
+                log.info("the hub has been up %ds, which is long enough to take a "
+                         "shell session" % up)
+                return True
+            if up is not None and not said:
+                log.info("the hub has been up %ds; waiting until %ds before asking it "
+                         "for a shell" % (up, self.READY_UPTIME))
+                said = True
+            time.sleep(5)
+        if said:
+            log.warn("it never reported being up %ds; trying anyway"
+                     % self.READY_UPTIME)
+        else:
+            log.info("no control channel answered, so falling back to a fixed wait")
+            time.sleep(self.AFTER_REBOOT)
+        return False
+
+
+    def _login(self):
+        """A logged-in CLI session, setting the password ourselves if we must.
+
+        A unit whose fleet changed `Authentication.Local.Admin` used to be a
+        dead end needing a DHCP server, a DNS server, a fake provisioning
+        service and somebody to power-cycle the box so it would ask. That
+        parameter is writable by anyone who can reach the unit (1s), so the
+        answer is one call - but it is one-way, because the hub stores the
+        password encrypted with its own device key and the old plaintext cannot
+        be read back. So it is only done when nothing else worked, and it is
+        said out loud.
+        """
+        # When the unit can be restarted over its control channel there is no
+        # point sitting out epsh's three minute hold: a restart clears every slot
+        # in under a minute and is the cure anyway. So fail fast and let
+        # phase_root restart it. Without the channel, the long ladder is all
+        # there is.
+        quick = dapi.reachable(self.host)
+        tries, ladder = (2, (20, 30)) if quick else (None, None)
+        if quick:
+            log.debug("the control channel is there, so the shell gets two quick tries "
+                      "before the unit is simply restarted")
+        try:
+            return cli.login(self.host, self.passwords(), attempts=tries, backoff=ladder)
+        except cli.NoPrompt:
+            raise                      # a session problem, not a password problem
+        except cli.CliError as e:
+            if "none of the" not in str(e):
+                raise
+            log.warn("none of the %d passwords we know were accepted"
+                     % len(self.passwords()))
+        if not dapi.reachable(self.host):
+            self.fail("this unit's CLI password is not one we know and its control "
+                      "channel is not reachable, so there is no way in. Give the "
+                      "fleet's password, or factory reset the unit by holding R at "
+                      "power-on with a USB keyboard.")
+        new = cli.DEFAULT_PASSWORDS[0]
+        log.warn("setting this unit's CLI password to %s over its own control channel, "
+                 "which needs no credentials. This cannot be undone: the hub keeps it "
+                 "encrypted with its own key, so the one it had cannot be read back."
+                 % new)
+        with dapi.Dapi(self.host) as d:
+            d.set_cli_password(new)
+        self.st.set(password_was_set=new)
+        time.sleep(3)
+        log.ok("password set; logging in with it")
+        return cli.login(self.host, [new], attempts=tries, backoff=ladder)
+
+    # ---- what still needs doing, asked of the unit rather than remembered --
+    def _devtools_on(self):
+        """Is developer mode on? None when nothing can tell us.
+
+        Read over the control channel, which costs nothing and cannot be
+        confused by a shell session that has died mid-command.
+        """
+        if not dapi.reachable(self.host):
+            return None
+        try:
+            with dapi.Dapi(self.host) as d:
+                v = d.value("Device.PowerUser.DevToolsEnabled")
+        except dapi.DapiError as e:
+            log.debug("could not read developer mode: %s" % e)
+            return None
+        if v is None:
+            return None
+        return str(v).lower() == "true"
+
+    def _ensure_serial(self):
+        """The serial, which the power user key is computed from."""
+        if self.st.get("serial_id"):
+            return self.st["serial_id"]
+        if dapi.reachable(self.host):
+            try:
+                with dapi.Dapi(self.host) as d:
+                    told = d.info()
+                sid = identify.serial_id(told.get("serial"))
+                if sid:
+                    self.st.set(serial=told["serial"], serial_id=sid,
+                                software=told.get("software"))
+                    return sid
+            except dapi.DapiError:
+                pass
+        with self._session() as sess:
+            serial = sess.show("Device.SerialNumber")
+        sid = identify.serial_id(serial)
+        if not sid:
+            self.fail("could not get a serial from this unit, so the power user key "
+                      "cannot be worked out")
+        self.st.set(serial=serial, serial_id=sid)
+        return sid
+
+    def _session(self):
+        session, password = self._login()
+        session.on_close = lambda: self.st.set(cli_closed_at=time.time())
+        self.st.set(cli_password=password)
+        return session
+
+    def _cli_grant_devtools(self):
+        """Offer the power user key and turn developer mode on.
+
+        Both commands restart the hub's GUI, which ends the shell session, so
+        neither reply is waited for and neither is trusted. Whether it worked is
+        read afterwards over the control channel - and if developer mode is on,
+        the key was accepted, because nothing else turns it on.
+        """
+        sid = self._ensure_serial()
+        key = pukey.fmt(pukey.build(sid)[0]).upper()
+        self.st.set(pukey=key)
+        log.info("power user key for serial id %d: %s" % (sid, key))
+        self._wait_out_last_session()
+        with self._session() as sess:
+            log.ok("logged into the CLI")
+            out = sess.run("system poweruser key %s" % key, total=60, require=False)
+            if "Key is valid" in out:
+                log.ok("key accepted%s"
+                       % "".join(" (%s)" % ln.strip() for ln in out.splitlines()
+                                 if "expire" in ln.lower()))
+            elif out.strip():
+                log.info("the hub said: %s" % out.strip().replace("\n", " | ")[:160])
+            else:
+                log.info("no reply, which is what a GUI restart looks like")
+            log.info("turning developer mode on")
+            sess.run("system poweruser devtools enable", total=40, require=False)
+
+    def _cli_set_payload(self, ctl, pay):
+        """Set the one thing only the CLI can set, then wait for root."""
+        since = time.time()
+        self._wait_out_last_session()
+        facts = None
+        restarted = False
+        with self._session() as sess:
+            log.ok("logged into the CLI")
+            # the switch restarts the GUI too, and the agent checking in is the
+            # proof it was stored, so its reply is not waited for either
+            out = sess.run("devtools set-cmdline-switch %s" % cli.quote_arg(pay),
+                           total=30, require=False)
+            if out.strip():
+                log.debug("set-cmdline-switch said: %s" % out.strip()[:200])
+            self.st.set(payload_set=True)
+            # Either the GUI restarts and runs this within a minute or it is
+            # not going to on its own, so the first wait is short and a
+            # restart - which does make it take effect - is the next move
+            # rather than the last resort.
+            # Read it straight back. This checks the hub stored what we sent,
+            # and it is also what makes the GUI run it: measured twice, with
+            # the wait set to 150 s and to 60 s, the agent's first fetch landed
+            # 3.3 s and 5.7 s after this command - following the command, not
+            # the switch being set and not the restart. Doing it here instead
+            # of after the wait means the wait is spent on an agent already on
+            # its way, and a payload stored wrong is caught before the wait
+            # rather than after it.
+            stored = None
+            try:
+                stored = _switch_value(sess.run("devtools show-cmdline-switch",
+                                                total=40, require=False))
+            except cli.CliError as e:
+                log.debug("could not read the switch back: %s" % e)
+            if stored and stored != pay:
+                log.fail("the hub stored something other than the payload")
+                log.fail("  wanted: %s" % pay)
+                log.fail("  stored: %s" % stored)
+                self.fail("not going on")
+
+            first = min(self.opt.wait, self.PAYLOAD_WAIT)
+            log.info("waiting for the GUI to run it (%ds, then restarting the unit)"
+                     % first)
+            facts = ctl.wait_hello(timeout=first, since=since)
+            if not facts:
+                # One more look before doing anything drastic. An agent that
+                # arrived while we were deciding to give up is a real agent,
+                # and restarting the unit on top of it throws away root we
+                # already had - which is exactly what happened on 2026-12-05,
+                # four seconds too late.
+                facts = ctl.wait_hello(timeout=15, since=since)
+            if not facts:
+                log.info("the payload is stored but the GUI has not run it; "
+                         "restarting the unit so it starts with it in place")
+                self._restart()
+                restarted = True
+        if not facts:
+            if not wait_for_reboot(self.host):
+                log.warn("it did not come back on tcp/22 in time")
+            # An agent that checked in between asking for the restart and the
+            # unit going down is already dead. Seen on 2026-12-05: the GUI ran
+            # the payload four seconds after the restart was asked for, and
+            # that agent's pid was taken as the live one. Only one that arrives
+            # after the unit is back counts.
+            if restarted:
+                since = time.time()
+            facts = ctl.wait_hello(timeout=self.opt.wait, since=since)
+        if not facts:
+            self.fail(self._why_no_agent(ctl))
+        if facts.get("uid") != 0:
+            self.fail("the agent is running as uid %s, not root" % facts.get("uid"))
+        if not self.opt.keep_payload:
+            # The agent has detached, so it outlives the payload that started it.
+            # Taking the payload away now means the hub can only spawn a root
+            # shell from its browser for these few seconds, and it also orphans
+            # the agent so it survives the long reads that follow.
+            log.ok("root landed; taking the payload away again")
+            self.clear_payload(ctl)
+            if ctl.alive():
+                log.ok("payload gone, and the agent is still up without it")
+            else:
+                self.fail("clearing the payload took the agent with it; run again with "
+                          "keep_payload")
+        self.st.set(facts=facts, agent_pid=facts.get("pid"),
+                    agent_starts=facts.get("starts"))
+        self.st.done("root")
+        return facts
+
+    def _root_once(self, ctl, rounds=3):
+        """Get root, treating a GUI restart as the normal course of events.
+
+        The order is fixed - the key buys developer mode, developer mode allows
+        the switch, the switch lands the agent - but each step is checked against
+        the unit rather than against what the last command replied, so a session
+        that dies after doing its job costs one reconnect instead of the run.
+        """
+        self.step("CLI: developer mode and the root payload")
+        pay = ctl.payload(cdp_port=0 if self.opt.no_cdp else CDP_PORT, gui=GUI_BINARY)
+        log.debug("payload: %s" % pay)
+        # The step before this one may well have rebooted the unit, and
+        # dropbear answers long before epsh will serve a session. Asking the
+        # uptime costs nothing and returns at once on a unit that has been up
+        # a while; not asking costs two session attempts.
+        self._wait_until_ready()
+
+        for round_no in range(1, rounds + 1):
+            # The payload may still be armed from an earlier step, in which
+            # case the agent returns by itself and none of the CLI work is
+            # needed. Worth asking after a restart especially, because that
+            # is exactly when it comes back.
+            if self.st.get("payload_set") and self.usable_agent(ctl):
+                log.ok("an agent came back by itself; no shell session needed")
+                self._orphan_agent(ctl)
+                facts = ctl.call("facts", timeout=45)
+                self.st.set(facts=facts, agent_pid=facts.get("pid"),
+                            agent_starts=facts.get("starts"))
+                self.st.done("root")
+                return facts
+            on = self._devtools_on()
+            if on is True:
+                log.ok("developer mode is on")
+                self.st.done("cli")
+                return self._cli_set_payload(ctl, pay)
+            if on is None:
+                # nothing can tell us, so do it the old way and find out from
+                # the CLI itself
+                log.debug("no control channel, so developer mode is taken on trust")
+                self._cli_grant_devtools()
+                self.st.done("cli")
+                return self._cli_set_payload(ctl, pay)
+            log.info("developer mode is off%s"
+                     % ("" if round_no == 1 else ", still (round %d)" % round_no))
+            self._cli_grant_devtools()
+            # the GUI is restarting, so give it a moment before asking again
+            time.sleep(12)
+
+        self.fail("developer mode would not come on after %d tries. Either the power "
+                  "user key was refused, or the hub is not applying it." % rounds)
+
+    # epsh holds a shell session for about three minutes after it was last used
+    # and allows only a few at once, so a second run started straight after a
+    # first one finds no prompt and spends its whole retry ladder waiting.
+    SESSION_HOLD = 185
+    SHORT_HOLD = 40
+
+    def _wait_out_last_session(self):
+        """Wait for our own previous session to expire, rather than fight it.
+
+        The tool knows when it last closed one, so a predictable wait with a
+        reason beats a run that looks stuck while it retries.
+        """
+        last = self.st.get("cli_closed_at")
+        if not last:
+            return
+        try:
+            last = float(last)
+        except (TypeError, ValueError):
+            return
+        left = self.SESSION_HOLD - (time.time() - last)
+        if left <= 0:
+            return
+        # Waiting out the full hold only makes sense when a restart needs a
+        # human. With the control channel there, a short wait covers the common
+        # case where the slot has nearly expired, and anything worse is cured by
+        # restarting the unit rather than by waiting longer.
+        if dapi.reachable(self.host):
+            left = min(left, self.SHORT_HOLD)
+        log.info("waiting %.0fs for this unit's previous shell session to expire" % left)
+        time.sleep(left)
+
+    def _orphan_agent(self, ctl):
+        """Make sure the agent we found can survive a long job.
+
+        An agent that came back by itself did so because the payload is still in
+        the flag file, which means it is a child of the hub's GUI - and that
+        watchdog kills it every 60-80 s, which is less than a 16 MB flash read
+        takes. Seen on 2026-12-05: a restore wrote and verified through flashrom
+        and then lost the agent during the read-back. Taking the payload away
+        orphans the agent, so every route into the rest of the run arrives with
+        a stable one.
+        """
+        if self.opt.keep_payload:
+            return False
+        try:
+            armed = ctl.sh("test -f %s && echo yes || echo no" % control.FLAG_PATH,
+                           check=False).strip() == "yes"
+        except Exception as e:
+            log.debug("could not tell whether the payload is armed: %s" % e)
+            return False
+        if not armed:
+            return False
+        log.info("the payload is still in place, so this agent is a child of the GUI and "
+                 "would be killed in the middle of a long read; taking it away")
+        self.clear_payload(ctl)
+        if not ctl.alive():
+            self.fail("clearing the payload took the agent with it; run again and it "
+                      "will land a fresh one")
+        log.ok("the agent is on its own now and can survive a long job")
+        return True
+
+    def _arm_payload(self, ctl):
+        """Put the root payload back, through the agent rather than the CLI.
+
+        Writing the flag file is all `devtools set-cmdline-switch` does, and with
+        root we can do it directly - so a reboot in the middle of a run does not
+        cost a shell session. The payload has no single quotes in it, which is
+        what makes the quoting here safe.
+        """
+        pay = ctl.payload(cdp_port=0 if self.opt.no_cdp else CDP_PORT, gui=GUI_BINARY)
+        if "'" in pay:
+            self.fail("the payload has a quote in it and cannot be written this way")
+        ctl.sh("printf '%%s' '%s' > %s" % (pay, control.FLAG_PATH), check=False)
+        back = ctl.sh("cat %s 2>/dev/null" % control.FLAG_PATH, check=False).strip()
+        if control.AGENT_PATH not in back:
+            self.fail("the payload did not stay in %s" % control.FLAG_PATH)
+        self.st.set(payload_set=True)
+        log.ok("payload put back so the agent returns after the reboot")
+        return True
+
+    def _restart(self, ctl=None):
+        """Restart the unit, preferring the route that cannot be blocked.
+
+        The control channel needs no shell and no agent, so it works on a unit
+        that has stopped answering both. The agent is the fallback for a build
+        that does not publish the channel.
+        """
+        if dapi.reachable(self.host):
+            try:
+                with dapi.Dapi(self.host) as d:
+                    d.reboot()
+                log.ok("restart asked for over the control channel")
+                return True
+            except dapi.DapiError as e:
+                log.warn("the control channel would not restart it (%s)" % e)
+        if ctl is not None:
+            ctl.sh("(sleep 2; /sbin/reboot) >/dev/null 2>&1 &", timeout=30, check=False)
+            log.info("restart asked for through the agent")
+            return True
+        return False
+
+    def _why_no_agent(self, ctl):
+        """Say which of the two things went wrong, because the cures differ.
+
+        If the hub never fetched the agent, it could not open a connection to
+        this computer, and on Windows that is almost always the firewall: the
+        first time a program listens for incoming connections Windows asks, and
+        a refused or unanswered prompt leaves the port blocked with no sign of
+        it. If the hub did fetch the agent but never checked in, the connection
+        works and something on the hub went wrong instead.
+        """
+        where = "%s:%d" % (ctl.advertise, ctl.port)
+        if ctl.agent_fetches:
+            return ("the hub downloaded the agent %d times but it never checked in, so it "
+                    "is starting and dying. The payload is still set, so running this "
+                    "again picks up where it left off." % ctl.agent_fetches)
+        import sys as _sys
+        if _sys.platform.startswith("win"):
+            return ("the hub never even connected to this computer, so nothing of ours "
+                    "ran on it. Windows is almost certainly blocking the incoming "
+                    "connection to %s: allow this program through Windows Defender "
+                    "Firewall on private networks, or answer yes to the prompt, then run "
+                    "it again. Nothing has been changed on the unit." % where)
+        return ("the hub never connected to this computer, so nothing of ours ran on it. "
+                "Check that it can reach %s - a firewall here, or the two being on "
+                "different networks. Nothing has been changed on the unit." % where)
+
+    def report_facts(self, f):
+        log.ok("root on the hub: %s" % f.get("uname", "?"))
+        if f.get("bios_cntl") is None:
+            return
+        cntl = f["bios_cntl"]
+        # the bits, taken from the register rather than from whatever the agent
+        # happened to name them
+        log.info("BIOS_CNTL %#04x: BIOSWE=%d BLE=%d SMM_BWP=%d%s"
+                 % (cntl, cntl & 1, (cntl >> 1) & 1, (cntl >> 5) & 1,
+                    "   (BIOS Lock is ON)" if (cntl >> 1) & 1 else "   (unlocked)"))
+
+    # ---- 7. back up -----------------------------------------------------
+    def phase_backup(self, ctl):
+        """Keep the unit's own flash, and return what is on the chip right now.
+
+        The backup is the first read ever taken of this unit and is never
+        written over, but the patch has to be worked out from the chip's current
+        contents - the firmware rewrites some of NVRAM on every boot, and a run
+        after an earlier one would otherwise re-apply changes already there.
+        """
+        self.step("backing up the flash")
+        stage.stage_tools(ctl, self.opt.flashrom)
+        name = self.st.get("serial") or "hub"
+        dest = os.path.join(state.backups_dir(), "%s-original.bin" % name)
+        have_backup = os.path.exists(dest)
+        target = self.st.file("current.bin") if have_backup else dest
+        data, d1 = stage.read_flash(ctl, target,
+                                    label="current" if have_backup else "read1")
+        self.st.set(current=target, current_sha=d1)
+        if have_backup:
+            with open(dest, "rb") as f:
+                kept = f.read()
+            log.ok("backup already kept: %s (sha256 %s)" % (dest, stage.sha(kept)[:16]))
+            if d1 != stage.sha(kept):
+                log.info("the chip has moved on from the backup, as it does on every boot")
+            self.st.set(backup=dest, backup_sha=stage.sha(kept))
+            self.st.done("backup")
+            return data
+        _, d2 = stage.read_flash(ctl, self.st.file("read2.bin"), label="read2")
+        if d1 != d2:
+            # the firmware does not touch NVRAM while the OS is up, so two reads
+            # a few seconds apart must be identical or something is wrong
+            self.fail("the two reads differ (%s vs %s); not trusting the backup"
+                      % (d1[:16], d2[:16]))
+        os.unlink(self.st.file("read2.bin"))
+        log.ok("two reads agree: %s" % d1)
+        self.st.set(backup=dest, backup_sha=d1, current=dest, current_sha=d1)
+        self.st.done("backup")
+        return data
+
+    # ---- 9. the patch ---------------------------------------------------
+    def phase_patch(self, data):
+        self.step("working out the patch")
+        img, patch, counts, lines = stage.compute_patch(
+            data, self.opt.keep_bios_lock, self.opt.keep_pk)
+        for line in lines:
+            log.info(line)
+        log.info("counts: %s" % json.dumps(counts, sort_keys=True))
+        if not patch:
+            log.ok("the chip already has everything the fix wants")
+        name = self.st.get("serial") or "hub"
+        path = self.st.file("%s-nvfix.bin" % name)
+        with open(path, "wb") as f:
+            f.write(img)
+        with open(self.st.file("nvfix.patch"), "w", newline="\n") as f:
+            for off, old, new in patch:
+                f.write("%#09x %#04x %#04x\n" % (off, old, new))
+        self.st.set(patched=path, patched_sha=stage.sha(bytes(img)),
+                    patch_bytes=len(patch), counts=counts)
+        log.ok("built %s (sha256 %s), %d bytes differ"
+               % (os.path.basename(path), stage.sha(bytes(img))[:16], len(patch)))
+        return bytes(img), patch
+
+    # ---- 11-12. write and verify ---------------------------------------
+    def phase_write(self, ctl, img, patch, facts):
+        self.step("writing the flash")
+        if not patch:
+            log.ok("nothing to change: this unit already has every byte the fix wants")
+            self.st.set(write_applied=0, write_pending=0)
+            self.st.done("write")
+            return True
+
+        writer, why = choose_writer(facts, self.opt.writer)
+        if why:
+            log.warn(why)
+        if facts.get("ble") and facts.get("smm_bwp"):
+            log.info("BIOS Lock and SMM_BWP are both on, so the writer opens the "
+                     "InSMM.STS window with SmiFlash's write-enable SMI and programs "
+                     "through it")
+        elif facts.get("ble"):
+            log.warn("BIOS Lock is on (BLE=1) but SMM_BWP is clear, so a write cycle can "
+                     "still get through whenever BIOSWE happens to be 1. This has never "
+                     "been seen on a unit of this build, so treat it as untried.")
+        log.info("writer: %s" % writer)
+
+        if writer == "flashrom":
+            res = stage.set_biosw(ctl, True)
+            if not res.get("stuck"):
+                after = res.get("after", 0)
+                log.fail("BIOSWE would not stay set (BIOS_CNTL %#04x: BLE=%d SMM_BWP=%d), "
+                         "so the BIOS region is not writable from the OS at all."
+                         % (after, (after >> 1) & 1, (after >> 5) & 1))
+                self.fail("not writing")
+            log.ok("BIOSWE set, flash is writable")
+
+        if not self.ask("program %d bytes into the NVRAM of %s?" % (len(patch), self.host)):
+            self.fail("not writing")
+
+        if writer == "spi":
+            out = stage.spi_patch(ctl, patch, tries=self.opt.tries)
+            for line in out.strip().splitlines():
+                log.info(line)
+            programmed, already, failed, cycles = stage.parse_spi_result(out)
+            log.info("the writer programmed %d, found %d already done, failed on %d, "
+                     "using %d write cycles" % (programmed, already, failed, cycles))
+        elif writer == "afu":
+            out = stage.afu_patch(ctl, patch)
+            for line in out.strip().splitlines():
+                log.info(line)
+        else:
+            out = stage.write_image(ctl, img, label="nvfix")
+            for line in out.strip().splitlines()[-12:]:
+                log.info(line)
+
+        self.step("verifying by reading the chip back")
+        back, digest = stage.read_flash(ctl, self.st.file("after-write.bin"), label="after")
+        applied, stale = stage.patch_status(back, patch)
+        if stale:
+            log.fail("%d of %d byte changes did not take" % (len(stale), len(patch)))
+            for off, old, new, got in stale[:10]:
+                log.fail("  %#09x wanted %#04x, found %#04x" % (off, new, got))
+            log.warn("nothing was corrupted: a write cycle the chipset blocked changes no "
+                     "bytes at all, and every byte that did take stays. Running the same "
+                     "thing again carries on from here.")
+            self.st.set(write_applied=applied, write_pending=len(stale))
+            return False
+        log.ok("all %d byte changes are on the chip" % len(patch))
+        self._report_state(back)
+        stage.set_biosw(ctl, False)
+        log.info("BIOSWE put back to 0")
+        if facts.get("ble"):
+            log.ok("BIOS Lock is off in NVRAM now, so after the next boot the flash is "
+                   "writable the ordinary way")
+        self.st.set(write_applied=applied, write_pending=0, after_sha=digest)
+        self.st.done("write")
+        return True
+
+    # ---- 8. is this board the one we know? ------------------------------
+    def check_board(self, ctl):
+        """Read the things that are assumed from one unit, from this unit."""
+        self.step("checking this board")
+        stage.stage_helper(ctl, "board.py")
+        out = ctl.sh("python3 %s/board.py check 2>&1" % stage.HUB_DIR,
+                     timeout=120, check=False)
+        got = {}
+        for line in out.strip().splitlines():
+            log.info(line)
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] in ("BOOTGUARD", "JEDEC", "ERASEBLOCK"):
+                got[parts[0].lower()] = parts[1]
+        self.st.set(board=got)
+        return got
+
+    # ---- full mode: the DXE modules -------------------------------------
+    def phase_full(self, ctl, facts):
+        """Rebuild the two DXE modules so the fix cannot come back.
+
+        Different in kind from the NVRAM patch, and the difference matters:
+
+          * the DXE volume is LZMA compressed, so changing a few bytes inside a
+            module re-emits the whole compressed section - about 2.17 MB - which
+            means this write needs an **erase**, unlike everything else here;
+          * an erase can only be done once BIOS Lock is off in hardware, and
+            that needs the reboot the NVRAM fix has just made possible. The
+            payload is kept across it so the agent comes back by itself and no
+            second shell session is needed;
+          * it is checked against Boot Guard first. If Boot Guard were enforced,
+            a patched DXE volume prints "Boot Guard verified failed" and powers
+            off, and that is a board only a programmer can recover.
+
+        Nothing is rebooted until every written byte has been read back.
+        """
+        board = self.check_board(ctl)
+        bg = board.get("bootguard")
+        if bg != "off":
+            self.fail("full mode needs Boot Guard to be off and this board says %s. "
+                      "The NVRAM fix is already applied and is enough to boot anything; "
+                      "run again without full mode." % (bg or "unknown"))
+        log.ok("Boot Guard is off, so the DXE volume is not hash-checked")
+
+        self.step("building the full-mode image from this unit's own flash")
+        data, _ = stage.read_flash(ctl, self.st.file("before-full.bin"), label="before-full")
+        try:
+            img, _, _, lines, rng = biosfix.compute_full_patch(
+                data, self.opt.keep_bios_lock, self.opt.keep_pk)
+        except biosfix.AlreadyFull:
+            log.ok("the DXE modules on this unit are already the rebuilt ones, so there "
+                   "is nothing to erase")
+            self.st.done("full")
+            return True
+        except biosfix.FixError as e:
+            self.fail("full mode cannot be built for this unit: %s" % e)
+        for line in lines:
+            log.debug(line)
+        log.ok("module changes land in %#x-%#x, %s"
+               % (rng[0], rng[1], log.human(rng[1] - rng[0] + 1)))
+        path = self.st.file("%s-fullfix.bin" % (self.st.get("serial") or "hub"))
+        with open(path, "wb") as f:
+            f.write(img)
+        self.st.set(full_image=path, full_sha=stage.sha(img))
+
+        if not self.ask("erase and rewrite the DXE volume of %s? This is the one write "
+                        "that needs an erase." % self.host):
+            self.fail("not writing the DXE volume; the NVRAM fix is already applied")
+
+        self.step("writing the DXE volume")
+        out = stage.write_region(ctl, img, "dxe", 0xA50000, 0xDCFFFF)
+        for line in out.strip().splitlines()[-14:]:
+            log.info(line)
+        if "rc=0" not in out:
+            # not fatal here: the read-back below is what decides, and it
+            # refuses to reboot a volume that did not take. Saying it now
+            # just makes the log make sense.
+            log.warn("flashrom did not report success; the read-back below is what "
+                     "decides whether this unit is safe to restart")
+
+        self.step("verifying the DXE volume byte for byte before any reboot")
+        back, _ = stage.read_flash(ctl, self.st.file("after-full.bin"), label="after-full")
+        if back[0xA50000:0xDD0000] != img[0xA50000:0xDD0000]:
+            bad = sum(1 for i in range(0xA50000, 0xDD0000) if back[i] != img[i])
+            log.fail("%d bytes in the DXE volume do not match what was written" % bad)
+            self.fail("the DXE volume did not verify, so this unit is NOT being rebooted. "
+                      "Run the same command again to write it once more; it only becomes "
+                      "a problem if it is restarted while it is like this.")
+        log.ok("the whole DXE volume matches, so it is safe to reboot")
+        self.st.done("full")
+        return True
+
+    def _report_state(self, image):
+        """What the unit reports after a write, read from the image we just took."""
+        from . import restore
+        try:
+            facts = restore.stock_facts(image)
+        except Exception as e:
+            log.debug("could not read the settings back: %s" % e)
+            return None
+        self.step("what this unit reports now")
+        restore.print_stock_facts(facts)
+        self.st.set(stock_facts=facts)
+        return facts
+
+    def unlock_hardware(self, ctl, facts, what="the firmware"):
+        """Get BIOS Lock off in hardware, which costs one reboot.
+
+        The NVRAM fix clears the lock in the stored settings, but the hardware
+        latches it at reset, so flashrom still cannot write the BIOS region until
+        the unit has restarted. Both the DXE rebuild and the microcode update
+        need flashrom, so this happens once and they share it.
+
+        The payload is put back just for the reboot, so the agent returns by
+        itself and no shell session is needed - and then taken away again,
+        because while it is in place the agent is a child of the hub's GUI and
+        that watchdog kills it every 60-80 s, which is less than a 16 MB read
+        takes.
+        """
+        if not facts.get("ble"):
+            return facts
+        self.step("rebooting so BIOS Lock is off in hardware before %s is written" % what)
+        self._arm_payload(ctl)
+        since = time.time()
+        self._restart(ctl)
+        if not wait_for_reboot(self.host):
+            self.fail("the hub did not come back after the reboot")
+        got = ctl.wait_hello(timeout=self.opt.wait, since=since)
+        if not got:
+            self.fail("the agent did not come back after the reboot. The NVRAM fix is "
+                      "applied, so running again lands a new one and carries on.")
+        self.st.set(facts=got, agent_pid=got.get("pid"),
+                    agent_starts=got.get("starts"))
+        log.ok("agent back after the reboot")
+        self.clear_payload(ctl)
+        if not ctl.alive():
+            self.fail("clearing the payload took the agent with it. The NVRAM fix is "
+                      "applied; run again to carry on.")
+        facts = stage.bios_cntl(ctl)
+        self.report_facts(facts)
+        if facts.get("ble"):
+            self.fail("BIOS Lock is still on in hardware after the reboot, so the BIOS "
+                      "region cannot be written. The NVRAM fix is applied.")
+        return facts
+
+    # ---- current CPU microcode -----------------------------------------
+    def phase_microcode(self, ctl, facts):
+        """Put Intel's current microcode for this CPU into the BIOS.
+
+        The shipped BIOS carries revision 0xC2 from November 2017; Intel's
+        current revision for the i3-6100U is 0xF0 from November 2021, and in
+        between sit the full Spectre v2 mitigation, L1TF, MDS, TAA, SRBDS and a
+        long list of errata.
+
+        Written in two steps, because the two halves fail in completely
+        different ways:
+
+          1. the new blob goes into **erased** space in the microcode volume, so
+             programming it needs no erase at all. Nothing reads it yet, so if
+             it is wrong or half-written the board is exactly as it was.
+          2. only once that has been read back does the FIT entry get repointed
+             at it. That is 8 bytes, but it needs its 4 KB block erased, and for
+             the moment the block is erased there is no FIT on the chip - so it
+             happens last, it happens once, and if it does not verify the unit
+             is not restarted.
+
+        The FIT shares its 4 KB block with the first 3 KB of the old blob, so
+        that gets erased with it and put straight back from the image - which is
+        why the block is written from the flash as it was read seconds earlier
+        rather than from anything assembled. Either way, a board with no valid
+        FIT loads the microcode in its own ROM and starts.
+        """
+        from . import microcode as mc
+
+        self.step("CPU microcode")
+        try:
+            blob, info = mc.read_blob(blobs.path(MICROCODE_BLOB))
+        except (mc.MicrocodeError, OSError) as e:
+            log.warn("no usable microcode in this build (%s); leaving it alone" % e)
+            return True
+
+        data, _ = stage.read_flash(ctl, self.st.file("before-ucode.bin"),
+                                   label="before-ucode")
+        try:
+            img, plan = mc.apply(data, blob, info)
+        except mc.AlreadyCurrent as e:
+            log.ok(str(e))
+            self.st.done("microcode")
+            return True
+        except mc.MicrocodeError as e:
+            log.warn("not updating the microcode: %s" % e)
+            return True
+
+        mc.report(plan)
+        path = self.st.file("%s-ucode.bin" % (self.st.get("serial") or "hub"))
+        with open(path, "wb") as f:
+            f.write(img)
+        self.st.set(ucode_image=path, ucode_rev=plan["new"]["rev"])
+
+        if not self.ask("put microcode revision %#06x into the BIOS of %s?"
+                        % (plan["new"]["rev"], self.host)):
+            log.info("leaving the microcode alone")
+            return True
+
+        # ---- step 1: the blob, into blank space, nothing pointing at it ----
+        blob_lo = plan["blob_at"]
+        blob_hi = (blob_lo + len(blob) + mc.BLOCK - 1) // mc.BLOCK * mc.BLOCK
+        staged = bytearray(data)
+        staged[blob_lo:blob_lo + len(blob)] = blob
+        staged = bytes(staged)
+
+        self.step("writing the microcode itself into blank space")
+        out = stage.write_region(ctl, staged, "ucode_blob", blob_lo, blob_hi - 1)
+        for line in out.strip().splitlines()[-8:]:
+            log.info(line)
+
+        back, _ = stage.read_flash(ctl, self.st.file("after-ucode-blob.bin"),
+                                   label="after-blob")
+        if back[blob_lo:blob_lo + len(blob)] != blob:
+            bad = sum(1 for i in range(len(blob)) if back[blob_lo + i] != blob[i])
+            log.fail("%d bytes of the new microcode did not take" % bad)
+            log.warn("nothing points at it, so this unit is exactly as it was and is "
+                     "safe to restart; run again to try the microcode once more")
+            return True
+        log.ok("the new microcode is on the chip at %#09x and matches byte for byte"
+               % blob_lo)
+
+        # ---- step 2: the 8 bytes that make the CPU use it ------------------
+        self.step("pointing the firmware's table at it")
+        entry_lo = plan["entry_at"] // mc.BLOCK * mc.BLOCK
+        for attempt in range(1, 4):
+            out = stage.write_region(ctl, img, "ucode_fit", entry_lo,
+                                     entry_lo + mc.BLOCK - 1)
+            for line in out.strip().splitlines()[-8:]:
+                log.info(line)
+            chip, _ = stage.read_flash(ctl, self.st.file("after-ucode.bin"),
+                                       label="after-fit")
+            if chip[entry_lo:entry_lo + mc.BLOCK] == img[entry_lo:entry_lo + mc.BLOCK]:
+                break
+            bad = sum(1 for i in range(entry_lo, entry_lo + mc.BLOCK)
+                      if chip[i] != img[i])
+            log.warn("the table's block does not match yet (%d bytes), writing it again "
+                     "(try %d of 3)" % (bad, attempt))
+        else:
+            self.fail(
+                "the block holding the firmware's startup table did not take after "
+                "three tries, so DO NOT RESTART THIS UNIT yet - run the same command "
+                "again, which writes that one block and nothing else. Everything else "
+                "about the unit is already applied and verified.")
+
+        got = [d for d in mc.describe(chip)
+               if d["update"] and d["update"]["sig"] == info["sig"]]
+        if not got or got[0]["update"]["rev"] != info["rev"]:
+            self.fail(
+                "the startup table verified but does not describe the new microcode, "
+                "which should be impossible. DO NOT RESTART THIS UNIT; run the same "
+                "command again.")
+        log.ok("the firmware's table now points at revision %#06x (%s), verified on the "
+               "chip" % (got[0]["update"]["rev"], got[0]["update"]["date"]))
+        self.st.done("microcode")
+        return True
+
+    # ---- tidying up -----------------------------------------------------
+    def clear_payload(self, ctl):
+        """Take the payload away through the agent, the only reliable way.
+
+        `devtools clr-cmdline-switch` reports success but leaves
+        /usr/dolby/data/poweruser/flag_devtools exactly as it was, so the
+        browser goes on spawning renderers through it and the agent keeps coming
+        back. With root the file is simply removed, and the GUI is restarted so
+        the running browser drops the command line it was started with - which
+        is also what closes the remote debugging port.
+        """
+        flag = control.FLAG_PATH
+        existed = ctl.sh("test -f %s && echo yes || echo no" % flag,
+                         check=False).strip() == "yes"
+        if self.opt.keep_cdp:
+            ctl.sh("printf '%%s' '%s' > %s" % (control.plain_switches(CDP_PORT), flag))
+            log.ok("left the remote debugging port set, payload gone")
+        elif existed:
+            ctl.sh("rm -f %s" % flag)
+        left = ctl.sh("cat %s 2>/dev/null" % flag, check=False).strip()
+        if control.AGENT_PATH in left:
+            log.warn("the payload is still in %s" % flag)
+            return False
+        log.ok("payload removed from %s" % flag if existed else "no payload file to remove")
+        stale = identify.tcp_open(self.host, CDP_PORT)
+        if not existed and not stale:
+            log.ok("the browser has no switches of ours")
+            self.st.set(payload_set=False)
+            return True
+        if self.opt.no_gui_restart:
+            log.warn("not restarting the GUI, so the browser keeps the command line it "
+                     "has until the hub next boots")
+            self.st.set(payload_set=False)
+            return True
+        out = ctl.sh("/etc/init.d/vh-gui restart >/tmp/.dvh-gui.log 2>&1 </dev/null; "
+                     "cat /tmp/.dvh-gui.log; rm -f /tmp/.dvh-gui.log",
+                     timeout=180, check=False)
+        log.debug("vh-gui restart: %s" % out.strip().replace("\n", " | "))
+        self.st.set(payload_set=False)
+        # the debugging port closing is the proof that the browser came back
+        # without our command line
+        for _ in range(10):
+            time.sleep(2)
+            if identify.tcp_open(self.host, CDP_PORT, timeout=1.5) == bool(self.opt.keep_cdp):
+                log.ok("GUI restarted; the debugging port is %s, as asked"
+                       % ("open" if self.opt.keep_cdp else "closed"))
+                return True
+        log.warn("the GUI restarted but tcp/%d is still %s"
+                 % (CDP_PORT, "closed" if self.opt.keep_cdp else "open"))
+        return True
+
+    def phase_finish(self, ctl, reboot=False):
+        """Leave the hub tidy: our files gone, the agent stopped."""
+        self.step("tidying up")
+        self.clear_payload(ctl)
+        if reboot:
+            ctl.sh("rm -rf %s %s" % (stage.HUB_DIR, " ".join(HUB_LEFTOVERS)),
+                   timeout=60, check=False)
+            log.ok("removed our files from the hub")
+            self.step("rebooting so the firmware picks up the new settings")
+            self._restart(ctl)
+            if wait_for_reboot(self.host):
+                log.ok("the hub is back up")
+            self.st.done("finish")
+            return
+        res = ctl.stop_agent(rm=(stage.HUB_DIR,) + HUB_LEFTOVERS)
+        if res and res.get("ok"):
+            log.ok("agent removed %d of our files and stopped" % len(res.get("removed", [])))
+        else:
+            log.warn("the agent did not confirm it stopped; it exits on its own at the "
+                     "next reboot, and with the payload gone it does not come back")
+        self.st.done("finish")
+
+    # ---- getting to root ------------------------------------------------
+    def root(self, ctl):
+        """An agent running as root on the hub, and BIOS_CNTL read through it."""
+        if self.usable_agent(ctl):
+            log.ok("an agent is already running on the hub")
+            self._orphan_agent(ctl)
+        else:
+            self.phase_root(ctl)
+        # BIOS_CNTL can only be read through the staged C helper, so put it
+        # there before anything looks at the lock bits
+        facts = stage.bios_cntl(ctl)
+        self.st.set(facts=facts)
+        self.facts = facts
+        self.report_facts(facts)
+        return facts
+
+    # ---- the whole thing ------------------------------------------------
+    def unlock(self):
+        self.identify()
+        reboot = False
+        done = False
+        with self.control() as ctl:
+            facts = self.root(ctl)
+            data = self.phase_backup(ctl)
+            img, patch = self.phase_patch(data)
+            if self.opt.no_write:
+                self.step("stopping before the write")
+                log.info("patched image: %s" % self.st.get("patched"))
+                return True
+
+            done = self.phase_write(ctl, img, patch, facts)
+
+            # Both the DXE rebuild and the microcode update need flashrom, and
+            # flashrom needs the lock off in hardware - so the one reboot that
+            # costs happens here and they share it.
+            if done and (self.opt.mode == "full" or self.opt.microcode):
+                facts = self.unlock_hardware(
+                    ctl, facts,
+                    "the firmware" if self.opt.mode == "full" else "the microcode")
+
+            if done and self.opt.mode == "full":
+                done = self.phase_full(ctl, facts)
+
+            if done and self.opt.microcode:
+                done = self.phase_microcode(ctl, facts)
+
+            if done and self.opt.boot_order:
+                # A convenience, and the last thing that happens: everything
+                # that matters is already written and verified, so nothing it
+                # can do is worth failing the run over. Attaching a display and
+                # pressing F11 does the same job.
+                from . import bootorder
+                try:
+                    bootorder.make_removable_first(ctl, self.st)
+                except Exception as e:
+                    log.warn("the boot order was left alone (%s). The unit boots as it "
+                             "did before; everything else is applied." % e)
+
+            # a unit that arrived with BIOS Lock on is still locked in hardware
+            # until it restarts, and the next thing anyone does with it is boot
+            # an installer, so reboot it rather than leave that to be remembered
+            reboot = (self.opt.reboot if self.opt.reboot is not None
+                      else bool(done and facts.get("ble")))
+            if done and not self.opt.keep_agent:
+                self.phase_finish(ctl, reboot=reboot)
+            elif done:
+                log.info("leaving the agent running")
+
+        # what THIS run concluded, not what some earlier run left on disk: the
+        # state file is for resuming, and reading it here once meant a run whose
+        # write failed could still be reported as a success
+        if done:
+            self.step("done")
+            # "after the next boot" is only true while the hardware still has
+            # BIOS Lock latched. Once this run has restarted it - which full
+            # mode and the microcode both need - the unit is already running
+            # with the fix, and saying otherwise sends people to reboot a box
+            # that has nothing left to pick up.
+            if facts.get("ble"):
+                log.ok("no BIOS password, Secure Boot off, BIOS Lock off after the "
+                       "next boot")
+                if not reboot:
+                    log.info("reboot it for the firmware to pick that up")
+            else:
+                log.ok("no BIOS password, Secure Boot off, BIOS Lock off, in effect now")
+            log.info("the unit's own untouched flash is kept at %s" % self.st.get("backup"))
+            freed = self.st.prune_images()
+            if freed:
+                log.debug("cleared %s of working copies" % log.human(freed))
+            return True
+        return False
+
+
+    # ---- reboot ---------------------------------------------------------
+    def reboot(self, attempts=2, use_agent=True):
+        """Restart the unit, by whichever route is open.
+
+        Worth having as a command of its own: a reboot clears the hub's shell
+        slots immediately, which is the only cure for an epsh that has stopped
+        serving sessions, and it is also what makes new BIOS settings take
+        effect.
+
+        The hub's own WebChannel is tried first because it needs no credentials
+        and no shell session, so it works on exactly the unit that has stopped
+        answering - which is when a reboot is wanted most.
+        """
+        self.identify()
+        if dapi.available() and dapi.reachable(self.host):
+            log.info("asking the hub's own control channel to restart it, which needs "
+                     "no shell session")
+            try:
+                with dapi.Dapi(self.host) as d:
+                    d.reboot()
+                log.ok("the restart was accepted")
+                return wait_for_reboot(self.host)
+            except dapi.DapiError as e:
+                log.warn("the control channel would not do it (%s); trying the usual "
+                         "routes" % e)
+        if use_agent:
+            with self.control() as ctl:
+                if self.usable_agent(ctl):
+                    log.ok("an agent is running; rebooting through it")
+                    ctl.sh("(sleep 2; /sbin/reboot) >/dev/null 2>&1 &",
+                           timeout=30, check=False)
+                    return wait_for_reboot(self.host)
+                log.info("no agent is running, so the shell is the only way to ask")
+
+        self._wait_out_last_session()
+        session = cli.Session(self.host, self.passwords()[0], attempts=attempts)
+        session.on_close = lambda: self.st.set(cli_closed_at=time.time())
+        with session.open():
+            sess = session
+            log.ok("logged into the CLI")
+            sess.run("system reboot", sync=False)
+            log.info("asked it to reboot")
+        return wait_for_reboot(self.host)
+
+    # ---- stock check and restore ---------------------------------------
+    def stockcheck(self):
+        """Report how stock this unit is, writing nothing."""
+        from . import restore
+        self.identify()
+        with self.control() as ctl:
+            self.root(ctl)
+            data = self.phase_backup(ctl)
+            self.step("what state this unit is in")
+            facts = restore.stock_facts(data)
+            restore.print_stock_facts(facts)
+            ref = self.st.get("backup")
+            if ref and os.path.exists(ref):
+                self.step("against the reference image")
+                restore.report_diff(data, restore.load_reference(ref))
+            if not self.opt.keep_agent:
+                self.phase_finish(ctl)
+        self.st.set(stock_facts=facts)
+        return facts
+
+    def restore_stock(self, reference=None, reboot=True):
+        """Erase and write the BIOS region back to a reference image."""
+        from . import restore
+        self.identify()
+        ref_path = reference or self.st.get("backup")
+        if not ref_path:
+            self.fail("no reference image: this unit has no backup kept yet, so there is "
+                      "nothing to go back to")
+        ref = restore.load_reference(ref_path)
+        log.info("reference: %s (sha256 %s)" % (ref_path, stage.sha(ref)[:16]))
+        with self.control() as ctl:
+            facts = self.root(ctl)
+            data = self.phase_backup(ctl)
+
+            if facts.get("ble"):
+                # flashrom cannot write the BIOS region while BIOS Lock is on,
+                # and a restore puts the lock back - so a unit restored once and
+                # rebooted cannot be restored again until it is unlocked. The
+                # NVRAM patch clears the lock and does work while it is on,
+                # through the firmware's own window, so do that first.
+                self.step("BIOS Lock is on, so clearing it before the restore")
+                log.info("flashrom cannot write the BIOS region while the lock is on, "
+                         "and the fix that clears it works through the firmware's own "
+                         "write window")
+                img, patch = self.phase_patch(data)
+                if patch and not self.phase_write(ctl, img, patch, facts):
+                    self.fail("could not clear BIOS Lock, so the restore cannot write")
+                self.step("rebooting so the hardware picks the lock up")
+                self._restart(ctl)
+                if not wait_for_reboot(self.host):
+                    self.fail("the unit did not come back after the reboot")
+                self._wait_until_ready()
+                facts = self.root(ctl)
+                if facts.get("ble"):
+                    self.fail("BIOS Lock is still on after clearing it and rebooting, so "
+                              "the BIOS region cannot be written")
+                log.ok("BIOS Lock is off, so the restore can write")
+                data = self.phase_backup(ctl)
+
+            self.step("what differs from the reference")
+            restore.report_diff(data, ref)
+            log.info("only the BIOS region is written; the ME's own area drifts on every "
+                     "boot and is left alone")
+            if not self.ask("erase and rewrite the BIOS region of %s from %s?"
+                            % (self.host, os.path.basename(ref_path))):
+                self.fail("not writing")
+            self.step("writing the reference back")
+            ok, out = restore.write_reference(ctl, ref)
+            if not ok or "Failed" in out:
+                log.warn("flashrom reported a problem writing the BIOS region; the "
+                         "read-back below is what decides")
+            self.step("verifying by reading the chip back")
+            back, _ = stage.read_flash(ctl, self.st.file("after-restore.bin"),
+                                       label="after-restore")
+            left = restore.block_diff(back, ref, *restore.BIOS_REGION)
+            if left:
+                log.fail("%d blocks in the BIOS region still differ from the reference"
+                         % len(left))
+                for o, n in left[:10]:
+                    log.fail("  block %#09x, %d bytes" % (o, n))
+                self.fail("the restore did not complete, so the unit is part way back. "
+                          "Nothing is broken by this - run the same command again and it "
+                          "carries on. If flashrom refused the write, check BIOS Lock: "
+                          "it has to be off for flashrom to touch the BIOS region.")
+            log.ok("the whole BIOS region matches the reference byte for byte")
+            after = restore.stock_facts(back)
+            restore.print_stock_facts(after)
+            self.st.set(restored_sha=stage.sha(back), stock_facts=after)
+            self.st.done("restore")
+            # the unit is stock in NVRAM but still running with the old settings
+            self.phase_finish(ctl, reboot=reboot)
+        return True
+
+
+def choose_writer(facts, want="auto"):
+    """Which writer can actually reach the BIOS region, given these facts.
+
+    Returns (writer, warning or None). Getting it wrong is quiet: flashrom reads
+    the region permissions once at startup and calls the BIOS region read-only
+    when BIOS Lock is on, so it changes no bytes and **reports success**. The spi
+    writer opens the firmware's own write window with SmiFlash's write-enable
+    SMI, which sets InSMM.STS and does not clear it on the way out, so ordinary
+    cycles from the OS reach the region.
+
+    The afu writer is never chosen: its program and erase commands are gated on
+    the BIOS Guard protocol, which this platform does not publish.
+    """
+    locked = bool(facts.get("ble") or facts.get("smm_bwp"))
+    if want == "flashrom" and facts.get("smm_bwp"):
+        return "spi", ("SMM_BWP is set and flashrom cannot open the InSMM.STS window, "
+                       "so it would change no bytes while reporting success; using the "
+                       "spi writer instead")
+    if want != "auto":
+        return want, None
+    return ("spi" if locked else "flashrom"), None
+
+
+def _switch_value(shown):
+    """The switch string out of `devtools show-cmdline-switch` output."""
+    lines = [ln.strip() for ln in shown.splitlines() if ln.strip()]
+    body = [ln for ln in lines
+            if not ln.lower().startswith("custom command line switches")]
+    return " ".join(body).strip()
+
+
+def wait_for_reboot(host, timeout=420):
+    """Wait for the hub to go away and come back on tcp/22."""
+    start = time.time()
+    went = False
+    while time.time() - start < timeout:
+        up = identify.tcp_open(host, 22, timeout=2)
+        if not up:
+            went = True
+        elif went:
+            log.info("back after %.0fs" % (time.time() - start))
+            return True
+        time.sleep(3)
+    log.warn("it did not come back within %ds" % timeout)
+    return False

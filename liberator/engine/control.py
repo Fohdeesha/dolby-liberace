@@ -1,0 +1,316 @@
+"""Control server and the flag_devtools payload that reaches it.
+
+The hub's CEF app runs as root with --no-sandbox, and the CLI's own
+``devtools set-cmdline-switch`` writes an arbitrary string to
+``/usr/dolby/data/poweruser/flag_devtools``. That file is read twice: the GUI
+splits it on whitespace and keeps the tokens that are whitelisted switches, and
+CEF then runs it through ``/bin/sh`` because
+``--browser-subprocess-path`` points at it and ``--renderer-cmd-prefix`` is
+``/bin/sh``. Semicolons separate shell commands, so the same bytes are both a
+switch list and a root shell script.
+
+The script fetches the agent from this server, starts it (the agent daemonises
+itself) and then execs the real GUI binary so the hub's browser keeps running.
+"""
+import json
+import os
+import socket
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import blobs, util
+
+FLAG_PATH = "/usr/dolby/data/poweruser/flag_devtools"
+AGENT_PATH = "/tmp/.dvh-agent"
+PIDFILE = "/tmp/.dvh-agent.pid"
+WORKDIR = "/tmp/.dvh"
+GUI_BINARY = "/usr/bin/gui"
+AGENT_SRC = None   # resolved through blobs.path("hub", "agent.py")
+
+
+def payload(server, port, cdp_port=9222, gui=GUI_BINARY, flag_path=FLAG_PATH):
+    """The polyglot flag_devtools string: a CEF switch list and a shell script."""
+    url = "http://%s:%d/a" % (server, port)
+    # CEF keeps restarting the renderer this script stands in for, so these
+    # commands run again every few seconds for as long as the payload is in
+    # place. The agent's pidfile is what makes all but the first run a no-op,
+    # so nothing here may disturb a running agent.
+    script = ";".join([
+        "busybox wget -q -O %s %s" % (AGENT_PATH, url),
+        "python3 %s" % AGENT_PATH,
+        'exec %s "$@"' % gui,
+    ])
+    switches = ["--renderer-cmd-prefix=/bin/sh", "--browser-subprocess-path=%s" % flag_path]
+    if cdp_port:
+        switches.insert(0, "--remote-debugging-port=%d" % cdp_port)
+    return "%s ;%s;" % (" ".join(switches), script)
+
+
+def plain_switches(cdp_port=9222):
+    """What to leave behind instead of the payload. Empty string means none."""
+    return "--remote-debugging-port=%d" % cdp_port if cdp_port else ""
+
+
+def local_ip(peer):
+    """The address of ours that `peer` would reply to."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((peer, 9))
+        return s.getsockname()[0]
+    finally:
+        s.close()
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    server_version = "dvh/1"
+
+    def log_message(self, *a):
+        pass
+
+    @property
+    def ctl(self):
+        return self.server.ctl
+
+    def _send(self, body, ctype="text/plain", code=200):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    @property
+    def runid(self):
+        return self.headers.get("X-Dvh-Run") or ""
+
+    def do_GET(self):
+        peer = self.client_address[0]
+        path = self.path.split("?", 1)[0]
+        if path == "/a":
+            self.ctl.agent_fetches += 1
+            self.ctl.note("%s fetched the agent" % peer)
+            self._send(self.ctl.agent_source(), "text/x-python")
+        elif path == "/job":
+            self._send(self.ctl.take_job(peer, self.runid), "application/json")
+        elif path.startswith("/f/"):
+            name = os.path.basename(path[3:])
+            full = os.path.join(self.ctl.servedir, name)
+            if not os.path.isfile(full):
+                self._send("no such file", code=404)
+                return
+            with open(full, "rb") as f:
+                data = f.read()
+            self.ctl.note("%s downloaded %s (%s)" % (peer, name, util.human(len(data))))
+            self._send(data, "application/octet-stream")
+        elif path == "/ping":
+            self._send("ok")
+        else:
+            self._send("", code=404)
+
+    def do_POST(self):
+        peer = self.client_address[0]
+        path = self.path.split("?", 1)[0]
+        n = int(self.headers.get("Content-Length") or 0)
+        body = b""
+        while len(body) < n:
+            chunk = self.rfile.read(min(1 << 20, n - len(body)))
+            if not chunk:
+                break
+            body += chunk
+        if path == "/hello":
+            try:
+                self.ctl.on_hello(peer, json.loads(body.decode("utf-8")), self.runid)
+            except ValueError:
+                self.ctl.note("%s sent an unreadable hello" % peer)
+        elif path.startswith("/result/"):
+            self.ctl.on_result(path[len("/result/"):], body)
+        elif path.startswith("/upload/"):
+            name = os.path.basename(path[len("/upload/"):])
+            dest = os.path.join(self.ctl.uploaddir, name)
+            with open(dest, "wb") as f:
+                f.write(body)
+            self.ctl.note("%s uploaded %s (%s)" % (peer, name, util.human(len(body))))
+            self.ctl.uploads[name] = dest
+        self._send("ok")
+
+
+class _Server(ThreadingHTTPServer):
+    """One hub's control server, and only one.
+
+    `allow_reuse_address` is off on purpose. With it on - which is the default -
+    a second server asking for a port that is already serving binds it anyway,
+    and then two runs share a port: each agent's requests land on whichever
+    server accepts first, the runid check tells the wrong agent to stand down,
+    and both runs break. Off, the second bind fails and the caller steps to the
+    next port, which is what keeps several units apart.
+    """
+
+    allow_reuse_address = False
+    daemon_threads = True
+
+
+class Control:
+    """HTTP control channel to the on-hub agent."""
+
+    def __init__(self, hub_host, port=8399, servedir=None, uploaddir=None, bind="0.0.0.0",
+                 tries=20, runid=None, prefer=None):
+        self.hub_host = hub_host
+        self.advertise = local_ip(hub_host)
+        self.servedir = servedir or os.getcwd()
+        self.uploaddir = uploaddir or os.getcwd()
+        self.uploads = {}
+        self.facts = None
+        self.hello_at = None
+        # whether the hub ever reached us at all. The difference between
+        # 'it could not connect' and 'it connected and then went wrong' is
+        # the difference between a blocked port and a real fault.
+        self.agent_fetches = 0
+        # The id identifies the agent this tool is driving on THIS hub, not one
+        # invocation of it: a later command has to recognise the agent an earlier
+        # one left running, or it would tell it to stand down and go through the
+        # CLI all over again. The caller passes the id it keeps per hub.
+        self.runid = runid or uuid.uuid4().hex[:12]
+        self._strangers = set()
+        self._lock = threading.Lock()
+        self._queue = []
+        self._results = {}
+        self._next_id = 1
+        # the machine this runs on is often shared, so step past a busy port
+        last = None
+        # `prefer` is the port an agent already on the hub is polling, which
+        # is worth one try before the ordinary scan; everything after it
+        # starts from the base port again so the choice does not drift
+        # upwards run after run as ports sit in TIME_WAIT.
+        order = ([prefer] if prefer and prefer != port else []) + \
+            list(range(port, port + max(tries, 1)))
+        for candidate in order:
+            try:
+                self.httpd = _Server((bind, candidate), _Handler)
+                self.port = candidate
+                break
+            except OSError as e:
+                last = e
+        else:
+            raise OSError("no free port in %d..%d (%s)" % (port, port + tries - 1, last))
+        if self.port != port:
+            util.warn("port %d was busy, using %d" % (port, self.port))
+        self.httpd.ctl = self
+        self.httpd.daemon_threads = True
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    # ---- lifecycle ------------------------------------------------------
+    def __enter__(self):
+        self._thread.start()
+        util.info("control server on %s:%d (hub reaches us at %s)"
+                  % (self.httpd.server_address[0], self.port, self.advertise))
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        return False
+
+    def note(self, msg):
+        util.debug(msg)
+
+    def agent_source(self):
+        src = blobs.read("hub", "agent.py").decode("utf-8")
+        return (src.replace("__SERVER__", "http://%s:%d" % (self.advertise, self.port))
+                   .replace("__HUBID__", self.hub_host)
+                   .replace("__RUNID__", self.runid))
+
+    def payload(self, cdp_port=9222, gui=GUI_BINARY):
+        return payload(self.advertise, self.port, cdp_port=cdp_port, gui=gui)
+
+    # ---- agent side -----------------------------------------------------
+    STAND_DOWN = json.dumps({"op": "exit", "id": -1, "rm": []})
+
+    def take_job(self, peer, runid=""):
+        # An agent left over from an earlier run polls this server too, and it
+        # would otherwise take a job and then be restarted in the middle of it.
+        # Each run has its own id, baked into the agent it serves, so anything
+        # else is told to go away.
+        if runid != self.runid:
+            with self._lock:
+                if peer not in self._strangers:
+                    self._strangers.add(peer)
+                    util.warn("an agent that is not ours is polling from %s; telling it "
+                              "to stop" % peer)
+            return self.STAND_DOWN
+        with self._lock:
+            if not self._queue:
+                return ""
+            return json.dumps(self._queue.pop(0))
+
+    def on_result(self, job_id, body):
+        with self._lock:
+            try:
+                self._results[int(job_id)] = json.loads(body.decode("utf-8"))
+            except (ValueError, TypeError):
+                self._results[int(job_id)] = {"ok": False, "error": "unreadable result"}
+
+    def on_hello(self, peer, facts, runid=""):
+        if runid != self.runid:
+            util.debug("ignoring a hello from an agent of an earlier run (%s)" % peer)
+            return
+        self.facts = facts
+        self.hello_at = time.time()
+        util.ok("agent checked in from %s as uid %s (%s)"
+                % (peer, facts.get("uid"), facts.get("cpu", "unknown cpu")))
+
+    # ---- tool side ------------------------------------------------------
+    def wait_hello(self, timeout=240, since=None):
+        """Block until the agent checks in. Returns its facts, or None."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.hello_at and (since is None or self.hello_at > since):
+                return self.facts
+            time.sleep(1.0)
+        return None
+
+    def call(self, op, timeout=300, **kw):
+        """Queue one job and wait for its result."""
+        with self._lock:
+            job_id = self._next_id
+            self._next_id += 1
+            job = dict(kw)
+            job["op"] = op
+            job["id"] = job_id
+            self._queue.append(job)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self._lock:
+                if job_id in self._results:
+                    return self._results.pop(job_id)
+            time.sleep(0.3)
+        raise TimeoutError("the agent did not answer job %d (%s) in %ds" % (job_id, op, timeout))
+
+    def sh(self, cmd, timeout=300, check=True):
+        res = self.call("sh", timeout=timeout, cmd=cmd, limit=max(timeout - 15, 20))
+        if check and (not res.get("ok") or res.get("rc") not in (0, None)):
+            raise RuntimeError("hub command failed (rc=%s): %s\n%s"
+                               % (res.get("rc"), cmd, res.get("out", res.get("error", ""))))
+        return res.get("out", "")
+
+    def alive(self):
+        # an idle agent backs its polling off to ten seconds, and it retries a
+        # failed poll, so give it comfortably more than that to answer
+        try:
+            res = self.call("facts", timeout=45)
+            return res.get("ok") and res.get("uid") == 0
+        except TimeoutError:
+            return False
+
+    def stop_agent(self, rm=(), timeout=90):
+        """Last job: remove our files and exit. Returns what the agent removed."""
+        try:
+            return self.call("exit", timeout=timeout, rm=list(rm))
+        except TimeoutError:
+            return None

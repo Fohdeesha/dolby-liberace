@@ -1,0 +1,442 @@
+"""Work out what to change in a unit's own BIOS image, and check every step.
+
+Carried over from the hand-driven `fix/dolby_fix.py` with three changes: it
+raises instead of calling SystemExit, so a failure can be reported in a window
+rather than killing the process; the UEFITool binaries are found per platform
+through `blobs`; and `print` goes through the log.
+
+Every change in nvram mode only clears bits, so writing it needs no erase. Full
+mode also rebuilds two modules in the DXE volume, which does need one - and
+because the volume is LZMA compressed, a one-byte change inside a module
+re-emits the whole compressed section: measured 2.17 MB over 8648 runs between
+`jon_nvfix.bin` and `jon_fullfix.bin`. That is why full mode is a different
+class of risk from nvram mode, and why nothing is rebooted until every written
+byte has been read back and compared.
+"""
+import argparse, hashlib, os, shutil, struct, subprocess, sys, tempfile, uuid
+
+from . import blobs, util
+
+
+class FixError(Exception):
+    """The image is not what this tool knows how to patch."""
+
+
+class AlreadyFull(FixError):
+    """The DXE modules on this image are already the rebuilt ones.
+
+    A FixError so that anything which only cares about "it did not build" still
+    catches it, and its own type so the thing that does care can tell the
+    difference between work already done and work that cannot be done.
+    """
+
+
+NVRAM_FS_GUID = uuid.UUID("FA4974FC-AF1D-4E5D-BDC5-DACD6D27BAEC").bytes_le
+NVAR_FILE_GUID = uuid.UUID("CEF5B9A3-476D-497F-9FDC-E98143E0422C").bytes_le
+STOCK_ADMIN_HASH = bytes.fromhex("3350a1792864de2eb4d4452044b7bdefc826e4d5")
+
+AMITSE_GUID = "B1DA0ADF-4F77-4070-A88E-BFFE1C60529A"
+SETUP_GUID = "899407D7-99FE-43D8-9A21-79EC328CAC21"
+
+# Variables that hold TPM state. Nothing here may be modified: the rootfs key for the
+# eMMC lives in the TPM's own NV (index 0x1d01b72) and a clear would destroy it.
+TPM_VARS = ("TPMPERBIOSFLAGS", "AMITCGPPIVAR", "TpmServFlags", "TcgInternalSyncFlag")
+
+
+def u16(b, o): return struct.unpack_from("<H", b, o)[0]
+def u24(b, o): return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16)
+
+
+def entry_layout(buf, o):
+    size = u16(buf, o + 4)
+    nxt = u24(buf, o + 6)
+    attr = buf[o + 9]
+    p = o + 10
+    name = None
+    if not attr & 0x08:
+        p += 16 if attr & 0x04 else 1
+        if attr & 0x02:
+            e = buf.index(b"\0", p)
+            name = buf[p:e].decode("ascii", "replace")
+            p = e + 1
+        else:
+            e = p
+            while buf[e:e + 2] != b"\0\0":
+                e += 2
+            name = buf[p:e].decode("utf-16le", "replace")
+            p = e + 2
+    return size, nxt, attr, name, p, o + size
+
+
+def walk(buf, start, end):
+    o = start
+    while o + 10 <= end and buf[o:o + 4] == b"NVAR":
+        size = u16(buf, o + 4)
+        if size < 10 or o + size > end:
+            break
+        yield o
+        o += size
+
+
+def chain(buf, o, end):
+    seen = []
+    while True:
+        seen.append(o)
+        nxt = u24(buf, o + 6)
+        if nxt in (0xFFFFFF, 0) or o + nxt >= end or buf[o + nxt:o + nxt + 4] != b"NVAR":
+            return seen
+        o = o + nxt
+
+
+def find_nvram_stores(img):
+    stores = []
+    for vo in range(0, len(img), 0x10000):
+        if img[vo + 0x28:vo + 0x2C] != b"_FVH":
+            continue
+        hlen = u16(img, vo + 0x30)
+        fo = img.find(NVAR_FILE_GUID, vo + hlen, vo + 0x400)
+        if fo < 0 or (fo - vo) % 8 or img[fo + 0x18:fo + 0x1C] != b"NVAR":
+            continue
+        fsize = u24(img, fo + 0x14)
+        stores.append((vo, fo + 0x18, fo + fsize))
+    return stores
+
+
+def patch_nvram(img, keep_bios_lock, keep_pk):
+    counts = {"AMITSESetup": 0, "SecureBootSetup": 0, "Setup.BiosLock": 0,
+              "stock_hash_cleared": 0, "PK.invalidated": 0, "FactoryKeyProvision": 0,
+              "PK.entries": 0, "PK.valid": 0}
+    log = []
+    touched = set()
+
+    def put(off, val):
+        if img[off] != val:
+            touched.add(off)
+            img[off] = val
+
+    def handle(start, end, depth):
+        for o in walk(img, start, end):
+            size, nxt, attr, name, dstart, dend = entry_layout(img, o)
+            if name == "StdDefaults" and not attr & 0x10:
+                handle(dstart, dend, depth + 1)
+                continue
+            if name in TPM_VARS:
+                continue
+            if name == "PK" and not keep_pk:
+                # Deleting the Platform Key is what actually turns Secure Boot off: with no PK
+                # the firmware reports SetupMode=1 and SecureBoot=0, and
+                # DxeImageVerificationHandler returns success for every image. Clearing the
+                # Valid bit is exactly how the firmware itself deletes an NVAR entry, and a
+                # 1 -> 0 bit change is what flash allows without an erase.
+                for e in chain(img, o, end):
+                    counts["PK.entries"] += 1
+                    if img[e + 9] & 0x80:
+                        counts["PK.valid"] += 1
+                        put(e + 9, img[e + 9] & ~0x80)
+                        counts["PK.invalidated"] += 1
+                        log.append(f"PK entry {e:#x}: Valid bit cleared (platform -> Setup Mode)")
+                    else:
+                        log.append(f"PK entry {e:#x}: already invalid, nothing to do")
+                continue
+            if name not in ("AMITSESetup", "SecureBootSetup", "Setup"):
+                continue
+            for e in chain(img, o, end):
+                es, en, ea, enm, ds, de = entry_layout(img, e)
+                if ea & 0x10:
+                    raise FixError(f"{name} entry at {e:#x} has an extended header; refusing to edit it")
+                dlen = de - ds
+                if name == "AMITSESetup" and dlen == 0x8D:
+                    if img[ds:ds + 0x8C].strip(b"\0"):
+                        if STOCK_ADMIN_HASH in img[ds:ds + 0x8C]:
+                            counts["stock_hash_cleared"] += 1
+                        for i in range(ds, ds + 0x8C):
+                            put(i, 0)
+                        log.append(f"cleared passwords in AMITSESetup entry {e:#x}")
+                    counts["AMITSESetup"] += 1
+                elif name == "SecureBootSetup" and dlen == 7:
+                    log.append(f"SecureBootSetup entry {e:#x}: Attempt Secure Boot {img[ds]} -> 0")
+                    put(ds, 0)
+                    counts["SecureBootSetup"] += 1
+                    # byte 2 is Factory Key Provision. SecureBootDXE re-enrols Dolby's PK/KEK/db
+                    # from the firmware volume whenever this is 1 and the platform is in Setup
+                    # Mode, which would undo the PK deletion on the very next boot.
+                    if img[ds + 2] != 0:
+                        log.append(f"SecureBootSetup entry {e:#x}: Factory Key Provision {img[ds + 2]} -> 0")
+                        put(ds + 2, 0)
+                        counts["FactoryKeyProvision"] += 1
+                elif name == "Setup" and dlen == 0x104F and not keep_bios_lock:
+                    if img[ds + 0x8E2] != 0:
+                        log.append(f"Setup entry {e:#x}: BIOS Lock {img[ds + 0x8E2]} -> 0")
+                    put(ds + 0x8E2, 0)
+                    counts["Setup.BiosLock"] += 1
+
+    stores = find_nvram_stores(img)
+    if not stores:
+        raise FixError("found no NVRAM store")
+    if len(stores) > 2:
+        raise FixError(f"found {len(stores)} NVRAM stores, expected 1 or 2")
+    util.info(f"NVRAM stores: {len(stores)} " + " ".join(f"{vo:#x}" for vo, _, _ in stores))
+    for vo, s, e in stores:
+        handle(s, e, 0)
+    return stores, counts, log, touched
+
+
+def tpm_var_ranges(img, stores):
+    """Byte ranges of every TPM-related variable entry, for the do-not-touch assertion."""
+    out = []
+    for vo, s, e in stores:
+        for o in walk(img, s, e):
+            size, nxt, attr, name, ds, de = entry_layout(img, o)
+            if name in TPM_VARS:
+                for c in chain(img, o, e):
+                    cs = u16(img, c + 4)
+                    out.append((c, c + cs))
+    return out
+
+
+def u16le(s):
+    return s.encode("utf-16le")
+
+
+def module_patches():
+    old = u16le('"Scotland-sudden-south-mayor"') + b"\0\0"
+    new = u16le('"EMPTY_DATA"')
+    new = new + b"\0" * (len(old) - len(new))
+    sb_find = "0A82450A01000000000000000287020000000029020F0F331734176028"
+    sb_repl = "0A82450A00000000000000000287020000000029020F0F331734176028"
+    at_find = "05913517361762282F00000014100001005B06000000010907040000000009070300200001"
+    at_repl = "05913517361762282F00000014100001005B06000000000907040020000009070300000001"
+    bl_find = "05913E083F0849010100E208101000010009070400000000090703000000015B06000000015B0601000001"
+    bl_repl = "05913E083F0849010100E208101000010009070400000000090703000000015B06000000005B0601000000"
+    return [
+        (AMITSE_GUID, old.hex().upper(), new.hex().upper(), "AMITSE: default admin password -> none"),
+        (SETUP_GUID, sb_find, sb_repl, "Setup: show the Secure Boot page"),
+        (SETUP_GUID, at_find, at_repl, "Setup: Attempt Secure Boot default Disabled"),
+        (SETUP_GUID, bl_find, bl_repl, "Setup: BIOS Lock default Disabled"),
+    ]
+
+
+def full_mode_available(tools=None):
+    """Can full mode run here? It needs UEFIExtract and UEFIReplace."""
+    for name in ("UEFIExtract", "UEFIReplace"):
+        exe = name + (".exe" if sys.platform.startswith("win") else "")
+        if not os.path.exists(os.path.join(tools or blobs.path("uefitool"), exe)):
+            return False
+    return True
+
+
+def _tool(tools, name):
+    """UEFITool's binary for this platform, checked before it is used."""
+    exe = name + (".exe" if sys.platform.startswith("win") else "")
+    p = os.path.join(tools or blobs.path("uefitool"), exe)
+    if not os.path.exists(p):
+        raise FixError(
+            "full mode needs %s and this build does not have it at %s. nvram mode needs "
+            "nothing extra." % (exe, p))
+    return p
+
+
+def extract_body(tools, image, guid, work, tag):
+    outdir = os.path.join(work, tag)
+    r = subprocess.run([_tool(tools, "UEFIExtract"), image, guid, "-o", outdir, "-m", "body", "-t", "10"],
+                       capture_output=True, text=True)
+    p = os.path.join(outdir, "body.bin")
+    if not os.path.exists(p):
+        # say why, the way replace_body does: when this fails on somebody
+        # else's unit, UEFIExtract's own complaint is the whole diagnosis
+        why = " ".join(x.strip() for x in (r.stdout, r.stderr) if x and x.strip())
+        raise FixError("could not extract the PE32 body of %s from %s%s"
+                       % (guid, image, (": " + why[:300]) if why else ""))
+    return open(p, "rb").read()
+
+
+def replace_body(tools, image, guid, body_path, out):
+    r = subprocess.run([_tool(tools, "UEFIReplace"), image, guid, "10", body_path, "-o", out],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not os.path.exists(out):
+        raise FixError(f"UEFIReplace failed for {guid}: {r.stdout} {r.stderr}")
+
+
+def patch_modules(tools, stage_img, work):
+    stage = os.path.join(work, "stage.bin")
+    open(stage, "wb").write(stage_img)
+    wanted = {}
+    todo = 0
+    for guid, find, repl, why in module_patches():
+        if guid not in wanted:
+            wanted[guid] = bytearray(extract_body(tools, stage, guid, work, "orig-" + guid[:8]))
+        fb, rb = bytes.fromhex(find), bytes.fromhex(repl)
+        n = wanted[guid].count(fb)
+        if n == 0 and wanted[guid].count(rb) == 1:
+            util.info(f"  {why}: already done on this unit")
+            continue
+        if n != 1:
+            raise FixError(f"{why}: pattern found {n} times (expected 1); nothing written")
+        i = wanted[guid].find(fb)
+        wanted[guid][i:i + len(fb)] = rb
+        util.info(f"  {why} (module offset {i:#x})")
+        todo += 1
+    if not todo:
+        raise AlreadyFull("every module patch is already on this image")
+    cur = stage
+    for k, (guid, body) in enumerate(wanted.items()):
+        bp = os.path.join(work, f"new-{guid[:8]}.pe")
+        open(bp, "wb").write(body)
+        nxt = os.path.join(work, f"step{k + 1}.bin")
+        replace_body(tools, cur, guid, bp, nxt)
+        cur = nxt
+    out = bytearray(open(cur, "rb").read())
+    if len(out) != len(stage_img):
+        raise FixError("rebuilt image changed size; nothing written")
+    for guid, body in wanted.items():
+        got = extract_body(tools, cur, guid, work, "check-" + guid[:8])
+        if got != bytes(body):
+            raise FixError(f"verification failed: {guid} in the rebuilt image differs from the patched module")
+    lo = hi = None
+    for i in range(len(out)):
+        if out[i] != stage_img[i]:
+            lo = i if lo is None else lo
+            hi = i
+    vol = dxe_volume_range(stage_img)
+    if lo is None or not (vol[0] <= lo and hi < vol[1]):
+        raise FixError(f"rebuilt image changed bytes outside the DXE volume ({lo}, {hi}); nothing written")
+    util.info(f"  module changes confined to {lo:#x}-{hi:#x} (DXE volume {vol[0]:#x}-{vol[1]:#x})")
+    return out
+
+
+def dxe_volume_range(img):
+    best = None
+    for vo in range(0xA00000, 0x1000000, 0x10000):
+        if img[vo + 0x28:vo + 0x2C] == b"_FVH":
+            ln = struct.unpack_from("<Q", img, vo + 0x20)[0]
+            if best is None or ln > best[1] - best[0]:
+                best = (vo, vo + ln)
+    return best
+
+
+def compute_nvram_patch(data, keep_bios_lock=False, keep_pk=False):
+    """Patch a dump's NVRAM in memory and return (image, patch, counts, log).
+
+    `patch` is a sorted list of (offset, old, new); every entry is a 1 -> 0 bit
+    change inside a live NVRAM store, so applying it needs no flash erase.
+    Every self-check runs here, and any failure raises SystemExit before a
+    caller can write anything.
+    """
+    img = bytearray(data)
+    if len(img) != 16 * 1024 * 1024 or u16(img, 0x10) != 0xA55A or img[0x12:0x14] != b"\xf0\x0f":
+        raise FixError("not a 16 MB Intel flash image")
+    orig = bytes(img)
+
+    stores = find_nvram_stores(img)
+    tpm_ranges = tpm_var_ranges(img, stores)
+
+    stores, counts, log, touched = patch_nvram(img, keep_bios_lock, keep_pk)
+
+    if counts["SecureBootSetup"] < 1 or counts["AMITSESetup"] < 1:
+        raise FixError("NVRAM layout not as expected; nothing written")
+    if not keep_pk and counts["PK.invalidated"] < 1:
+        # a unit that has been through this already has no valid Platform Key, so
+        # it is in Setup Mode with Secure Boot off and there is nothing to clear
+        if counts["PK.valid"]:
+            raise FixError("a valid Platform Key is present but was not invalidated; nothing written")
+        if counts["PK.entries"]:
+            log.append("every Platform Key entry is already invalid: the platform is in Setup Mode")
+        else:
+            log.append("no Platform Key entry at all: the platform has nothing to enforce with")
+
+    # every changed byte must be one we meant to change ...
+    diff = {i for i in range(len(img)) if img[i] != orig[i]}
+    if diff != touched:
+        raise FixError(f"unexpected byte changes ({len(diff - touched)} extra); nothing written")
+    # ... must live inside an NVRAM store ...
+    for i in sorted(diff):
+        if not any(s <= i < e for _, s, e in stores):
+            raise FixError(f"NVRAM patch touched {i:#x} outside the NVRAM stores; nothing written")
+    # ... must not land inside any TPM variable ...
+    for i in sorted(diff):
+        for lo, hi in tpm_ranges:
+            if lo <= i < hi:
+                raise FixError(f"patch touched TPM variable bytes at {i:#x}; nothing written")
+    # ... and must only clear bits, so the patch can be programmed without an erase.
+    for i in sorted(diff):
+        if img[i] & ~orig[i]:
+            raise FixError(f"patch sets bits at {i:#x} ({orig[i]:#04x} -> {img[i]:#04x}); nothing written")
+
+    log.append(f"TPM variables untouched ({len(tpm_ranges)} entries checked: {', '.join(TPM_VARS)})")
+    log.append(f"NVRAM bytes changed: {len(diff)}")
+    return img, sorted((i, orig[i], img[i]) for i in diff), counts, log
+
+
+def compute_full_patch(data, keep_bios_lock=False, keep_pk=False, tools=None,
+                       workdir=None):
+    """The full-mode image: the NVRAM patch plus the two DXE module patches.
+
+    Returns (image, nvram_patch, counts, log, dxe_range). The DXE range is where
+    the rebuilt modules landed, which is what has to be erased and written -
+    everything outside it is identical to the image that went in, and that is
+    checked rather than assumed.
+
+    Because the DXE volume is LZMA compressed, a few bytes changed inside a
+    module re-emit the whole compressed section: measured 2.17 MB over 8648 runs
+    on this firmware. So this is not a byte patch like the NVRAM one, and
+    writing it needs an erase.
+    """
+    img, patch, counts, lines = compute_nvram_patch(data, keep_bios_lock, keep_pk)
+    work = workdir or tempfile.mkdtemp(prefix="liberator-full-")
+    made_work = workdir is None
+    try:
+        full = patch_modules(tools, bytes(img), work)
+    finally:
+        if made_work:
+            shutil.rmtree(work, ignore_errors=True)
+    before = bytes(img)
+    lo = hi = None
+    for i in range(len(full)):
+        if full[i] != before[i]:
+            lo = i if lo is None else lo
+            hi = i
+    if lo is None:
+        raise FixError("full mode changed nothing, which cannot be right")
+    vol = dxe_volume_range(before)
+    if not (vol[0] <= lo and hi < vol[1]):
+        raise FixError("full mode changed bytes outside the DXE volume; nothing written")
+    return bytes(full), patch, counts, lines, (lo, hi)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Fix a Dolby Voice Hub (CID1007) BIOS dump: no default password, Secure Boot off, BIOS Lock off. Never touches the TPM.")
+    ap.add_argument("dump")
+    ap.add_argument("out")
+    ap.add_argument("--mode", choices=["nvram", "full"], default="nvram")
+    ap.add_argument("--tools", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+    ap.add_argument("--keep-bios-lock", action="store_true")
+    ap.add_argument("--keep-pk", action="store_true",
+                    help="leave the Platform Key enrolled (Secure Boot will stay ON)")
+    ap.add_argument("--emit-patch", metavar="FILE",
+                    help="also write the NVRAM byte patch as 'offset old new' lines")
+    a = ap.parse_args()
+
+    img, patch, counts, log = compute_nvram_patch(
+        open(a.dump, "rb").read(), a.keep_bios_lock, a.keep_pk)
+    for l in log:
+        util.info("  " + l)
+    util.info("NVRAM: %s" % (counts,))
+
+    if a.emit_patch:
+        with open(a.emit_patch, "w", newline="\n") as f:
+            for off, old, new in patch:
+                f.write("%#09x %#04x %#04x\n" % (off, old, new))
+        util.info(f"wrote {a.emit_patch} ({len(patch)} byte changes)")
+
+    if a.mode == "full":
+        work = tempfile.mkdtemp(prefix="dolbyfix-", dir=os.path.dirname(os.path.abspath(a.out)))
+        try:
+            img = patch_modules(a.tools, bytes(img), work)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    open(a.out, "wb").write(img)
+    util.info(f"wrote {a.out} ({a.mode}) sha256 {hashlib.sha256(img).hexdigest()}")
+
+
+if __name__ == "__main__":
+    main()
