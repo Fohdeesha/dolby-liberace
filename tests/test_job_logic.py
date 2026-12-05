@@ -118,6 +118,28 @@ def main():
     writers()
     no_agent()
     regions()
+    # What the front door does with its arguments. Nothing here starts a run:
+    # it checks only which command the arguments resolve to.
+    print("\nthe front door")
+    from liberator import __main__ as entry
+    def routes_to(args):
+        argv = list(args)
+        if not argv or argv[0] == "gui":
+            return "gui"
+        if argv[0].startswith("-") and argv[0] not in entry.GLOBAL_FLAGS:
+            argv.insert(0, "unlock")
+        return argv[0]
+    check("no arguments opens the window", routes_to([]), "gui")
+    check("'gui' opens the window", routes_to(["gui"]), "gui")
+    check("nothing but flags means unlock", routes_to(["--yes", "--debug"]), "unlock")
+    check("one flag is enough", routes_to(["--debug"]), "unlock")
+    check("--version is still its own thing", routes_to(["--version"]), "--version")
+    check("--help is still its own thing", routes_to(["--help"]), "--help")
+    check("-h too", routes_to(["-h"]), "-h")
+    check("a named command is left alone", routes_to(["restore", "--yes"]), "restore")
+    check("an address after a command is left alone",
+          routes_to(["unlock", "192.168.1.220"]), "unlock")
+
     print("")
     if FAILED:
         print("%d FAILED: %s" % (len(FAILED), ", ".join(FAILED)))

@@ -32,7 +32,12 @@ images.
 ## Commands
 
     dolby-liberator.exe                        the window, same as double-clicking
-    dolby-liberator.exe unlock 192.168.1.220 --yes
+    dolby-liberator.exe --yes                  the button, without the window
+    dolby-liberator.exe unlock 192.168.1.220 --yes      if you'd rather name it
+
+Leave the address off any command and it sweeps the subnet for a unit, which is
+what the button does. Nothing but flags means `unlock`, so `--yes --debug` on
+its own finds a unit, unlocks it and writes a log.
 
 | | |
 |---|---|
