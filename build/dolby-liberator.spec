@@ -28,6 +28,31 @@ root = os.path.abspath(os.path.join(SPECPATH, ".."))
 RUNTIME_TMPDIR = ("%LOCALAPPDATA%\\dolby-liberator\\run"
                   if sys.platform.startswith("win") else None)
 
+def _all_modules():
+    """Every module under liberator, found by walking the tree.
+
+    Not `collect_submodules`, which has to import the package to enumerate it
+    and quietly returns less than everything when it cannot - it missed
+    `engine.diagnose` and the build shipped without it. Walking the directory
+    cannot fail that way.
+    """
+    out = []
+    base = os.path.join(root, "liberator")
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d not in ("__pycache__", "blobs")]
+        for name in filenames:
+            if not name.endswith(".py"):
+                continue
+            rel = os.path.relpath(os.path.join(dirpath, name), root)
+            mod = rel[:-3].replace(os.sep, ".")
+            if mod.endswith(".__init__"):
+                mod = mod[:-9]
+            out.append(mod)
+    if "liberator.engine.diagnose" not in out:
+        raise SystemExit("the module walk found nothing; the build would ship broken")
+    return sorted(set(out))
+
+
 BLOBS = os.path.join(root, "liberator", "blobs")
 
 # The hub-side scripts, the two static Linux binaries and the microcode go in
@@ -62,13 +87,12 @@ a = Analysis(
     pathex=[root],
     binaries=[],
     datas=datas,
-    hiddenimports=[
-        "liberator.ui.gui",
-        "liberator.ui.cliapp",
-        "liberator.engine.bootorder",
-        "liberator.engine.restore",
-        "liberator.engine.provision",
-    ],
+    # Everything under liberator, found rather than listed. Several modules are
+    # imported inside the function that uses them - to keep startup quick and
+    # to let one of them be missing without breaking the rest - and PyInstaller
+    # cannot see those. A hand-written list of them went stale the first time a
+    # module was added, and the build shipped without it.
+    hiddenimports=_all_modules(),
     hookspath=[],
     runtime_hooks=[],
     excludes=["matplotlib", "numpy", "PIL", "pytest", "setuptools", "pip"],

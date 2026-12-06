@@ -169,7 +169,7 @@ def _shell(r, host, passwords):
                 r.say(cmd, "%d bytes" % len(out or ""))
                 # the hub sends CRLF; keeping the CR doubles every line in
                 # the file and makes it tiring to read
-                for line in (out or "<no output>").replace("", "").splitlines():
+                for line in (out or "<no output>").replace("\r", "").splitlines():
                     r.quiet("    " + line)
     except cli.CliError as e:
         r.say("the session failed", str(e))

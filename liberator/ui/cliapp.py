@@ -8,8 +8,8 @@ import argparse
 import os
 import sys
 
-from ..engine import (blobs, cli, dapi, discover, identify, job, log,  # noqa: F401
-                      pukey, stage, state)
+from ..engine import (blobs, cli, dapi, diagnose, discover, identify, job,
+                      log, pukey, stage, state)
 
 
 def _add_common(p):
@@ -242,7 +242,6 @@ def cmd_microcode(a):
 
 
 def cmd_diagnose(a):
-    from ..engine import diagnose
     host = resolve_host(a)
     try:
         diagnose.run(host, cli.candidate_passwords(a.password, a.password_file),

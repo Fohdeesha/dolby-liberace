@@ -12,3 +12,6 @@ exe="$work/dist/dolby-liberator"
 test -f "$exe" || { echo "no executable was produced"; exit 1; }
 ls -lh "$exe"
 "$exe" where
+# never ship a one-file build without this: it is the only thing that tests
+# what people actually download
+sh "$root/build/smoke.sh" "$exe"
