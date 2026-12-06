@@ -79,14 +79,46 @@ def main(dumps):
     print("payload")
     pay = control.payload("10.0.0.1", 8399)
     for piece in ("--remote-debugging-port=9222", "--renderer-cmd-prefix=/bin/sh",
+                  "--gpu-launcher=/bin/sh",
                   "--browser-subprocess-path=" + control.FLAG_PATH,
-                  "http://10.0.0.1:8399/a", 'exec /usr/bin/gui "$@"'):
+                  "http://10.0.0.1:8399/s", 'exec /usr/bin/gui "$@"'):
         if piece not in pay:
             FAILED.append("payload missing %s" % piece)
     print("  ok    payload has every switch, the url and the exec")
     check("payload has no newline", "\n" in pay, False)
     check("no cdp port when asked", "--remote-debugging-port" in
           control.payload("10.0.0.1", 8399, cdp_port=0), False)
+
+    # The hub keeps about 256 characters of switch and drops the rest without
+    # a word. A marker added in 0.1.11 pushed the payload to 297 and amputated
+    # `exec /usr/bin/gui "$@"` - so a renderer that started would run a broken
+    # script and exit. It went unnoticed for five releases because the only
+    # check for it is a read-back that was failing on the affected unit.
+    print("\nthe length the hub silently enforces")
+    check("the limit is below what the hub keeps", control.SWITCH_LIMIT < 256, True)
+    print("  payload is %d characters, limit %d" % (len(pay), control.SWITCH_LIMIT))
+    check("the payload is inside it", len(pay) <= control.SWITCH_LIMIT, True)
+    worst = control.payload("255.255.255.255", 65535)
+    print("  worst case %d characters" % len(worst))
+    check("and still is for the longest address and port",
+          len(worst) <= control.SWITCH_LIMIT, True)
+    check("the exec survives in the worst case",
+          worst.rstrip(";").endswith('"$@"'), True)
+    try:
+        control.payload("10.0.0.1", 8399, flag_path="/x" * 200)
+        check("something too long is refused, not sent", "it was allowed", True)
+    except ValueError as e:
+        check("something too long is refused, not sent", "keeps about" in str(e), True)
+
+    print("\nthe script the switch fetches, where length does not matter")
+    sc = control.run_script("10.0.0.1", 8399)
+    for piece in ("/m/here", "http://10.0.0.1:8399/a", "/m/fetched", "/m/nopython",
+                  "python3", "command -v"):
+        if piece not in sc:
+            FAILED.append("script missing %s" % piece)
+    print("  ok    script fetches the agent, marks its progress, hunts a python")
+    check("the script tries more than one python", sc.count("for p in"), 1)
+    check("and says so when it finds none", "/m/nopython" in sc, True)
 
     print("reading the hub back")
     # epsh breaks the echo of a long command wherever it likes, and the prompt

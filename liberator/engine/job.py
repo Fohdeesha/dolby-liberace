@@ -492,11 +492,36 @@ class Job:
                                                 total=40, require=False))
             except cli.CliError as e:
                 log.debug("could not read the switch back: %s" % e)
+            if stored is None:
+                # This is the only check that catches the hub quietly keeping
+                # about 256 characters and dropping the rest, and on one unit
+                # it failed every single run - so it is worth a second session
+                # rather than a shrug.
+                log.info("could not read the payload back; trying once more on a "
+                         "fresh session, because a silently truncated payload "
+                         "looks exactly like this")
+                try:
+                    with self._session() as s2:
+                        stored = _switch_value(
+                            s2.run("devtools show-cmdline-switch", total=40,
+                                   require=False))
+                except cli.CliError as e:
+                    log.warn("still could not read the payload back (%s), so "
+                             "carrying on without knowing whether it was stored "
+                             "whole" % e)
             if stored and stored != pay:
+                if pay.startswith(stored):
+                    self.fail(
+                        "the hub kept only %d of the payload's %d characters and "
+                        "dropped the rest, which removes the part that hands the "
+                        "process back to the GUI. Nothing has been written to the "
+                        "unit." % (len(stored), len(pay)))
                 log.fail("the hub stored something other than the payload")
                 log.fail("  wanted: %s" % pay)
                 log.fail("  stored: %s" % stored)
                 self.fail("not going on")
+            if stored:
+                log.ok("the payload read back whole (%d characters)" % len(stored))
 
             # The payload is a renderer command prefix, so it only runs when
             # the browser spawns a renderer. Asking the browser to open a page
