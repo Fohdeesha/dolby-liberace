@@ -194,6 +194,13 @@ def _cdp(r, host):
             if isinstance(parsed, list) and not parsed:
                 r.say("", "NONE - so no renderer exists, and the payload has "
                           "nothing to attach to. This is the blocking problem.")
+        if path == "/json/list" and isinstance(parsed, list) and not parsed:
+            ok, said = control.create_target(host, CDP_PORT)
+            r.say("Target.createTarget", "worked" if ok else "refused")
+            r.say("", str(said)[:120])
+            if ok:
+                r.say("", "so a page CAN be made this way, which is the route "
+                          "that does not need the hub's own app at all")
         if path == "/json/version" and isinstance(parsed, dict):
             for k in sorted(parsed):
                 r.say("  " + k, str(parsed[k])[:150])

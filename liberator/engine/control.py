@@ -103,6 +103,61 @@ def spawn_renderer(host, cdp_port=9222, timeout=8.0):
         return None
 
 
+def create_target(host, cdp_port=9222, url="about:blank", timeout=12.0):
+    """Ask the browser to make a page, over its own DevTools websocket.
+
+    The HTTP `/json/new` route answers 500 on CEF, but the browser-level
+    websocket is a separate implementation and CEF supports part of the Target
+    domain over it. A page here means a renderer, and a renderer is the only
+    thing that runs the payload - so this works even on a unit whose app will
+    not load anything, which is the state that stopped every other approach.
+
+    Returns (ok, what the browser said).
+    """
+    import json as _json
+    import urllib.request
+    from . import dapi
+
+    try:
+        with urllib.request.urlopen("http://%s:%d/json/version" % (host, cdp_port),
+                                    timeout=timeout) as f:
+            ws = _json.loads(f.read().decode("utf-8", "replace")).get(
+                "webSocketDebuggerUrl") or ""
+    except Exception as e:
+        return False, "no /json/version: %s" % e
+    if "/devtools/" not in ws:
+        return False, "this browser offers no debugger websocket"
+    path = ws[ws.index("/devtools/"):]
+
+    sock = None
+    try:
+        sock = dapi._Socket(host, cdp_port, False, timeout, path=path)
+        sock.send(_json.dumps({"id": 1, "method": "Target.createTarget",
+                               "params": {"url": url}}))
+        for _ in range(6):
+            reply = sock.recv()
+            if reply is None:
+                break
+            try:
+                msg = _json.loads(reply)
+            except ValueError:
+                continue
+            if msg.get("id") != 1:
+                continue
+            if "error" in msg:
+                return False, str(msg["error"])[:200]
+            return True, str(msg.get("result"))[:200]
+        return False, "the browser never answered Target.createTarget"
+    except Exception as e:
+        return False, "%s: %s" % (e.__class__.__name__, e)
+    finally:
+        try:
+            if sock:
+                sock.close()
+        except Exception:
+            pass
+
+
 def has_page(host, cdp_port=9222, timeout=5.0):
     """Does the hub's browser have any page open?
 
@@ -452,6 +507,15 @@ class Control:
         """
         if spawn_renderer(host, cdp_port):
             return True
+        # The browser's own websocket, before anything that depends on the
+        # hub's software behaving: this needs no app, no settings and no setup.
+        ok, said = create_target(host, cdp_port)
+        if ok:
+            util.ok("the browser made a page when asked over its debugger "
+                    "websocket (%s) - that is a renderer, which runs the payload"
+                    % said)
+            return True
+        util.info("the browser would not make a page on request: %s" % said)
         from . import dapi
         if not dapi.reachable(host, timeout=3.0):
             return False

@@ -78,8 +78,9 @@ class _Socket:
 
     TEXT, CONT, CLOSE, PING, PONG = 0x1, 0x0, 0x8, 0x9, 0xA
 
-    def __init__(self, host, port, tls, timeout):
+    def __init__(self, host, port, tls, timeout, path="/"):
         self.timeout = timeout
+        self.path = path
         raw = socket.create_connection((host, port), timeout=timeout)
         if tls:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -99,11 +100,11 @@ class _Socket:
         self.sock = raw
         self.sock.settimeout(timeout)
         self._buf = b""
-        self._handshake(host, port)
+        self._handshake(host, port, path)
 
-    def _handshake(self, host, port):
+    def _handshake(self, host, port, path="/"):
         key = base64.b64encode(os.urandom(16)).decode()
-        req = ("GET / HTTP/1.1\r\n"
+        req = ("GET %s HTTP/1.1\r\n" % path +
                "Host: %s:%d\r\n"
                "Upgrade: websocket\r\n"
                "Connection: Upgrade\r\n"
