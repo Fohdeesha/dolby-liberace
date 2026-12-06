@@ -411,8 +411,32 @@ class Control:
             util.ok("the payload ran on the hub and got as far as '%s'" % stage)
 
     def spawn_renderer_on(self, host, cdp_port=9222):
-        """Make the hub's browser open a page, so a renderer exists to prefix."""
-        return spawn_renderer(host, cdp_port)
+        """Get a renderer to exist, so there is something to prefix.
+
+        Two ways, in order of how little they disturb the unit:
+
+          * ask the browser for a page. Works on real Chrome; the hub runs CEF,
+            whose DevTools server answers /json/new with a 500, so this usually
+            does nothing.
+          * wake the unit. A hub with no screen or in power saving draws
+            nothing, and a browser with nothing drawn has no renderer - which
+            is the state found on a unit where the payload never ran. `wake`
+            is what happens when somebody walks into the room.
+        """
+        if spawn_renderer(host, cdp_port):
+            return True
+        try:
+            from . import dapi
+            if not dapi.reachable(host, timeout=3.0):
+                return False
+            with dapi.Dapi(host, timeout=15.0) as d:
+                d.call("device", "wake")
+            util.info("asked the unit to wake, in case it was asleep with nothing "
+                      "drawn - a browser with no page has no renderer to prefix")
+            return True
+        except Exception as e:
+            util.debug("could not wake the unit: %s" % e)
+            return False
 
     def nothing_back(self):
         """Why nothing has come back, worked out fresh at the moment of asking.

@@ -51,6 +51,14 @@ FETCH_URLS = ("Dvms.Hub.App.Url", "Dvms.Hub.App.OobUrl", "Phone.App.Url",
               "Phone.App.OobUrl", "Provisioning.Server.Address",
               "Logging.Remote.Syslog.Address")
 
+# Why a browser might have no pages at all. A hub with no screen, or asleep,
+# has nothing to draw - and the payload only runs when it draws.
+AWAKE = ("Device.Sleeping", "Device.Idle", "Displays.MonitorCount",
+         "Displays.Monitor1.State", "Displays.Monitor1.Manufacturer",
+         "Device.Status.HDMIInputDetected", "Device.App.Name",
+         "Device.App.Status", "Device.App.Version", "Phone.App.Status",
+         "Preferences.PowerSaving.IdleTimeout")
+
 CDP_PORT = 9222
 WATCH_DEFAULT = 60
 
@@ -187,6 +195,29 @@ def _cdp(r, host):
         r.quiet(_json.dumps(parsed, indent=2)[:8000])
 
 
+def _awake(r, host):
+    """Is there anything for the browser to draw?
+
+    The payload runs when a renderer spawns, and a renderer spawns when the
+    app draws. A unit with no monitor, or asleep, draws nothing - and that
+    looks exactly like the payload being blocked, which it is not.
+    """
+    r.head("is the unit awake, with something to draw")
+    r.say("", "this decides whether a renderer can exist at all")
+    if not dapi.reachable(host, timeout=4.0):
+        r.say("control channel", "not reachable")
+        return
+    try:
+        with dapi.Dapi(host, timeout=20.0) as d:
+            for name in AWAKE:
+                try:
+                    r.say(name, d.value(name))
+                except Exception as e:
+                    r.say(name, "not on this firmware (%s)" % str(e)[:50])
+    except Exception as e:
+        r.say("reading it failed", "%s: %s" % (e.__class__.__name__, e))
+
+
 def _fetch_urls(r, host):
     """The URLs this unit loads by itself, read but not changed."""
     r.head("URLs the hub fetches on its own")
@@ -279,6 +310,7 @@ def run(host, passwords, watch=WATCH_DEFAULT, dest=None):
         step(_identify, host)
         step(_channel, host)
         step(_cdp, host)
+        step(_awake, host)
         step(_fetch_urls, host)
         step(_shell, host, passwords)
         if watch:
