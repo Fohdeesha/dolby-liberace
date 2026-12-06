@@ -32,10 +32,19 @@ def check(name, got, want):
 
 
 class FakeCtl:
-    def __init__(self, fetches=0, port=8399, advertise="192.168.1.10"):
+    def __init__(self, fetches=0, port=8399, advertise="192.168.1.10",
+                 hub_answers=False):
         self.agent_fetches = fetches
         self.port = port
         self.advertise = advertise
+        self.hub_answers = hub_answers
+
+    def nothing_back(self):
+        # the real one asks the hub at the moment of asking; here it is given
+        from liberator.engine import control
+        return control.why_nothing_came_back(
+            "%s:%d" % (self.advertise, self.port), self.port,
+            hub_answers=self.hub_answers)
 
 
 def writers():
@@ -71,6 +80,21 @@ def no_agent():
           "nothing of ours ran on it" in never, True)
     check("never connected: says nothing was changed",
           "nothing has been changed" in never.lower(), True)
+    check("never connected: does not blame one cause it cannot know",
+          "nearly always the firewall" in never.lower(), False)
+
+    # A hub that answers its own channel is alive and reachable from here, so
+    # "this machine cannot be reached" is the less likely of the two - which
+    # is what the 2026-firmware unit looked like, where the port was open all
+    # along and the payload simply never ran.
+    answering = "\n".join(FakeCtl(fetches=0, hub_answers=True).nothing_back())
+    check("a hub that answers its channel points at the payload, not the port",
+          "more likely than 1" in answering, True)
+    silent = "\n".join(FakeCtl(fetches=0, hub_answers=False).nothing_back())
+    check("a silent hub is not accused of that", "more likely than 1" in silent, False)
+    check("either way both causes are listed",
+          all("this machine cannot be reached" in x and "did not run on the hub" in x
+              for x in (answering, silent)), True)
     check("never connected: names the address it needs",
           "192.168.1.10:8399" in never, True)
 

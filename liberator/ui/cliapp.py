@@ -241,6 +241,18 @@ def cmd_microcode(a):
         return 1
 
 
+def cmd_diagnose(a):
+    from ..engine import diagnose
+    host = resolve_host(a)
+    try:
+        diagnose.run(host, cli.candidate_passwords(a.password, a.password_file),
+                     watch=a.watch, dest=a.out)
+    except Exception as e:
+        log.fail("%s: %s" % (e.__class__.__name__, e))
+        return 1
+    return 0
+
+
 def cmd_where(a):
     print("working files   %s" % state.data_root())
     print("backups         %s" % state.backups_dir())
@@ -383,6 +395,20 @@ def build_parser():
     s.add_argument("--port", type=int, default=8399)
     s.add_argument("--wait", type=int, default=420)
     s.set_defaults(fn=cmd_microcode)
+
+    s = sub.add_parser("diagnose",
+                       help="collect everything about a unit into one file to send on. "
+                            "Writes nothing to the unit")
+    s.add_argument("host", nargs="?")
+    s.add_argument("--watch", type=int, default=60,
+                   help="seconds to listen for anything coming back (0 to skip)")
+    s.add_argument("--out", help="where to write the file")
+    s.add_argument("--debug", action="store_true")
+    s.add_argument("--log", metavar="FILE")
+    s.add_argument("--password", action="append")
+    s.add_argument("--password-file")
+    s.add_argument("--port", type=int, default=8399)
+    s.set_defaults(fn=cmd_diagnose)
 
     s = sub.add_parser("where", help="print the folders this tool uses")
     s.set_defaults(fn=cmd_where)

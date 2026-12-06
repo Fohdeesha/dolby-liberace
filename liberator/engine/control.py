@@ -64,34 +64,47 @@ def local_ip(peer):
         s.close()
 
 
-def firewall_help(where, port):
-    """How to let the hub back in, for somebody who just wants it to work.
-
-    Inbound tcp/<port> on this machine is the only port that has to be open.
-    Everything else this tool does is outbound to the unit, and nothing blocks
-    outbound by default.
-    """
-    lines = [
-        "the hub cannot reach this computer at %s, so nothing of ours can run "
-        "on it." % where,
-        "that is nearly always the firewall on THIS machine, not the unit.",
-    ]
+def open_port_lines(port):
+    """How to let tcp/<port> in, on whichever system this is."""
     if sys.platform.startswith("win"):
-        lines += [
-            "allow it through Windows Defender Firewall on private networks, or in "
-            "an admin PowerShell:",
-            '  New-NetFirewallRule -DisplayName dolby-liberator -Direction Inbound '
-            '-Protocol TCP -LocalPort %d -Action Allow' % port,
-        ]
-    else:
-        lines += [
-            "open it with whichever one this machine uses:",
+        return ["allow it through Windows Defender Firewall on private networks, or in "
+                "an admin PowerShell:",
+                '  New-NetFirewallRule -DisplayName dolby-liberator -Direction Inbound '
+                '-Protocol TCP -LocalPort %d -Action Allow' % port]
+    return ["open it with whichever one this machine uses:",
             "  sudo ufw allow %d/tcp" % port,
             "  sudo firewall-cmd --add-port=%d/tcp" % port,
-            "  sudo iptables -I INPUT -p tcp --dport %d -j ACCEPT" % port,
+            "  sudo iptables -I INPUT -p tcp --dport %d -j ACCEPT" % port]
+
+
+def why_nothing_came_back(where, port, hub_answers=None, software=None):
+    """Both reasons the agent never arrived, and which the evidence favours.
+
+    Zero fetches means either this machine cannot be reached on tcp/<port>, or
+    the payload never ran on the hub. Saying "it is the firewall" when it is
+    not sends people to check something already correct, so this says what is
+    known and what it implies rather than picking one.
+    """
+    lines = ["nothing has come back from the hub, so the agent has not run. "
+             "Two things cause that:"]
+    lines.append("  1. this machine cannot be reached on tcp/%d" % port)
+    lines.append("  2. the payload did not run on the hub")
+    if hub_answers:
+        lines += [
+            "the hub answers its own control channel, so it is alive and this "
+            "computer can reach it - which makes 2 more likely than 1, though "
+            "reaching the hub proves nothing about the hub reaching us.",
         ]
-    lines.append("inbound tcp/%d is the only port that has to be open; everything "
-                 "else is outbound to the unit." % port)
+        if software:
+            lines.append("its software is %s; the payload is known to work on 5.0.3.436, "
+                         "and newer builds may not allow it." % software)
+    else:
+        lines.append("the hub is not answering its control channel either, so it may "
+                     "simply not be up yet.")
+    lines.append("for 1, the hub has to reach %s:" % where)
+    lines += open_port_lines(port)
+    lines.append("inbound tcp/%d is the only port that has to be open; everything else "
+                 "is outbound to the unit." % port)
     return lines
 
 
@@ -321,8 +334,7 @@ class Control:
             waited = time.time() - started
             if not hinted and waited >= hint_after and not self.agent_fetches:
                 hinted = True
-                where = "%s:%d" % (self.advertise, self.port)
-                for i, line in enumerate(firewall_help(where, self.port)):
+                for i, line in enumerate(self.nothing_back()):
                     (util.warn if i == 0 else util.info)(line)
                 util.info("still waiting, in case it is only slow")
             elif time.time() - said >= self.SAY_EVERY:
@@ -330,6 +342,27 @@ class Control:
                 util.info("still waiting for the hub to call back (%ds)" % waited)
             time.sleep(1.0)
         return None
+
+    def nothing_back(self):
+        """Why nothing has come back, worked out fresh at the moment of asking.
+
+        Whether the hub answers its control channel is checked here rather than
+        remembered, because it changes while a run is going - the service that
+        serves it starts late - and the answer is only useful if it is current.
+        """
+        software = None
+        answers = False
+        try:
+            from . import dapi
+            answers = dapi.reachable(self.hub_host, timeout=3.0)
+            if answers:
+                with dapi.Dapi(self.hub_host, timeout=8.0) as d:
+                    software = d.info().get("software")
+        except Exception:
+            pass
+        return why_nothing_came_back("%s:%d" % (self.advertise, self.port),
+                                     self.port, hub_answers=answers,
+                                     software=software)
 
     def call(self, op, timeout=300, **kw):
         """Queue one job and wait for its result."""

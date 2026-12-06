@@ -51,6 +51,7 @@ its own finds a unit, unlocks it and writes a log.
 | `bootorder` | show it, make USB first, or put it back |
 | `microcode` | show what the BIOS carries, or update it on its own |
 | `sh` | run something as root on the hub |
+| `diagnose` | dump everything about a unit into one file to send on. Writes nothing to it |
 | `where` | the folders it uses |
 
 Flags worth knowing on `unlock`: `--no-microcode`, `--no-boot-order`,
@@ -109,6 +110,23 @@ because the old one can't be read back. Use `--password` if you know it.
 - **Stuck** - `dolby-liberator reboot <address>` needs no credentials and no
   shell. Failing that, hold R at power-on to factory reset it, which puts the
   CLI password back to 1739.
+
+## When it doesn't work on a unit
+
+    dolby-liberator diagnose 192.168.1.220
+
+Writes one file next to the program with everything worth knowing: what answers
+on the unit, what its control channel publishes and how that compares to the
+firmware this was built against, the output of a handful of read-only shell
+commands including the full command list, whether a payload is already stored,
+and whether anything connects back while it watches.
+
+It writes nothing to the unit - no flash, no settings, no password, and it does
+not turn developer mode on. It uses one shell session, because those are the
+scarcest thing the hub has.
+
+Send that file. It has nothing in it the unit doesn't already tell anyone who
+asks.
 
 ## Building
 

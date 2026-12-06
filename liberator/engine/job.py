@@ -709,11 +709,10 @@ class Job:
             return ("the hub downloaded the agent %d times but it never checked in, so it "
                     "is starting and dying. The payload is still set, so running this "
                     "again picks up where it left off." % ctl.agent_fetches)
-        for line in control.firewall_help(where, ctl.port)[1:]:
+        for line in ctl.nothing_back()[1:]:
             log.info(line)
         return ("the hub never connected to this computer on %s, so nothing of ours ran "
-                "on it and nothing has been changed on the unit. Open that port and run "
-                "it again." % where)
+                "on it and nothing has been changed on the unit." % where)
 
     def report_facts(self, f):
         log.ok("root on the hub: %s" % f.get("uname", "?"))

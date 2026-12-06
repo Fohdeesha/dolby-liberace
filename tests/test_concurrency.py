@@ -88,8 +88,8 @@ def main():
             c.agent_fetches = 0
             c.wait_hello(timeout=3, hint_after=1)
             said = "\n".join(seen)
-            check("nothing reaching us gets explained", "cannot reach this computer" in said,
-                  True)
+            check("nothing reaching us gets explained",
+                  "nothing has come back from the hub" in said, True)
             check("and the port is named", ":%d" % c.port in said, True)
             check("and it says how to open it",
                   ("New-NetFirewallRule" in said) or ("ufw allow" in said), True)
@@ -100,8 +100,8 @@ def main():
             c.agent_fetches = 3          # the hub did reach us, so it is not the firewall
             c.wait_hello(timeout=3, hint_after=1)
             said = "\n".join(seen)
-            check("a hub that did reach us is not blamed on the firewall",
-                  "cannot reach this computer" in said, False)
+            check("a hub that did reach us is not diagnosed at all",
+                  "nothing has come back from the hub" in said, False)
         finally:
             del log._listeners[:]
 

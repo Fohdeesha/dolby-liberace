@@ -395,6 +395,38 @@ class Session:
                 break
         return None if strict else text
 
+    def raw(self, cmd, settle=6.0, limit=200000):
+        """Send a command and return everything that comes back, unprocessed.
+
+        No sentinel, no echo stripping, no prompt matching. `run` does all of
+        that so callers get a clean answer, but it needs to know what the
+        answer should look like - and on an unfamiliar firmware that is exactly
+        what is not known. `help` prints a list containing the word `help`,
+        which the strict echo match mistook for the echo and cut.
+
+        Only for diagnosis, where a human reads the result.
+        """
+        self.ch.send(cmd + "\n")
+        time.sleep(settle)
+        buf = b""
+        old = self.ch.gettimeout()
+        self.ch.settimeout(0.5)
+        try:
+            while len(buf) < limit:
+                try:
+                    chunk = self.ch.recv(65536)
+                except Exception:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+        finally:
+            try:
+                self.ch.settimeout(old)
+            except Exception:
+                pass
+        return buf.decode("utf-8", "replace")
+
     def run(self, cmd, total=90.0, sync=True, require=True):
         """Send one command and return its output.
 
