@@ -164,6 +164,26 @@ def main():
     check("an address after a command is left alone",
           routes_to(["unlock", "192.168.1.220"]), "unlock")
 
+    # The descriptor and GbE identify the board and are never written. A
+    # difference there means the reference came off another unit, and restore
+    # is the one unattended path that writes megabytes from a hand-named file.
+    print("\na reference from the wrong unit")
+    from liberator.engine import restore as _r
+    same = bytearray(0x1000000)
+    other = bytearray(0x1000000)
+    other[0x500] = 0x99          # inside the descriptor
+    other[0x1500] = 0x99         # inside GbE
+    ident = _r.report_diff(bytes(same), bytes(same))
+    diff = _r.report_diff(bytes(same), bytes(other))
+    check("the same board shows no descriptor difference", ident["descriptor"][0], 0)
+    check("nor any GbE difference", ident["GbE"][0], 0)
+    check("another board shows one in the descriptor", diff["descriptor"][0] > 0, True)
+    check("and in GbE", diff["GbE"][0] > 0, True)
+    check("which is what the guard keys on",
+          [n for n in ("descriptor", "GbE") if diff.get(n, (0,))[0]],
+          ["descriptor", "GbE"])
+    check("the override is off by default", job.Options().any_reference, False)
+
     print("")
     if FAILED:
         print("%d FAILED: %s" % (len(FAILED), ", ".join(FAILED)))

@@ -58,6 +58,9 @@ class Options:
         self.no_gui_restart = False
         self.no_write = False
         self.boot_order = True
+        # Write a reference whose descriptor or GbE say it came off a different
+        # board. Off: that is almost always a mistyped path, not an intention.
+        self.any_reference = False
         self.microcode = True
         self.reboot = None
         self.state_dir = None
@@ -1505,9 +1508,30 @@ class Job:
                 data = self.phase_backup(ctl)
 
             self.step("what differs from the reference")
-            restore.report_diff(data, ref)
+            summary = restore.report_diff(data, ref)
             log.info("only the BIOS region is written; the ME's own area drifts on every "
                      "boot and is left alone")
+            # The descriptor and GbE hold this board's own identity, are never
+            # written by this tool, and have been identical to the reference on
+            # every run against the same unit. A difference means the file came
+            # off a different board - and this is the one unattended path that
+            # writes megabytes from a file somebody named by hand.
+            foreign = [n for n in ("descriptor", "GbE") if summary.get(n, (0,))[0]]
+            if foreign and not self.opt.any_reference:
+                for n in foreign:
+                    blocks, byts = summary[n]
+                    log.fail("the %s region differs from the reference in %d blocks "
+                             "(%d bytes)" % (n, blocks, byts))
+                self.fail(
+                    "this reference did not come off this unit - %s should be "
+                    "identical and %s not. Use this unit's own backup, which is "
+                    "kept beside the program. Nothing has been written."
+                    % (" and ".join(("descriptor", "GbE")),
+                       "is" if len(foreign) == 1 else "are"))
+            if foreign:
+                log.warn("the %s differs from the reference, so this file is from "
+                         "another unit - writing it anyway, as asked"
+                         % " and ".join(foreign))
             if not self.ask("erase and rewrite the BIOS region of %s from %s?"
                             % (self.host, os.path.basename(ref_path))):
                 self.fail("not writing")

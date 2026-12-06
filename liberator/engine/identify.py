@@ -42,10 +42,19 @@ from cryptography.x509.oid import NameOID
 
 from . import log
 
+# The block every unit seen so far uses. Kept as a tuple because a vendor is
+# not limited to one, and a hub on a block not listed here is still recognised
+# by its certificate or by its control channel - see `identify`.
 DOLBY_OUI = ("00:d0:46",)
 CERT_PORTS = (443, 22333)
-HUB_PORTS = (22, 443, 22333)
-CN_RE = re.compile(r"(VPU\d+)-([A-Z]\d+)", re.I)
+# tcp/12345 is the control channel. It was missing from this list, so a unit
+# with ssh shut was invisible to a sweep even though it was answering happily
+# on the one port that needs no credentials at all.
+CONTROL_PORT = 12345
+HUB_PORTS = (22, 443, 22333, CONTROL_PORT)
+# `VPU9000-K0005169` and the like. The model part is not pinned to "VPU", so a
+# renamed line still matches as long as the shape holds.
+CN_RE = re.compile(r"([A-Z]{2,8}\d{2,6})-([A-Z]\d+)", re.I)
 SERIAL_RE = re.compile(r"^([A-Z]*)(\d+)$", re.I)
 MAC_RE = re.compile(r"([0-9a-f]{2}(?:[:-][0-9a-f]{2}){5})", re.I)
 
@@ -145,6 +154,16 @@ def identify(host, want_cert=True):
     else:
         out["is_hub"] = False
 
+    # A unit whose MAC is on a block this tool has not seen is still a unit.
+    # The control channel names the device with no credentials, which is a
+    # better test than a vendor prefix and survives new hardware.
+    if not out["is_hub"] and CONTROL_PORT in out["ports"]:
+        told = _ask_control_channel(host)
+        if told:
+            out["is_hub"] = True
+            out["why"] = ("its control channel on %d names it: %s"
+                          % (CONTROL_PORT, told))
+
     if not (out["is_hub"] or want_cert):
         return out
 
@@ -172,6 +191,29 @@ def identify(host, want_cert=True):
     if out["is_hub"] and 22 in out["ports"]:
         out["ssh_banner"] = ssh_banner(host)
     return out
+
+
+def _ask_control_channel(host, timeout=6.0):
+    """What the unit's own control channel says it is, or None.
+
+    No credentials are needed for this, and it does not depend on who made the
+    network chip or what the product is called this year - only on the object
+    model these units publish.
+    """
+    try:
+        from . import dapi
+        if not dapi.reachable(host, timeout=3.0):
+            return None
+        with dapi.Dapi(host, timeout=timeout) as d:
+            objs = d.objects()
+        wanted = ("DeviceSerialNumber", "configuration", "device")
+        if sum(1 for w in wanted if w in objs) < 2:
+            return None
+        return "%d objects including %s" % (
+            len(objs), ", ".join(w for w in wanted if w in objs))
+    except Exception as e:
+        log.debug("%s control channel: %s" % (host, e))
+        return None
 
 
 def serial_id(serial):

@@ -211,6 +211,26 @@ def main():
           cli.candidate_passwords(["abc"])[-1], cli.DEFAULT_PASSWORDS[0])
     check("duplicates are dropped", cli.candidate_passwords(["1739", "1739"]), ["1739"])
 
+    # The hub has more than one menu - `cli-config` opens `cli-config>` - and a
+    # unit left in one, or a firmware that names its shell anything else, used
+    # to fail the whole run with a message about passwords.
+    print("\nwhatever prompt the hub shows")
+    cases = [
+        ("the usual one", "something\nDolbyCli>", "DolbyCli>"),
+        ("a submenu", "something\ncli-config>", "cli-config>"),
+        ("a renamed shell", "banner\nDolbyVoice>", "DolbyVoice>"),
+        ("trailing space", "x\nDolbyCli> ", "DolbyCli>"),
+        ("indented", "x\n   room-setup> ", "room-setup>"),
+        ("no prompt at all", "just output", None),
+        ("a greater-than in prose", "4 > 3 is true", None),
+        ("nothing", "", None),
+    ]
+    for name, text, want in cases:
+        check(name, cli.at_prompt(text), want)
+
+    check("a session starts expecting the usual one",
+          cli.Session("h", "pw").prompt, cli.PROMPT)
+
     print("")
     if FAILED:
         print("%d FAILED: %s" % (len(FAILED), ", ".join(FAILED)))

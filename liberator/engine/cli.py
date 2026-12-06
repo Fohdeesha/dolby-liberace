@@ -39,6 +39,10 @@ TERM_COLS = 4000
 TERM_ROWS = 50
 
 PROMPT = "DolbyCli>"
+# Any menu's prompt: a short word ending in '>' on its own at the end. The hub
+# has more than one - `cli-config` opens `cli-config>` - and a unit left in one
+# used to fail the run with a message about passwords.
+PROMPT_RE = re.compile(r"(?:\A|\n)[ \t]*([A-Za-z][\w .'\-]{0,40})>[ \t\r]*\Z")
 PW_PROMPT = "Enter password:"
 TOO_MANY = "Too many connections!"
 
@@ -68,6 +72,21 @@ def quote_arg(s):
     `"$@"`.
     """
     return '"%s"' % s.replace('"', '\\"')
+
+
+def at_prompt(text):
+    """The prompt this text ends at, or None.
+
+    Used instead of comparing against one hard-coded string, because the hub
+    has several menus and a newer one may name them differently.
+    """
+    if not text:
+        return None
+    m = PROMPT_RE.search(text.rstrip("\r\n \t") + "")
+    if m:
+        return m.group(1) + ">"
+    tail = text.rstrip()
+    return PROMPT if tail.endswith(PROMPT) else None
 
 
 class CliError(Exception):
@@ -111,6 +130,8 @@ class Session:
         self.transport = None
         self.ch = None
         self.transcript = []
+        # whichever menu this hub actually shows
+        self.prompt = PROMPT
         self._desynced = False
         self.on_close = None
 
@@ -136,7 +157,8 @@ class Session:
             raise
         self.transport, self.ch = t, ch
 
-    def _read_until(self, marker=None, quiet=6.0, total=120.0, contains=None):
+    def _read_until(self, marker=None, quiet=6.0, total=120.0, contains=None,
+                    any_prompt=False):
         """Read until something says to stop.
 
         `contains` stops as soon as the text holds it anywhere; `marker` only
@@ -166,6 +188,8 @@ class Session:
             if contains and contains in joined:
                 break
             if marker and joined.rstrip().endswith(marker):
+                break
+            if any_prompt and at_prompt(joined):
                 break
         text = "".join(out)
         self.transcript.append(text)
@@ -266,11 +290,24 @@ class Session:
             self._send(self.password)
             # a loaded hub echoes the password a character at a time and can take
             # minutes over it, so this window is generous on purpose
-            banner = self._read_until(marker=PROMPT, quiet=25.0, total=240)
+            banner = self._read_until(marker=PROMPT, quiet=25.0, total=240,
+                                      any_prompt=True)
             if "Wrong password" in banner or "wrong password" in banner:
                 self._close_channel()
                 raise WrongPassword("the hub refused the CLI password")
-            if PROMPT in banner:
+            found = at_prompt(banner)
+            if found:
+                self.prompt = found
+                if found != PROMPT:
+                    # somebody left this unit inside a menu, or this firmware
+                    # names its shell something else. `exit` leaves a submenu;
+                    # only the top-level one ends the session.
+                    log.info("this hub's shell is at %r, not %r - stepping out of "
+                             "it" % (found, PROMPT))
+                    self._send("exit")
+                    back = self._read_until(quiet=4.0, total=25, any_prompt=True)
+                    self.prompt = at_prompt(back) or found
+                    log.info("now at %r" % self.prompt)
                 # a session that is not closed holds one of the hub's few shell
                 # slots for minutes, so make sure it is closed even if this
                 # process is cut short
@@ -356,7 +393,8 @@ class Session:
             raise CliError("session is closed")
         try:
             self._send("auth expireAll")
-            self._read_until(marker=PROMPT, quiet=4.0, total=25)
+            self._read_until(marker=self.prompt, quiet=4.0, total=25,
+                             any_prompt=True)
         except (OSError, EOFError, CliError):
             pass
         self._close_channel()
@@ -456,7 +494,8 @@ class Session:
             self._settle(attempts=2)
         if not sync:
             self._send(cmd)
-            self._read_until(marker=PROMPT, quiet=3.0, total=20)
+            self._read_until(marker=self.prompt, quiet=3.0, total=20,
+                             any_prompt=True)
             self._desynced = True
             return ""
         body, partial = self._attempt(cmd, total)
@@ -498,14 +537,14 @@ class Session:
         self._send("show configuration %s" % nonce)
         raw = self._read_until(contains=marker, quiet=None, total=total)
         text = ANSI.sub("", raw.replace("\r", ""))
-        tail = text.rsplit(PROMPT, 1)[0] if PROMPT in text else text
+        tail = text.rsplit(self.prompt, 1)[0] if self.prompt in text else text
         if marker not in text:
             return None, self._strip_echo(tail, cmd).strip("\n")
         text = text.split(marker, 1)[0]
         cut = text.rfind(nonce)
         if cut >= 0:
             text = text[:cut]
-        text = text.rsplit(PROMPT, 1)[0] if PROMPT in text else text
+        text = text.rsplit(self.prompt, 1)[0] if self.prompt in text else text
         # The marker only proves the hub reached the end of what was sent.
         # Without the command's own echo it never read the command itself,
         # and whatever came back belongs to something else.

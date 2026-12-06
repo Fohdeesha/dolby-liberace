@@ -21,7 +21,8 @@ def _opts(a, **extra):
     kw = dict(extra)
     for name in ("yes", "writer", "mode", "no_write", "keep_agent", "keep_payload",
                  "keep_cdp", "fresh_payload", "serial", "password", "password_file",
-                 "wait", "tries", "port", "refresh", "boot_order", "microcode"):
+                 "wait", "tries", "port", "refresh", "boot_order", "microcode",
+                 "any_reference"):
         if hasattr(a, name):
             kw[name] = getattr(a, name)
     if getattr(a, "reboot", None) is not None:
@@ -321,6 +322,10 @@ def build_parser():
 
     s = sub.add_parser("restore", help="erase and write the BIOS region back to a reference")
     _add_common(s)
+    s.add_argument("--any-reference", dest="any_reference", action="store_true",
+                   help="write a reference even though its descriptor or GbE say it "
+                        "came off a different unit. Refused by default, because that "
+                        "is nearly always a mistyped path")
     s.add_argument("--reference", help="a 16 MB image; default is this unit's own backup")
     s.add_argument("--yes", action="store_true")
     s.add_argument("--no-reboot", dest="reboot", action="store_false", default=None)
