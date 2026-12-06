@@ -290,6 +290,10 @@ class Job:
     # minute or it is not going to". A wrong guess here costs one reboot and
     # nothing else: nothing has been written to the flash yet.
     PAYLOAD_WAIT = 60
+    # How long to wait when tcp/9222 says the browser already restarted with
+    # our switch. Measured on a slow unit: the renderer arrived 81 s after the
+    # switch was set, and a 60 s wait restarted the unit seconds before it.
+    CDP_PATIENCE = 240
     # How long the hub has to have been up before epsh will serve a session.
     # tcp/22 answers long before that - dropbear is up in seconds while the GUI
     # that epsh belongs to is still starting - so waiting on the port is what
@@ -495,19 +499,31 @@ class Job:
                 self.fail("not going on")
 
             # The payload is a renderer command prefix, so it only runs when
-            # the browser spawns a renderer. A unit was found with its browser
-            # up and no renderers at all - nothing drawn, nothing to prefix -
-            # where waiting for the GUI was waiting for something that was
-            # never going to happen. Asking the browser to open a page makes
-            # one, on the debugging port our own switch opened.
-            opened = ctl.spawn_renderer_on(self.host, CDP_PORT)
-            if opened:
+            # the browser spawns a renderer. Asking the browser to open a page
+            # would force one - but only on real Chrome. The hub runs CEF,
+            # whose DevTools server answers /json/new with a 500, so this
+            # usually does nothing and is kept because it costs nothing.
+            if ctl.spawn_renderer_on(self.host, CDP_PORT):
                 log.ok("asked the hub's browser to open a page, which is what "
                        "makes it run the payload")
 
-            first = min(self.opt.wait, self.PAYLOAD_WAIT)
-            log.info("waiting for the GUI to run it (%ds, then restarting the unit)"
-                     % first)
+            # An open debugging port is the browser telling us it restarted
+            # with our switch - the expensive half of the job, already done.
+            # Rebooting the unit then throws it away, and a renderer has been
+            # measured arriving 81 s after the switch on a slow unit. So wait
+            # properly while the port says the switch is live.
+            live = identify.tcp_open(self.host, CDP_PORT, 2.0)
+            first = min(self.opt.wait, self.CDP_PATIENCE if live
+                        else self.PAYLOAD_WAIT)
+            if live:
+                log.ok("the hub's browser is running our command line (tcp/%d is "
+                       "open), so the switch has taken effect" % CDP_PORT)
+                log.info("waiting %ds for it to draw something, which is what runs "
+                         "the payload - restarting the unit would throw that away"
+                         % first)
+            else:
+                log.info("waiting for the GUI to run it (%ds, then restarting the "
+                         "unit)" % first)
             facts = ctl.wait_hello(timeout=first, since=since)
             if not facts:
                 # One more look before doing anything drastic. An agent that
