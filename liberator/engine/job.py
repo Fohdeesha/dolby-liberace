@@ -238,9 +238,24 @@ class Job:
                 if attempt >= attempts:
                     break
                 if not dapi.reachable(self.host):
-                    log.fail("and its control channel is not reachable either, so there "
-                             "is no way to clear the shell from here")
-                    break
+                    # Not a verdict yet: core_services comes up long after
+                    # tcp/22 does, so one refused connect means little. This is
+                    # the only way to clear a wedged shell without somebody
+                    # walking over to the unit, so it is worth waiting for.
+                    log.step("the control channel is not answering yet - waiting for it, "
+                             "because restarting the unit is the only way to clear this")
+                    if not dapi.wait_reachable(
+                            self.host, timeout=self.CHANNEL_WAIT,
+                            on_wait=lambda left: log.info(
+                                "still no control channel (%ds left before giving up)"
+                                % left)):
+                        log.fail("the control channel never came up, so nothing here can "
+                                 "restart the unit")
+                        log.warn("pull its power for ten seconds, plug it back in, and "
+                                 "run this again. Nothing has been written to the unit, "
+                                 "so there is nothing half-done to undo.")
+                        break
+                    log.ok("the control channel is up now")
                 log.step("restarting the unit over its control channel to clear its "
                          "shell, then trying again (attempt %d of %d)"
                          % (attempt + 1, attempts))
@@ -256,6 +271,9 @@ class Job:
                 self.st.set(cli_closed_at=None)
         raise last
 
+    # How long to wait for the control channel when the shell has wedged. It is
+    # the only remote way to restart a unit, and core_services can take minutes.
+    CHANNEL_WAIT = 180
     AFTER_REBOOT = 45
     # How long to give the GUI to pick up a freshly set switch before restarting
     # the unit instead.

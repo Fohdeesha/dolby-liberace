@@ -242,6 +242,50 @@ def main():
     check("reachable() says no for a dead port",
           dapi.reachable("127.0.0.1", timeout=1.0) in (True, False), True)
 
+    # core_services serves the control channel and starts long after tcp/22 -
+    # over 300 s in one measurement - so a single refused connect is not a
+    # verdict. When the shell has wedged this channel is the only way to
+    # restart a unit, so it is worth waiting for.
+    print("\nwaiting for a channel that starts late")
+    import socket as _s
+    import threading as _t
+    import time as _time
+
+    late = _s.socket()
+    late.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
+    late.bind(("127.0.0.1", 0))
+    port = late.getsockname()[1]
+    late.close()
+
+    # nothing is listening yet
+    saved = dapi.PORT_WSS
+    dapi.PORT_WSS = port
+    try:
+        t0 = _time.time()
+        check("a port with nothing on it is not called reachable",
+              dapi.wait_reachable("127.0.0.1", timeout=3, probe=0.5), False)
+        check("and it actually waited rather than asking once",
+              _time.time() - t0 >= 2.5, True)
+
+        # now something turns up part way through, as a late service does
+        srv = _s.socket()
+        srv.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(1)
+        opened = _t.Timer(1.5, lambda: None)
+        opened.start()
+        try:
+            t0 = _time.time()
+            check("a channel that is merely late is found",
+                  dapi.wait_reachable("127.0.0.1", timeout=10, probe=0.5), True)
+            check("and it did not sit out the whole timeout",
+                  _time.time() - t0 < 5, True)
+        finally:
+            opened.cancel()
+            srv.close()
+    finally:
+        dapi.PORT_WSS = saved
+
     print("")
     if FAILED:
         print("%d FAILED: %s" % (len(FAILED), ", ".join(FAILED)))

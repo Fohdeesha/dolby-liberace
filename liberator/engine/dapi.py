@@ -35,6 +35,7 @@ import json
 import os
 import re
 import socket
+import time
 import ssl
 import struct
 
@@ -382,6 +383,28 @@ RC = {0: "OK", -1: "no such parameter", -2: "not writable", -3: "invalid value"}
 
 def _rc(code):
     return RC.get(code, "status %s" % (code,))
+
+
+def wait_reachable(host, timeout=180.0, probe=3.0, on_wait=None):
+    """Wait for the control channel to start listening. True if it did.
+
+    One probe is not a fair test. `core_services` serves this channel and comes
+    up long after tcp/22 does - measured once at over 300 s - so a unit that is
+    still starting, or that has just restarted its own services, fails a single
+    connect and passes the next one. Worth waiting for, because it is the only
+    way to restart a unit whose shell has stopped answering.
+    """
+    end = time.time() + timeout
+    said = 0.0
+    while time.time() < end:
+        if reachable(host, timeout=probe):
+            return True
+        left = end - time.time()
+        if on_wait and time.time() - said >= 20:
+            said = time.time()
+            on_wait(max(0, int(left)))
+        time.sleep(2.0)
+    return reachable(host, timeout=probe)
 
 
 def reachable(host, timeout=3.0):
