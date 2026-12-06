@@ -38,8 +38,19 @@ def payload(server, port, cdp_port=9222, gui=GUI_BINARY, flag_path=FLAG_PATH):
     # commands run again every few seconds for as long as the payload is in
     # place. The agent's pidfile is what makes all but the first run a no-op,
     # so nothing here may disturb a running agent.
+    # One mark, sent after the download and before Python is involved. It
+    # splits the two failures that otherwise look identical: a payload that
+    # never ran, and a payload that ran fine on a hub that can reach us but
+    # whose agent will not start. Seen on a unit in the second state, where
+    # "nothing came back" read as a network problem and was not one.
+    #
+    # No exit codes: `$?` comes back as a literal `$` through the hub's CLI,
+    # which made every mark look like a failure. And no `&`, which would
+    # background the command under /bin/sh.
+    mark = "http://%s:%d/m" % (server, port)
     script = ";".join([
         "busybox wget -q -O %s %s" % (AGENT_PATH, url),
+        "busybox wget -q -O /dev/null %s/fetched" % mark,
         "python3 %s" % AGENT_PATH,
         'exec %s "$@"' % gui,
     ])
@@ -64,6 +75,34 @@ def local_ip(peer):
         s.close()
 
 
+def spawn_renderer(host, cdp_port=9222, timeout=8.0):
+    """Ask the hub's browser to open a page, which spawns a renderer.
+
+    The payload is a renderer command prefix: no renderer, no payload. A unit
+    was found running its browser with `/json/list` empty - nothing drawn, so
+    nothing to prefix - and waiting for the GUI to produce one by itself is
+    waiting on something that may never happen.
+
+    Chrome 67 serves `/json/new?<url>` over the same debugging port our switch
+    opened. Returns what it said, or None.
+    """
+    import urllib.request
+
+    url = "http://%s:%d/json/new?about:blank" % (host, cdp_port)
+    try:
+        req = urllib.request.Request(url, method="PUT")
+        with urllib.request.urlopen(req, timeout=timeout) as f:
+            return f.read().decode("utf-8", "replace")
+    except Exception:
+        pass
+    try:                       # Chrome 67 and older answer a plain GET
+        with urllib.request.urlopen(url, timeout=timeout) as f:
+            return f.read().decode("utf-8", "replace")
+    except Exception as e:
+        util.debug("could not open a page on %s: %s" % (url, e))
+        return None
+
+
 def open_port_lines(port):
     """How to let tcp/<port> in, on whichever system this is."""
     if sys.platform.startswith("win"):
@@ -77,7 +116,7 @@ def open_port_lines(port):
             "  sudo iptables -I INPUT -p tcp --dport %d -j ACCEPT" % port]
 
 
-def why_nothing_came_back(where, port, hub_answers=None, software=None):
+def why_nothing_came_back(where, port, hub_answers=None, software=None, stages=()):
     """Both reasons the agent never arrived, and which the evidence favours.
 
     Zero fetches means either this machine cannot be reached on tcp/<port>, or
@@ -85,6 +124,16 @@ def why_nothing_came_back(where, port, hub_answers=None, software=None):
     not sends people to check something already correct, so this says what is
     known and what it implies rather than picking one.
     """
+    if stages:
+        return [
+            "the payload DID run on the hub (%d marks), and the hub reached this "
+            "machine to say so - so the network is fine and tcp/%d is open."
+            % (len(stages), port),
+            "what is not happening is the agent starting. It is a Python script "
+            "run as `python3 /tmp/.dvh-agent`, so the likely causes are no "
+            "python3 on this firmware, or it starting and dying.",
+            "`diagnose` records this; send that file.",
+        ]
     lines = ["nothing has come back from the hub, so the agent has not run. "
              "Two things cause that:"]
     lines.append("  1. this machine cannot be reached on tcp/%d" % port)
@@ -154,6 +203,9 @@ class _Handler(BaseHTTPRequestHandler):
                 data = f.read()
             self.ctl.note("%s downloaded %s (%s)" % (peer, name, util.human(len(data))))
             self._send(data, "application/octet-stream")
+        elif path.startswith("/m/"):
+            self.ctl.mark(peer, path)
+            self._send("ok")
         elif path == "/ping":
             self._send("ok")
         else:
@@ -217,6 +269,8 @@ class Control:
         # 'it could not connect' and 'it connected and then went wrong' is
         # the difference between a blocked port and a real fault.
         self.agent_fetches = 0
+        # how far the payload's own script got, as it reports each step
+        self.stages = []
         # The id identifies the agent this tool is driving on THIS hub, not one
         # invocation of it: a later command has to recognise the agent an earlier
         # one left running, or it would tell it to stand down and go through the
@@ -343,6 +397,23 @@ class Control:
             time.sleep(1.0)
         return None
 
+    def mark(self, peer, path):
+        """A stage mark from the payload: /m/<stage>.
+
+        Only sent once, after the agent is downloaded. Its value is that it
+        arrives at all: the hub ran our script and reached this machine.
+        """
+        stage = path.strip("/").split("/")[-1]
+        with self._lock:
+            first = stage not in [s for s, _ in self.stages]
+            self.stages.append((stage, ""))
+        if first:
+            util.ok("the payload ran on the hub and got as far as '%s'" % stage)
+
+    def spawn_renderer_on(self, host, cdp_port=9222):
+        """Make the hub's browser open a page, so a renderer exists to prefix."""
+        return spawn_renderer(host, cdp_port)
+
     def nothing_back(self):
         """Why nothing has come back, worked out fresh at the moment of asking.
 
@@ -362,7 +433,7 @@ class Control:
             pass
         return why_nothing_came_back("%s:%d" % (self.advertise, self.port),
                                      self.port, hub_answers=answers,
-                                     software=software)
+                                     software=software, stages=list(self.stages))
 
     def call(self, op, timeout=300, **kw):
         """Queue one job and wait for its result."""

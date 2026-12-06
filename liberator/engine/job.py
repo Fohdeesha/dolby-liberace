@@ -494,6 +494,17 @@ class Job:
                 log.fail("  stored: %s" % stored)
                 self.fail("not going on")
 
+            # The payload is a renderer command prefix, so it only runs when
+            # the browser spawns a renderer. A unit was found with its browser
+            # up and no renderers at all - nothing drawn, nothing to prefix -
+            # where waiting for the GUI was waiting for something that was
+            # never going to happen. Asking the browser to open a page makes
+            # one, on the debugging port our own switch opened.
+            opened = ctl.spawn_renderer_on(self.host, CDP_PORT)
+            if opened:
+                log.ok("asked the hub's browser to open a page, which is what "
+                       "makes it run the payload")
+
             first = min(self.opt.wait, self.PAYLOAD_WAIT)
             log.info("waiting for the GUI to run it (%ds, then restarting the unit)"
                      % first)
