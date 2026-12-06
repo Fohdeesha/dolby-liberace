@@ -15,6 +15,7 @@ itself) and then execs the real GUI binary so the hub's browser keeps running.
 import json
 import os
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -61,6 +62,37 @@ def local_ip(peer):
         return s.getsockname()[0]
     finally:
         s.close()
+
+
+def firewall_help(where, port):
+    """How to let the hub back in, for somebody who just wants it to work.
+
+    Inbound tcp/<port> on this machine is the only port that has to be open.
+    Everything else this tool does is outbound to the unit, and nothing blocks
+    outbound by default.
+    """
+    lines = [
+        "the hub cannot reach this computer at %s, so nothing of ours can run "
+        "on it." % where,
+        "that is nearly always the firewall on THIS machine, not the unit.",
+    ]
+    if sys.platform.startswith("win"):
+        lines += [
+            "allow it through Windows Defender Firewall on private networks, or in "
+            "an admin PowerShell:",
+            '  New-NetFirewallRule -DisplayName dolby-liberator -Direction Inbound '
+            '-Protocol TCP -LocalPort %d -Action Allow' % port,
+        ]
+    else:
+        lines += [
+            "open it with whichever one this machine uses:",
+            "  sudo ufw allow %d/tcp" % port,
+            "  sudo firewall-cmd --add-port=%d/tcp" % port,
+            "  sudo iptables -I INPUT -p tcp --dport %d -j ACCEPT" % port,
+        ]
+    lines.append("inbound tcp/%d is the only port that has to be open; everything "
+                 "else is outbound to the unit." % port)
+    return lines
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -266,12 +298,36 @@ class Control:
                 % (peer, facts.get("uid"), facts.get("cpu", "unknown cpu")))
 
     # ---- tool side ------------------------------------------------------
-    def wait_hello(self, timeout=240, since=None):
-        """Block until the agent checks in. Returns its facts, or None."""
-        deadline = time.time() + timeout
+    HINT_AFTER = 25          # seconds of silence that mean the firewall
+    SAY_EVERY = 30           # so the terminal does not look dead
+
+    def wait_hello(self, timeout=240, since=None, hint_after=None):
+        """Block until the agent checks in. Returns its facts, or None.
+
+        Waiting here in silence is what a blocked port looks like, so this says
+        what it is seeing. If nothing has even fetched the agent after
+        `hint_after` seconds, the hub cannot open a connection to us and the
+        way to fix that is printed there and then - the run keeps waiting, in
+        case the network is merely slow, but the person watching is told.
+        """
+        hint_after = self.HINT_AFTER if hint_after is None else hint_after
+        started = time.time()
+        deadline = started + timeout
+        hinted = False
+        said = started
         while time.time() < deadline:
             if self.hello_at and (since is None or self.hello_at > since):
                 return self.facts
+            waited = time.time() - started
+            if not hinted and waited >= hint_after and not self.agent_fetches:
+                hinted = True
+                where = "%s:%d" % (self.advertise, self.port)
+                for i, line in enumerate(firewall_help(where, self.port)):
+                    (util.warn if i == 0 else util.info)(line)
+                util.info("still waiting, in case it is only slow")
+            elif time.time() - said >= self.SAY_EVERY:
+                said = time.time()
+                util.info("still waiting for the hub to call back (%ds)" % waited)
             time.sleep(1.0)
         return None
 

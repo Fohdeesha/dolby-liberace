@@ -70,7 +70,7 @@ def no_agent():
     check("never connected: says nothing of ours ran",
           "nothing of ours ran on it" in never, True)
     check("never connected: says nothing was changed",
-          "Nothing has been changed" in never, True)
+          "nothing has been changed" in never.lower(), True)
     check("never connected: names the address it needs",
           "192.168.1.10:8399" in never, True)
 

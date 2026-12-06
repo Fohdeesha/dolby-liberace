@@ -84,9 +84,22 @@ because the old one can't be read back. Use `--password` if you know it.
 
 ## If it goes wrong
 
-- **"the hub never even connected to this computer"** - it has to reach you back
-  on tcp/8399. Let the program through the Windows firewall on private networks.
-  Nothing's been written at that point.
+- **It sits there saying nothing after the payload line.** The unit has to open
+  a connection *back* to your machine on **tcp/8399**, and your firewall is
+  almost certainly blocking it. The tool now says so after about 25 seconds and
+  keeps waiting, so you can open the port and let it carry on:
+
+      Windows (admin PowerShell)
+        New-NetFirewallRule -DisplayName dolby-liberator -Direction Inbound -Protocol TCP -LocalPort 8399 -Action Allow
+
+      Linux
+        sudo ufw allow 8399/tcp
+        sudo firewall-cmd --add-port=8399/tcp
+        sudo iptables -I INPUT -p tcp --dport 8399 -j ACCEPT
+
+  That's the only port that has to be open - everything else is outbound to the
+  unit. `--port N` moves it if 8399 is taken. Nothing's been written to the unit
+  at that point.
 - **The shell being awkward** - normal, and not a failure. The hub has a handful
   of shell slots and holds each one for three minutes. The tool tries twice,
   reboots the unit over its control channel, and starts again. Still nothing

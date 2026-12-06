@@ -691,16 +691,11 @@ class Job:
             return ("the hub downloaded the agent %d times but it never checked in, so it "
                     "is starting and dying. The payload is still set, so running this "
                     "again picks up where it left off." % ctl.agent_fetches)
-        import sys as _sys
-        if _sys.platform.startswith("win"):
-            return ("the hub never even connected to this computer, so nothing of ours "
-                    "ran on it. Windows is almost certainly blocking the incoming "
-                    "connection to %s: allow this program through Windows Defender "
-                    "Firewall on private networks, or answer yes to the prompt, then run "
-                    "it again. Nothing has been changed on the unit." % where)
-        return ("the hub never connected to this computer, so nothing of ours ran on it. "
-                "Check that it can reach %s - a firewall here, or the two being on "
-                "different networks. Nothing has been changed on the unit." % where)
+        for line in control.firewall_help(where, ctl.port)[1:]:
+            log.info(line)
+        return ("the hub never connected to this computer on %s, so nothing of ours ran "
+                "on it and nothing has been changed on the unit. Open that port and run "
+                "it again." % where)
 
     def report_facts(self, f):
         log.ok("root on the hub: %s" % f.get("uname", "?"))

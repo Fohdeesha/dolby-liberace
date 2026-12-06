@@ -77,6 +77,34 @@ def main():
                 check("and it is free again once the first one finishes", True, True)
         except state.Busy:
             check("and it is free again once the first one finishes", "still held", True)
+        # A blocked port looks exactly like a slow network: nothing happens.
+        # The difference is that nothing has even fetched the agent, and that
+        # is knowable in seconds rather than after the whole retry ladder.
+        print("")
+        seen = []
+        log.add_listener(lambda host, line: seen.append(line))
+        try:
+            c = made[0]
+            c.agent_fetches = 0
+            c.wait_hello(timeout=3, hint_after=1)
+            said = "\n".join(seen)
+            check("nothing reaching us gets explained", "cannot reach this computer" in said,
+                  True)
+            check("and the port is named", ":%d" % c.port in said, True)
+            check("and it says how to open it",
+                  ("New-NetFirewallRule" in said) or ("ufw allow" in said), True)
+            check("and it keeps waiting rather than giving up",
+                  "still waiting" in said, True)
+
+            del seen[:]
+            c.agent_fetches = 3          # the hub did reach us, so it is not the firewall
+            c.wait_hello(timeout=3, hint_after=1)
+            said = "\n".join(seen)
+            check("a hub that did reach us is not blamed on the firewall",
+                  "cannot reach this computer" in said, False)
+        finally:
+            del log._listeners[:]
+
     finally:
         for c in made:
             try:
