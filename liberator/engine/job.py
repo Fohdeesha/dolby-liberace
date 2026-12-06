@@ -58,6 +58,10 @@ class Options:
         self.no_gui_restart = False
         self.no_write = False
         self.boot_order = True
+        # Point an un-set-up hub's blank out-of-box URL at us, so it has a page
+        # to draw and therefore a renderer. Off by default: it is the only
+        # thing here that writes a setting to the unit, and it is put back.
+        self.oob_url = False
         self.microcode = True
         self.reboot = None
         self.state_dir = None
@@ -512,6 +516,9 @@ class Job:
             # Rebooting the unit then throws it away, and a renderer has been
             # measured arriving 81 s after the switch on a slow unit. So wait
             # properly while the port says the switch is live.
+            if self.opt.oob_url and not control.has_page(self.host, CDP_PORT):
+                self._lend_oob_url(ctl)
+
             live = identify.tcp_open(self.host, CDP_PORT, 2.0)
             first = min(self.opt.wait, self.CDP_PATIENCE if live
                         else self.PAYLOAD_WAIT)
@@ -1149,6 +1156,55 @@ class Job:
         self.st.done("microcode")
         return True
 
+    OOB_PARAM = "Dvms.Hub.App.OobUrl"
+
+    def _lend_oob_url(self, ctl):
+        """Lend the hub a setup page to draw, and remember to take it back.
+
+        A factory-fresh unit (`Device.SetupCompleted` False) runs no app and
+        wants its out-of-box page instead - and on the unit this was written
+        for that URL is blank, so it draws nothing at all and no renderer ever
+        exists. Pointing it at a page this tool serves gives it something to
+        draw.
+
+        Only ever done when asked for, only when the field is empty, and the
+        old value is restored by `_return_oob_url` whatever happens next.
+        """
+        url = "http://%s:%d/oob" % (ctl.advertise, ctl.port)
+        try:
+            with dapi.Dapi(self.host, timeout=20.0) as d:
+                was = d.value(self.OOB_PARAM)
+                if was:
+                    log.info("this unit already has an out-of-box URL (%s); leaving "
+                             "it alone" % was)
+                    return
+                d.set_value(self.OOB_PARAM, url)
+            self.st.set(oob_lent=True)
+            log.ok("lent the hub a setup page at %s - it had none, which is why it "
+                   "was drawing nothing" % url)
+            for obj, method in (("appManager", "setOobUrl"), ("appManager", "restartWale")):
+                try:
+                    with dapi.Dapi(self.host, timeout=15.0) as d:
+                        d.call(obj, method, [url] if method == "setOobUrl" else None)
+                except Exception as e:
+                    log.debug("%s.%s: %s" % (obj, method, e))
+        except Exception as e:
+            log.warn("could not lend it a setup page: %s" % e)
+
+    def _return_oob_url(self):
+        """Put the out-of-box URL back to the nothing it was."""
+        if not self.st.get("oob_lent"):
+            return
+        try:
+            with dapi.Dapi(self.host, timeout=20.0) as d:
+                d.set_value(self.OOB_PARAM, "")
+            self.st.set(oob_lent=False)
+            log.ok("put the unit's out-of-box URL back to empty, as it was")
+        except Exception as e:
+            log.warn("could not put the out-of-box URL back (%s). It is "
+                     "%s and should be cleared on the unit's own page."
+                     % (e, self.OOB_PARAM))
+
     # ---- tidying up -----------------------------------------------------
     def clear_payload(self, ctl):
         """Take the payload away through the agent, the only reliable way.
@@ -1293,6 +1349,8 @@ class Job:
         # what THIS run concluded, not what some earlier run left on disk: the
         # state file is for resuming, and reading it here once meant a run whose
         # write failed could still be reported as a success
+        self._return_oob_url()
+
         if done:
             self.step("done")
             # "after the next boot" is only true while the hardware still has

@@ -224,6 +224,15 @@ class _Handler(BaseHTTPRequestHandler):
         elif path.startswith("/m/"):
             self.ctl.mark(peer, path)
             self._send("ok")
+        elif path == "/oob":
+            # Something for an un-set-up hub to draw. Drawing it is the whole
+            # point: it makes the browser spawn a renderer, and the renderer
+            # is what runs the payload.
+            self.ctl.note("%s loaded the setup page - it has a renderer now" % peer)
+            self._send("<!doctype html><title>setup</title>"
+                       "<body style='background:#111;color:#ccc;font:16px sans-serif'>"
+                       "<p>Configuring this unit. You can close this.</p>",
+                       "text/html")
         elif path == "/ping":
             self._send("ok")
         else:

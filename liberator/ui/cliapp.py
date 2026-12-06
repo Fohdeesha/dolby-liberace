@@ -22,7 +22,8 @@ def _opts(a, **extra):
     kw = dict(extra)
     for name in ("yes", "writer", "mode", "no_write", "keep_agent", "keep_payload",
                  "keep_cdp", "fresh_payload", "serial", "password", "password_file",
-                 "wait", "tries", "port", "refresh", "boot_order", "microcode"):
+                 "wait", "tries", "port", "refresh", "boot_order", "microcode",
+                 "oob_url"):
         if hasattr(a, name):
             kw[name] = getattr(a, name)
     if getattr(a, "reboot", None) is not None:
@@ -287,6 +288,11 @@ def build_parser():
     s.add_argument("--yes", action="store_true", help="do not ask before writing")
     s.add_argument("--mode", choices=["auto", "nvram", "full"], default="auto",
                    help="auto picks the deepest fix this build can do (default)")
+    s.add_argument("--set-oob-url", dest="oob_url", action="store_true",
+                   help="for a hub that has never been set up and so draws nothing: "
+                        "lend it a setup page to load, which is what makes it run the "
+                        "payload. Only fills the field if it is already empty, and "
+                        "puts it back afterwards")
     s.add_argument("--no-microcode", dest="microcode", action="store_false",
                    help="leave the CPU microcode in the BIOS alone")
     s.add_argument("--writer", choices=["auto", "spi", "flashrom", "afu"], default="auto")
