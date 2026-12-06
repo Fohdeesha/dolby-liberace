@@ -57,7 +57,9 @@ AWAKE = ("Device.Sleeping", "Device.Idle", "Displays.MonitorCount",
          "Displays.Monitor1.State", "Displays.Monitor1.Manufacturer",
          "Device.Status.HDMIInputDetected", "Device.App.Name",
          "Device.App.Status", "Device.App.Version", "Phone.App.Status",
-         "Preferences.PowerSaving.IdleTimeout")
+         "Preferences.PowerSaving.IdleTimeout", "Device.SetupCompleted",
+         "Device.Status.ProvisionSuccessful", "Dvms.ServiceName",
+         "Device.WAEVersion", "Device.Status.SystemWarning")
 
 CDP_PORT = 9222
 WATCH_DEFAULT = 60
@@ -187,6 +189,11 @@ def _cdp(r, host):
         except ValueError:
             r.quiet(body[:4000])
             continue
+        if path == "/json/list":
+            r.say("pages open", len(parsed) if isinstance(parsed, list) else "?")
+            if isinstance(parsed, list) and not parsed:
+                r.say("", "NONE - so no renderer exists, and the payload has "
+                          "nothing to attach to. This is the blocking problem.")
         if path == "/json/version" and isinstance(parsed, dict):
             for k in sorted(parsed):
                 r.say("  " + k, str(parsed[k])[:150])

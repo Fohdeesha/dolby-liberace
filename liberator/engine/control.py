@@ -103,6 +103,24 @@ def spawn_renderer(host, cdp_port=9222, timeout=8.0):
         return None
 
 
+def has_page(host, cdp_port=9222, timeout=5.0):
+    """Does the hub's browser have any page open?
+
+    A page means a renderer, and a renderer is the only thing that runs the
+    payload. An empty list here, with the port open, is the exact state in
+    which nothing will ever happen however long anybody waits.
+    """
+    import json as _json
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("http://%s:%d/json/list" % (host, cdp_port),
+                                    timeout=timeout) as f:
+            return bool(_json.loads(f.read().decode("utf-8", "replace")))
+    except Exception:
+        return False
+
+
 def open_port_lines(port):
     """How to let tcp/<port> in, on whichever system this is."""
     if sys.platform.startswith("win"):
@@ -425,18 +443,30 @@ class Control:
         """
         if spawn_renderer(host, cdp_port):
             return True
-        try:
-            from . import dapi
-            if not dapi.reachable(host, timeout=3.0):
-                return False
-            with dapi.Dapi(host, timeout=15.0) as d:
-                d.call("device", "wake")
-            util.info("asked the unit to wake, in case it was asleep with nothing "
-                      "drawn - a browser with no page has no renderer to prefix")
-            return True
-        except Exception as e:
-            util.debug("could not wake the unit: %s" % e)
+        from . import dapi
+        if not dapi.reachable(host, timeout=3.0):
             return False
+        # In order of how little they disturb the unit. Each is a method call,
+        # not a stored setting: a reboot undoes anything they do.
+        tried = []
+        for obj, method, why in (
+                ("device", "wake", "in case it was asleep"),
+                ("appManager", "startWale", "in case its app was never started - a "
+                                            "unit was found reporting App.Status "
+                                            "NOT_APPLICABLE, meaning no app at all"),
+                ("appManager", "restartWale", "in case its app died")):
+            try:
+                with dapi.Dapi(host, timeout=15.0) as d:
+                    d.call(obj, method)
+                tried.append(method)
+                util.info("called %s.%s, %s" % (obj, method, why))
+            except Exception as e:
+                util.debug("%s.%s did not go through: %s" % (obj, method, e))
+            if has_page(host, cdp_port):
+                util.ok("the hub's browser has a page now, so a renderer can run "
+                        "the payload")
+                return True
+        return bool(tried)
 
     def nothing_back(self):
         """Why nothing has come back, worked out fresh at the moment of asking.
