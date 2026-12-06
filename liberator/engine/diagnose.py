@@ -45,6 +45,13 @@ CLI_PROBES = [
     ("cli-config", "the CLI's own configuration menu"),
 ]
 
+# URLs the hub loads by itself. If one of these can be pointed at us, it tests
+# whether the hub can reach this computer without needing the payload to run.
+FETCH_URLS = ("Dvms.Hub.App.Url", "Dvms.Hub.App.OobUrl", "Phone.App.Url",
+              "Phone.App.OobUrl", "Provisioning.Server.Address",
+              "Logging.Remote.Syslog.Address")
+
+CDP_PORT = 9222
 WATCH_DEFAULT = 60
 
 
@@ -140,6 +147,64 @@ def _channel(r, host):
         return None
 
 
+def _cdp(r, host):
+    """What the hub's browser says about itself on the debugging port.
+
+    That port is only open because our own switch asked for it, so finding it
+    open proves the command line was applied. The version then says whether
+    `--renderer-cmd-prefix` - the part that is not working - is a flag this
+    build still honours.
+    """
+    import json as _json
+    import urllib.request as _u
+
+    r.head("the hub's browser (tcp/%d)" % CDP_PORT)
+    if not identify.tcp_open(host, CDP_PORT, 3.0):
+        r.say("open", "no")
+        r.say("", "closed means our command line never took effect, or no "
+                  "payload is armed")
+        return
+    r.say("open", "YES - so the command line we set was applied")
+    for path in ("/json/version", "/json/list"):
+        url = "http://%s:%d%s" % (host, CDP_PORT, path)
+        try:
+            with _u.urlopen(url, timeout=8) as f:
+                body = f.read().decode("utf-8", "replace")
+        except Exception as e:
+            r.say(path, "failed: %s" % e)
+            continue
+        r.say(path, "%d bytes" % len(body))
+        try:
+            parsed = _json.loads(body)
+        except ValueError:
+            r.quiet(body[:4000])
+            continue
+        if path == "/json/version" and isinstance(parsed, dict):
+            for k in sorted(parsed):
+                r.say("  " + k, str(parsed[k])[:150])
+        r.quiet("")
+        r.quiet("--- %s ---" % path)
+        r.quiet(_json.dumps(parsed, indent=2)[:8000])
+
+
+def _fetch_urls(r, host):
+    """The URLs this unit loads by itself, read but not changed."""
+    r.head("URLs the hub fetches on its own")
+    r.say("", "read only - nothing here is set")
+    if not dapi.reachable(host, timeout=4.0):
+        r.say("control channel", "not reachable, so these cannot be read")
+        return
+    try:
+        with dapi.Dapi(host, timeout=20.0) as d:
+            for name in FETCH_URLS:
+                try:
+                    r.say(name, d.value(name))
+                except Exception as e:
+                    r.say(name, "not on this firmware (%s)" % str(e)[:60])
+    except Exception as e:
+        r.say("reading them failed", "%s: %s" % (e.__class__.__name__, e))
+
+
 def _shell(r, host, passwords):
     r.head("the unit's shell, read-only")
     r.say("", "one session, two quick tries: every attempt takes one of the hub's "
@@ -149,7 +214,9 @@ def _shell(r, host, passwords):
         # A diagnosis nobody will sit through is a diagnosis nobody runs: a
         # first attempt at this took twelve minutes and was still going.
         session, password = cli.login(host, passwords, attempts=2, backoff=(25,))
-    except cli.CliError as e:
+    except Exception as e:
+        # not just CliError: an unreachable host raises TimeoutError straight
+        # from the socket, and that used to escape and lose the whole report
         r.say("could not log in", "%s: %s" % (e.__class__.__name__, e))
         return
     r.say("logged in", "yes")
@@ -171,8 +238,8 @@ def _shell(r, host, passwords):
                 # the file and makes it tiring to read
                 for line in (out or "<no output>").replace("\r", "").splitlines():
                     r.quiet("    " + line)
-    except cli.CliError as e:
-        r.say("the session failed", str(e))
+    except Exception as e:
+        r.say("the session failed", "%s: %s" % (e.__class__.__name__, e))
 
 
 def _watch(r, host, seconds):
@@ -197,20 +264,33 @@ def run(host, passwords, watch=WATCH_DEFAULT, dest=None):
     r.lines.append("dolby-liberator diagnosis, %s"
                    % time.strftime("%Y-%m-%d %H:%M:%S"))
     r.lines.append("Nothing here writes to the unit.")
-    _host_side(r, host)
-    _ports(r, host)
-    _identify(r, host)
-    _channel(r, host)
-    _shell(r, host, passwords)
-    if watch:
-        _watch(r, host, watch)
 
-    dest = dest or os.path.join(state.program_dir() if state._writable(
-        state.program_dir()) else state.data_root(),
-        "dolby-liberator-diagnosis-%s.txt" % time.strftime("%Y%m%d-%H%M%S"))
-    with open(dest, "w", encoding="utf-8", newline="\n") as f:
-        f.write(r.text())
-    log.ok("written to %s" % dest)
-    log.info("send that file - it has no password in it that the unit does not "
-             "already tell anyone who asks")
+    def step(fn, *a):
+        """One section failing must not cost the rest of the report."""
+        try:
+            fn(r, *a)
+        except Exception as e:
+            r.say("this section failed", "%s: %s" % (e.__class__.__name__, e))
+            log.warn("that section failed (%s); carrying on with the rest" % e)
+
+    try:
+        step(_host_side, host)
+        step(_ports, host)
+        step(_identify, host)
+        step(_channel, host)
+        step(_cdp, host)
+        step(_fetch_urls, host)
+        step(_shell, host, passwords)
+        if watch:
+            step(_watch, host, watch)
+    finally:
+        dest = dest or os.path.join(
+            state.program_dir() if state._writable(state.program_dir())
+            else state.data_root(),
+            "dolby-liberator-diagnosis-%s.txt" % time.strftime("%Y%m%d-%H%M%S"))
+        with open(dest, "w", encoding="utf-8", newline="\n") as f:
+            f.write(r.text())
+        log.ok("written to %s" % dest)
+        log.info("send that file - it has no password in it that the unit does "
+                 "not already tell anyone who asks")
     return dest
