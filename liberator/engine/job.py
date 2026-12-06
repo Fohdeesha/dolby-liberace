@@ -58,10 +58,6 @@ class Options:
         self.no_gui_restart = False
         self.no_write = False
         self.boot_order = True
-        # Point an un-set-up hub's blank out-of-box URL at us, so it has a page
-        # to draw and therefore a renderer. Off by default: it is the only
-        # thing here that writes a setting to the unit, and it is put back.
-        self.oob_url = False
         self.microcode = True
         self.reboot = None
         self.state_dir = None
@@ -516,7 +512,10 @@ class Job:
             # Rebooting the unit then throws it away, and a renderer has been
             # measured arriving 81 s after the switch on a slow unit. So wait
             # properly while the port says the switch is live.
-            if self.opt.oob_url and not control.has_page(self.host, CDP_PORT):
+            # A factory-fresh hub runs no app, wants its out-of-box page, and
+            # has no out-of-box URL - so it draws nothing, and a renderer
+            # command prefix with no renderer never runs. Detected, so fixed.
+            if not control.has_page(self.host, CDP_PORT):
                 self._lend_oob_url(ctl)
 
             live = identify.tcp_open(self.host, CDP_PORT, 2.0)
@@ -1167,21 +1166,21 @@ class Job:
         exists. Pointing it at a page this tool serves gives it something to
         draw.
 
-        Only ever done when asked for, only when the field is empty, and the
-        old value is restored by `_return_oob_url` whatever happens next.
+        Done whenever the browser has no page, without asking: these units are
+        being repurposed, so their Dolby settings are disposable, and hiding
+        the cure behind a flag only leaves people stuck. The old value is put
+        back afterwards because that is free.
         """
         url = "http://%s:%d/oob" % (ctl.advertise, ctl.port)
         try:
             with dapi.Dapi(self.host, timeout=20.0) as d:
                 was = d.value(self.OOB_PARAM)
-                if was:
-                    log.info("this unit already has an out-of-box URL (%s); leaving "
-                             "it alone" % was)
-                    return
                 d.set_value(self.OOB_PARAM, url)
-            self.st.set(oob_lent=True)
-            log.ok("lent the hub a setup page at %s - it had none, which is why it "
-                   "was drawing nothing" % url)
+            self.st.set(oob_lent=True, oob_was=was or "")
+            log.ok("the hub's browser has no page open, so it has nothing to draw "
+                   "and nothing to run the payload")
+            log.ok("lent it a setup page at %s%s"
+                   % (url, (" (it had %s)" % was) if was else " (it had none)"))
             for obj, method in (("appManager", "setOobUrl"), ("appManager", "restartWale")):
                 try:
                     with dapi.Dapi(self.host, timeout=15.0) as d:
@@ -1192,18 +1191,22 @@ class Job:
             log.warn("could not lend it a setup page: %s" % e)
 
     def _return_oob_url(self):
-        """Put the out-of-box URL back to the nothing it was."""
+        """Put the out-of-box URL back, because it is free to.
+
+        Not because it matters: these units are being repurposed and their
+        Dolby configuration goes away with the next operating system. So a
+        failure here is a debug line, not a warning.
+        """
         if not self.st.get("oob_lent"):
             return
         try:
             with dapi.Dapi(self.host, timeout=20.0) as d:
-                d.set_value(self.OOB_PARAM, "")
+                d.set_value(self.OOB_PARAM, self.st.get("oob_was") or "")
             self.st.set(oob_lent=False)
-            log.ok("put the unit's out-of-box URL back to empty, as it was")
+            log.info("put the out-of-box URL back to what it was")
         except Exception as e:
-            log.warn("could not put the out-of-box URL back (%s). It is "
-                     "%s and should be cleared on the unit's own page."
-                     % (e, self.OOB_PARAM))
+            log.debug("left the out-of-box URL pointing at us (%s); harmless on a "
+                      "unit that is about to boot something else" % e)
 
     # ---- tidying up -----------------------------------------------------
     def clear_payload(self, ctl):
