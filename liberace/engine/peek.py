@@ -213,6 +213,13 @@ def browser_command_line(cdp, limit=8):
     """
     text = cdp.read("/proc/", settle=1.0) or ""
     pids = sorted({int(n) for n in re.findall(r"\b(\d{1,6})\b", text)})
+    if len(pids) < 5:
+        # Measured on K0008009: this browser renders a listing for an ordinary
+        # directory and nothing at all for /proc, so the walk below would spend
+        # a minute reading empty files. Say so and stop.
+        log.info("this unit's browser will not render /proc, so the browser's "
+                 "own command line cannot be read this way")
+        return {}
     out = {}
     for pid in pids:
         comm = (cdp.read("/proc/%d/comm" % pid, settle=0.4) or "").strip()
