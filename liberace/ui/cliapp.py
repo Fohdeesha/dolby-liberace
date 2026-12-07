@@ -7,8 +7,8 @@ subcommand, which caught people out, so there are no global flags here.
 import argparse
 import sys
 
-from ..engine import (blobs, cli, dapi, diagnose, discover, identify, job,
-                      log, peek, probe, pukey, stage, state, syslog)
+from ..engine import (blobs, cli, control, dapi, diagnose, discover, identify,
+                      job, log, peek, probe, pukey, stage, state, syslog)
 
 
 SYSLOG_HELP = ("have the unit stream its own log here for the length of the run "
@@ -27,7 +27,7 @@ def _opts(a, **extra):
     for name in ("yes", "writer", "mode", "no_write", "keep_agent", "keep_payload",
                  "syslog",
                  "keep_cdp", "fresh_payload", "serial", "password", "password_file",
-                 "flag_path",
+                 "flag_path", "fetch",
                  "wait", "tries", "port", "refresh", "boot_order", "microcode",
                  "any_reference"):
         if hasattr(a, name):
@@ -361,6 +361,10 @@ def build_parser():
                         "is not the usual place. `peek --find` reads it off the "
                         "unit; a wrong one looks exactly like a payload that "
                         "never runs")
+    s.add_argument("--fetch", choices=list(control.FETCH_ORDER),
+                   help="how the payload downloads from this computer. The "
+                        "default tries every way in turn; naming one is for "
+                        "finding out which of them a unit can do")
     s.add_argument("--serial", help="the unit's serial, if its certificate cannot be read")
     s.add_argument("--password", action="append", default=[],
                    help="a CLI password to try (repeatable)")

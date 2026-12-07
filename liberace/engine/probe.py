@@ -66,8 +66,11 @@ WAYS = (
     ("zygote", ("--zygote-cmd-prefix=/bin/sh", "--browser-subprocess-path=%(flag)s"),
      "the zygote, launched directly rather than through the service manager"),
     ("wrapped", ("--renderer-cmd-prefix='/bin/sh %(flag)s'",),
-     "a prefix of two words and no subprocess path at all - the switch that "
-     "stops the older firmware rendering"),
+     "a prefix of two words and no subprocess path at all, so the zygote and "
+     "the GPU process go on exec'ing a real binary. Measured on WAE 72: the "
+     "hub splits its switch file the way a shell would, so the quotes hold "
+     "the two words together and are taken off. A firmware that does not take "
+     "them off gets `'/bin/sh` as the program to run, and every child dies"),
     ("wrapzygote", ("--zygote-cmd-prefix='/bin/sh %(flag)s'",),
      "the same two-word prefix on the zygote, which Linux launches directly "
      "rather than through the service manager that the older firmware cannot "
@@ -109,8 +112,14 @@ TELLS = (
 )
 
 
-def switches(way, flag, cdp_port=PORT, name=None):
-    """The switch string for one way in, script and all."""
+def switches(way, flag, server, port, cdp_port=PORT, name=None):
+    """The switch string for one way in, script and all.
+
+    The download is the same chain the payload uses - every way in turn, with
+    its complaints kept in a file - because a round that cannot download looks
+    exactly like a round where nothing ran, and that is the distinction this
+    whole command exists to make.
+    """
     parts = ["--remote-debugging-port=%d" % cdp_port]
     parts += [s % {"flag": flag} for s in way]
     out = " ".join(parts)
@@ -122,8 +131,10 @@ def switches(way, flag, cdp_port=PORT, name=None):
             run = "true"          # nothing to hand the arguments to
         else:
             run = '"$@"' if name in NEEDS_ARGV0 else '%s "$@"' % control.BROWSER_BINARY
-        out += (" ;busybox wget -q -O %s %%(url)s;sh %s;exec %s;"
-                % (control.SCRIPT_PATH, control.SCRIPT_PATH, run))
+        out += (" ;%s;sh %s;exec %s;"
+                % (control.fetch_command("chain", server, port,
+                                         err=control.ERR_PATH),
+                   control.SCRIPT_PATH, run))
     return out
 
 
@@ -150,6 +161,11 @@ class Round:
         self.skipped = None
         self.set_ok = False
         self.drew_ok = False
+        # What the unit's own trace file said after this round: 'ran' when the
+        # shell in the switch file ran, with whatever the download complained
+        # about, or None when there was no trace to read.
+        self.shell_ran = None
+        self.shell_said = ""
 
     @property
     def tested(self):
@@ -175,6 +191,11 @@ class Round:
                     "was never given a page to draw")
         if self.ran_script:
             return "THE WAY IN - the switch file executed"
+        # The one distinction that cannot be made from off the unit: a shell
+        # that ran and could not download looks the same as nothing running.
+        if self.shell_ran:
+            return ("THE WAY IN, but nothing could be downloaded - the shell "
+                    "in the switch file ran")
         if self.rendered:
             return "renders, but nothing executed"
         if self.fetched_page:
@@ -204,7 +225,6 @@ def run(host, passwords, seconds=75, out=None, only=None):
         with control.Control(host, port=8399, servedir=servedir,
                              uploaddir=servedir) as ctl:
             url = "http://%s:%d/oob" % (ctl.advertise, ctl.port)
-            script = "http://%s:%d/s" % (ctl.advertise, ctl.port)
             was = _settings_now(host)
             try:
                 wanted = [w.strip() for w in only.split(",")] if only else None
@@ -212,7 +232,7 @@ def run(host, passwords, seconds=75, out=None, only=None):
                     if wanted and name not in wanted:
                         continue
                     sent = switches(way, control.FLAG_PATH,
-                                    name=name) % {"url": script}
+                                    ctl.advertise, ctl.port, name=name)
                     r = Round(name, why, sent,
                               can_exec=any("prefix" in w or "launcher" in w
                                            for w in way))
@@ -285,6 +305,8 @@ def _one(host, ctl, passwords, r, url, lines, seconds):
     r.fetched_page = ctl.oob_fetches - before[0]
     r.ran_script = ctl.script_fetches - before[1]
     r.rendered = list(ctl.page_marks[before[2]:])
+    if r.can_exec and not r.ran_script:
+        _read_trace(host, r)
     for label, needle in TELLS:
         n = sum(1 for l in lines[before[3]:] if needle in l)
         if n:
@@ -292,6 +314,30 @@ def _one(host, ctl, passwords, r, url, lines, seconds):
     log.info("%s: %s" % (r.name, r.verdict))
     for label, n in sorted(r.tells.items()):
         log.info("    %-18s %d" % (label, n))
+
+
+def _read_trace(host, r):
+    """Ask the unit whether the shell in its switch file ran.
+
+    Read through the browser's own debugging port, which this round opened:
+    nothing is executed and nothing is changed. The switch file writes one
+    byte into its trace file before it tries to download anything, so the
+    file's first byte is the answer, and the rest is the download's complaint.
+    """
+    from . import peek
+    got = peek.read_now(host, [control.ERR_PATH], port=PORT)
+    err = got.get(control.ERR_PATH)
+    if err is None:
+        log.debug("no trace file to read on %s" % host)
+        return
+    if not err.strip().startswith(control.SHELL_RAN):
+        return
+    r.shell_ran = True
+    r.shell_said = err.strip()[len(control.SHELL_RAN):].strip()
+    log.ok("the shell in the switch file ran on this unit")
+    if r.shell_said:
+        log.warn("and its download said: %s"
+                 % r.shell_said.replace(chr(10), " | ")[:300])
 
 
 def _draw(host, url, tries=4, gap=15.0):
@@ -384,6 +430,19 @@ def _conclusion(rounds):
     if winners:
         return ("ok", "this unit can be unlocked through: %s"
                       % ", ".join(r.name for r in winners))
+    # A shell that ran and could not download is a way in that works with a
+    # transport that does not - a different thing entirely from a firmware
+    # that will not run what we store for it, and the one this command used
+    # to report as "renders, but nothing executed".
+    shells = [r for r in rounds if r.shell_ran]
+    if shells:
+        said = next((r.shell_said for r in shells if r.shell_said), "")
+        return ("warn", "this unit DOES run what we store for it (%s) and could "
+                        "not download anything from this computer. The way in "
+                        "works; what failed is the transport%s"
+                        % (", ".join(r.name for r in shells),
+                           ": %s" % said.replace(chr(10), " | ")[:200]
+                           if said else ", and the unit said nothing about why"))
     drew = [r for r in rounds if r.rendered]
     hooks = [r for r in rounds if r.can_exec and r.tested]
     if drew and not hooks:
@@ -422,6 +481,9 @@ def _report(rounds, host, out):
             for r in rounds:
                 f.write("%-9s %s%s" % (r.name, r.verdict, nl))
                 f.write("          %s%s" % (r.why, nl))
+                if r.shell_said:
+                    f.write("          the unit's download said: %s%s"
+                            % (r.shell_said.replace(nl, " | ")[:400], nl))
                 f.write("          sent: %s%s" % (r.sent, nl))
                 f.write("          page fetched %d, rendered %s, script run %d%s"
                         % (r.fetched_page, r.rendered or "no", r.ran_script, nl))

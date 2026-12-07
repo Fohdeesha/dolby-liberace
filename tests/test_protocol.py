@@ -102,12 +102,14 @@ def main(dumps):
     check("no cdp port when asked", "--remote-debugging-port" in
           control.payload("10.0.0.1", 8399, cdp_port=0), False)
 
-    # The hub keeps about 256 characters of switch and drops the rest without
-    # a word. A marker added in 0.1.11 pushed the payload to 297 and amputated
-    # the exec at the end of it - so a renderer that started would run a broken
-    # script and exit. It went unnoticed for five releases because the only
-    # check for it is a read-back that was failing on the affected unit.
-    print("\nthe length the hub silently enforces")
+    # There is no length the hub silently enforces. It looked like there was
+    # one because `show-cmdline-switch` truncates its own output at about 255
+    # characters; the file holds every byte. Measured 2026-12-07 on a unit:
+    # rulers of 240 to 320 characters all stored identically, and a
+    # 599-character switch string still took effect on the browser. The cost of
+    # believing otherwise was a payload wedged into 245 characters with no room
+    # for a second way to download - which is what one unit needed.
+    print("\nwhat the flag file is recognised by")
     # The flag file is checked twice in a run - to confirm the payload was
     # stored, and that it was removed - and both checks used to look for a
     # path the payload stopped containing in 0.1.15. One then failed on every
@@ -116,8 +118,13 @@ def main(dumps):
     check("an empty flag file is not", control.looks_like_payload(""), False)
     check("nor is what the tool leaves behind instead",
           control.looks_like_payload(control.plain_switches()), False)
-    check("nor half of one",
-          control.looks_like_payload(pay[:len(pay) // 2]), False)
+    # Half of one still has to count: a flag file cut in the middle would run
+    # a broken script and leave the browser spawning shells, so the tidy-up
+    # must never call that unit clean.
+    check("half of one still counts as ours",
+          control.looks_like_payload(pay[:len(pay) // 2]), True)
+    check("and a quarter of one, which is still a unit with a hook armed",
+          control.looks_like_payload(pay[:len(pay) // 4]), True)
     check("the check does not depend on the agent's path",
           control.AGENT_PATH in pay, False)
 
@@ -161,8 +168,44 @@ def main(dumps):
     check("a script that names none gives none",
           peek.switch_file_from_script("case $1 in start) echo hi;; esac"), None)
 
-    check("the limit is below what the hub keeps", control.SWITCH_LIMIT < 256, True)
-    print("  payload is %d characters, limit %d" % (len(pay), control.SWITCH_LIMIT))
+    print("\nthe payload has to carry its own fallback")
+    # The unit that would not take the payload runs our shell - its renderers
+    # render our page through it, which nothing else could make them do - and
+    # not one byte ever reached the control server. The only command before the
+    # first marker was `busybox wget`, so one missing program made the whole
+    # chain silent. With a single downloader in it, this check fails.
+    # Each name has to be one only that fetcher uses: "wget -qO" is inside
+    # "busybox wget -qO", so counting that would have called a payload with one
+    # downloader in it a payload with two.
+    ways = [w for w in ("busybox wget", "http_proxy= wget", "/dev/tcp",
+                        "curl -sko", "python3 -c") if w in pay]
+    print("  the payload can download with: %s" % ", ".join(ways))
+    check("the payload names more than one way to download", len(ways) > 1, True)
+    check("and says the shell ran before it tries any of them",
+          pay.index("echo %s>%s" % (control.SHELL_RAN, control.ERR_PATH))
+          < pay.index("busybox"), True)
+    check("every attempt's complaint lands in the one file",
+          pay.count(control.ERR_PATH), 1 + len(control.CHAIN))
+    # A group redirecting all of them would be shorter and is exactly what a
+    # truncating firmware cannot survive: a `{` cut in half makes the shell
+    # fail to parse the whole line, trap and all. Measured on a unit.
+    for ch in "(){}":
+        if ch in pay[pay.index("trap ") + 40:]:
+            FAILED.append("the payload has a %s after the trap" % ch)
+    # A firmware that stores less of the switch file than was sent loses the
+    # exec at the end, and its children then die in a loop. The trap is set
+    # before anything else, so the cut costs the download and not the unit.
+    check("the process is handed back even if the rest is cut off",
+          pay.index("trap ") < pay.index("busybox"), True)
+    for shape in control.SHAPE_ORDER:
+        p = control.payload("10.0.0.1", 8399, shape=shape)
+        hand = 'exec "$@"' if control.SHAPES[shape]["argv0"] \
+            else 'exec %s "$@"' % control.BROWSER_BINARY
+        check("the %s shape hands back the same way twice" % shape,
+              p.count(hand), 2)
+
+    print("  payload is %d characters, sanity bound %d"
+          % (len(pay), control.SWITCH_LIMIT))
     check("the payload is inside it", len(pay) <= control.SWITCH_LIMIT, True)
     worst = control.payload("255.255.255.255", 65535)
     print("  worst case %d characters" % len(worst))
@@ -171,18 +214,26 @@ def main(dumps):
     check("the exec survives in the worst case",
           worst.rstrip(";").endswith('"$@"'), True)
     try:
-        control.payload("10.0.0.1", 8399, flag_path="/x" * 200)
-        check("something too long is refused, not sent", "it was allowed", True)
+        control.payload("10.0.0.1", 8399, flag_path="/x" * 400)
+        check("something absurd is refused, not sent", "it was allowed", True)
     except ValueError as e:
-        check("something too long is refused, not sent", "keeps about" in str(e), True)
+        check("something absurd is refused, not sent", "this allows" in str(e), True)
 
     print("\nthe script the switch fetches, where length does not matter")
     sc = control.run_script("10.0.0.1", 8399)
-    for piece in ("/m/here", "http://10.0.0.1:8399/a", "/m/fetched", "/m/nopython",
-                  "python3", "command -v"):
+    for piece in ("/m/here", "http://10.0.0.1:8399", "get /tmp/.dvh-agent /a",
+                  "/m/fetched", "/m/nopython", "python3", "command -v"):
         if piece not in sc:
             FAILED.append("script missing %s" % piece)
     print("  ok    script fetches the agent, marks its progress, hunts a python")
+    # Every download in the script went through `busybox wget` as well,
+    # including the first marker, so a unit without it could not even say it
+    # had got there.
+    for way in ("busybox wget", "wget -qO", "/dev/tcp", "curl", "python3 -c"):
+        if way not in sc:
+            FAILED.append("the script cannot download with %s" % way)
+    check("and each attempt has to have produced something",
+          sc.count('[ -s "$1" ]'), len(control.FETCHERS))
     check("the script tries more than one python", sc.count("for p in"), 1)
     check("and says so when it finds none", "/m/nopython" in sc, True)
 

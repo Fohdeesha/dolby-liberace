@@ -99,6 +99,47 @@ class Cdp:
 
 
 
+def read_now(host, paths, port=PORT, timeout=10.0):
+    """Read files through a browser that already has the debugging port open.
+
+    Changes nothing on the unit: no switches, no settings, no shell, nothing
+    executed. That is what makes it usable in the middle of a failed run, where
+    the payload is still armed and the unit's own /tmp is the only witness to
+    what happened.
+
+    Returns {path: text} for whatever could be read; a path that could not be
+    read is simply absent.
+    """
+    pages = []
+    for attempt in (0, 1):
+        try:
+            ts = targets(host, port=port, timeout=timeout)
+        except Exception as e:
+            log.debug("nothing on tcp/%d: %s" % (port, e))
+            return {}
+        pages = [t for t in ts if t.get("webSocketDebuggerUrl")]
+        if pages or attempt:
+            break
+        # A browser with nothing open has no renderer to read a file with. One
+        # unit was found running its browser with an empty /json/list, so ask
+        # for a tab rather than giving up on a port that answers.
+        control.spawn_renderer(host, cdp_port=port)
+    if not pages:
+        log.debug("tcp/%d answers but the browser has no page to read with" % port)
+        return {}
+    out = {}
+    cdp = Cdp(pages[0]["webSocketDebuggerUrl"])
+    try:
+        for p in paths:
+            try:
+                out[p] = cdp.read(p)
+            except Exception as e:
+                log.debug("reading %s: %s" % (p, e))
+    finally:
+        cdp.close()
+    return out
+
+
 def switch_file_from_script(text):
     """The switch file's path, out of the launcher's own init script.
 

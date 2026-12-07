@@ -15,8 +15,8 @@ import re
 import time
 import uuid
 
-from . import (biosfix, blobs, cli, control, dapi, identify, log, pukey, splash,
-               stage, state, syslog)
+from . import (biosfix, blobs, cli, control, dapi, identify, log, peek, pukey,
+               splash, stage, state, syslog)
 
 CDP_PORT = 9222
 MICROCODE_BLOB = "ucode-06-4e-03.bin"
@@ -24,6 +24,7 @@ GUI_BINARY = control.BROWSER_BINARY
 
 HUB_LEFTOVERS = (
     "/usr/dolby/data/flashrom", "/tmp/.dvh-agent", "/tmp/.dvh-agent.pid",
+    control.SCRIPT_PATH, control.ERR_PATH, "/tmp/.k",
     # markers the hand-driven work that came before this tool left behind
     "/usr/dolby/data/ROOTED", "/usr/dolby/data/RECON", "/usr/dolby/data/FLASH_LOG",
     "/usr/dolby/data/flash_read.bin", "/tmp/agent.sh", "/tmp/.flagent.pid",
@@ -59,6 +60,10 @@ class Options:
         # usual place; a firmware that moved it needs telling, because naming
         # a path that is not there looks exactly like a payload that never ran.
         self.flag_path = None
+        # Which way the payload downloads. None means all of them in turn,
+        # which is what a run wants; naming one is for finding out which of
+        # them a unit can do.
+        self.fetch = None
         self.refresh = False
         self.fresh_payload = False
         self.keep_payload = False
@@ -91,6 +96,33 @@ class Options:
 # than typed out twice, so the message and the test for it stay together.
 NO_AGENT = re.compile(r"never checked in|never connected to this computer")
 
+# How much of the switch file `devtools show-cmdline-switch` will show. Beyond
+# this its own output stops, so a read-back this long that matches as far as it
+# goes is a whole payload, not a truncated one. Measured at 256 on WAE 72.
+READBACK_SHOWS = 250
+
+
+def readback_verdict(pay, stored, shows=READBACK_SHOWS):
+    """What reading the switch file back through the CLI actually proves.
+
+    `devtools show-cmdline-switch` truncates its own output at about 256
+    characters while the file holds every byte: rulers of 240 to 320 characters
+    written through the CLI all came back out of the file identical (measured
+    2026-12-07 with root), and a 599-character switch string still took effect
+    on the browser. Reading the short display as a short file is what made the
+    payload look limited to 245 characters - which left no room in it for a
+    second way to download, the one thing a unit turned out to need.
+    """
+    if stored is None:
+        return "unknown"
+    if not stored:
+        return "empty"
+    if stored == pay:
+        return "whole"
+    if not pay.startswith(stored):
+        return "other"
+    return "shown" if len(stored) >= shows else "short"
+
 
 class JobError(Exception):
     """A run stopped for a reason worth showing the user."""
@@ -103,6 +135,10 @@ class Job:
         self.on_step = on_step
         self.st = state.State(self.opt.state_dir, host)
         self.facts = {}
+        # what the unit itself said about the last silence, from ask_the_unit
+        self.hint = None
+        # the exact switch string this run last put on the unit
+        self.last_payload = None
 
     # ---- small helpers --------------------------------------------------
     def step(self, name):
@@ -263,6 +299,12 @@ class Job:
                 # the browser will not mend, and retrying it costs three times
                 # the run for the same answer.
                 if not shapes or not NO_AGENT.search(str(e)):
+                    raise
+                # The unit may have said which of the silences this was. A
+                # shell that ran and could not download, or an agent that was
+                # downloaded and died, are both the same on every shape, and
+                # each further shape costs four minutes for the same answer.
+                if self.hint in ("fetch", "agent"):
                     raise
                 shape = shapes.pop(0)
                 log.warn("nothing came back from the hub with that way into "
@@ -552,13 +594,11 @@ class Job:
             except cli.CliError as e:
                 log.debug("could not read the switch back: %s" % e)
             if stored is None:
-                # This is the only check that catches the hub quietly keeping
-                # about 256 characters and dropping the rest, and on one unit
-                # it failed every single run - so it is worth a second session
-                # rather than a shrug.
+                # Worth a second session rather than a shrug: on one unit this
+                # read failed every single run, and nothing else says whether
+                # the hub stored what it was given.
                 log.info("could not read the payload back; trying once more on a "
-                         "fresh session, because a silently truncated payload "
-                         "looks exactly like this")
+                         "fresh session")
                 try:
                     with self._session() as s2:
                         stored = _switch_value(
@@ -568,19 +608,28 @@ class Job:
                     log.warn("still could not read the payload back (%s), so "
                              "carrying on without knowing whether it was stored "
                              "whole" % e)
-            if stored and stored != pay:
-                if pay.startswith(stored):
-                    self.fail(
-                        "the hub kept only %d of the payload's %d characters and "
-                        "dropped the rest, which removes the part that hands the "
-                        "process back to the GUI. Nothing has been written to the "
-                        "unit." % (len(stored), len(pay)))
+            verdict = readback_verdict(pay, stored)
+            if verdict == "whole":
+                log.ok("the payload read back whole (%d characters)" % len(stored))
+            elif verdict == "shown":
+                log.ok("the payload read back as far as this command shows (%d of "
+                       "%d characters; it does not display the rest)"
+                       % (len(stored), len(pay)))
+            elif verdict == "short":
+                self.fail(
+                    "the hub kept only %d of the payload's %d characters and "
+                    "dropped the rest, which removes the part that hands the "
+                    "process back to the GUI. Nothing has been written to the "
+                    "unit." % (len(stored), len(pay)))
+            elif verdict == "empty":
+                log.warn("the hub says it has no command-line switch set at all, "
+                         "right after being given one. Carrying on, because the "
+                         "unit itself is the only thing that can settle it")
+            elif verdict == "other":
                 log.fail("the hub stored something other than the payload")
                 log.fail("  wanted: %s" % pay)
                 log.fail("  stored: %s" % stored)
                 self.fail("not going on")
-            if stored:
-                log.ok("the payload read back whole (%d characters)" % len(stored))
 
             # The payload is a renderer command prefix, so it only runs when
             # the browser spawns a renderer. Asking the browser to open a page
@@ -681,7 +730,9 @@ class Job:
         """
         self.step("CLI: developer mode and the root payload")
         pay = ctl.payload(cdp_port=0 if self.opt.no_cdp else CDP_PORT,
-                          gui=GUI_BINARY, shape=shape, flag_path=self.flag_path)
+                          gui=GUI_BINARY, shape=shape, flag_path=self.flag_path,
+                          fetch=self.fetch)
+        self.last_payload = pay
         if shape != control.SHAPE_ORDER[0]:
             log.info("trying the %s way into the browser this time" % shape)
         log.debug("payload: %s" % pay)
@@ -797,6 +848,11 @@ class Job:
         """
         return getattr(self.opt, "flag_path", None) or control.FLAG_PATH
 
+    @property
+    def fetch(self):
+        """Which download the payload uses. All of them unless told otherwise."""
+        return getattr(self.opt, "fetch", None) or control.FETCH_ORDER[0]
+
     def _arm_payload(self, ctl):
         """Put the root payload back, through the agent rather than the CLI.
 
@@ -807,7 +863,8 @@ class Job:
         """
         shape = self.st.get("payload_shape") or control.SHAPE_ORDER[0]
         pay = ctl.payload(cdp_port=0 if self.opt.no_cdp else CDP_PORT,
-                          gui=GUI_BINARY, shape=shape, flag_path=self.flag_path)
+                          gui=GUI_BINARY, shape=shape, flag_path=self.flag_path,
+                          fetch=self.fetch)
         # A heredoc, because two of the three shapes are quoted and nothing in
         # a payload may be read as shell on its way to the file.
         ctl.sh("cat > %s <<'DVHPAYLOAD'\n%s\nDVHPAYLOAD"
@@ -845,6 +902,81 @@ class Job:
             return True
         return False
 
+    def ask_the_unit(self, expect=None):
+        """Read the payload's own trace off the unit, running nothing on it.
+
+        The browser's debugging port is part of the payload, so on any unit
+        that took the switch at all this works, and it is the only thing that
+        separates the two silences that look identical from here:
+
+          the shell ran and the download failed - the trace file is there and
+          says what the download complained about
+
+          nothing ran at all - no trace file, so the browser kept our command
+          line without ever starting a child through it, and another shape is
+          the next thing to try
+
+        Returns 'fetch', 'shape', 'agent' or None, and says what it found.
+        """
+        if self.opt.no_cdp:
+            return None
+        if not identify.tcp_open(self.host, CDP_PORT, 3.0):
+            log.info("its debugging port is closed as well, so the browser never "
+                     "picked up the command line we stored for it")
+            return "shape"
+        paths = [control.ERR_PATH, control.SCRIPT_PATH]
+        if expect:
+            paths.append(self.flag_path)
+        got = peek.read_now(self.host, paths)
+        err = got.get(control.ERR_PATH)
+        script = got.get(control.SCRIPT_PATH)
+        # What the hub really stored, which no unit has ever confirmed except
+        # through its own CLI - and on the unit this exists for, the CLI does
+        # not answer the command that sets it. No verdict is drawn from this:
+        # the browser renders the file rather than serving it, so what comes
+        # back is near enough to read and not near enough to compare.
+        stored = (got.get(self.flag_path) or "").strip()
+        if expect and stored:
+            log.info("its switch file holds %d characters (%d were sent)"
+                     % (len(stored), len(expect.strip())))
+            if not stored.startswith("--"):
+                log.warn("and it does not start with a switch, so the CLI did not "
+                         "store what it was given: %s" % stored[:200])
+            log.debug("switch file: %s" % stored[:600])
+        if err is None:
+            log.info("its debugging port is open, but nothing on it would read "
+                     "a file for us, so there is no saying what happened")
+            return None
+        if not err.strip().startswith(control.SHELL_RAN):
+            log.warn("the unit has no %s, so the shell in the payload never ran: "
+                     "the browser has our command line and is not starting any "
+                     "child through it" % control.ERR_PATH)
+            # Said out loud because the two cases need different work, and only
+            # one of them is something this tool can keep trying: either this
+            # browser does not launch children the way the shape expects - and
+            # another shape may - or this firmware's app does not accept those
+            # switches at all, in which case no shape ever will and a different
+            # kind of hook is needed.
+            log.info("either this browser launches its children some other way, "
+                     "which another shape may reach, or this firmware's app "
+                     "takes the debugging port and ignores the rest. "
+                     "`dolby-liberace probe %s` tries every way in and says "
+                     "which of the two it is" % self.host)
+            return "shape"
+        said = err.strip()[len(control.SHELL_RAN):].strip()
+        if script and script.strip():
+            log.ok("the payload's shell ran and %s is on the unit, so the "
+                   "download works and the agent is what failed"
+                   % control.SCRIPT_PATH)
+            return "agent"
+        log.warn("the payload's shell ran on the unit and every download in it "
+                 "failed, which is why nothing came back")
+        if said:
+            log.warn("the unit said: %s" % said.replace("\n", " | ")[:400])
+        else:
+            log.warn("and it said nothing about why")
+        return "fetch"
+
     def _why_no_agent(self, ctl):
         """Say which of the two things went wrong, because the cures differ.
 
@@ -857,9 +989,18 @@ class Job:
         """
         where = "%s:%d" % (ctl.advertise, ctl.port)
         if ctl.agent_fetches:
+            self.hint = "agent"
             return ("the hub downloaded the agent %d times but it never checked in, so it "
                     "is starting and dying. The payload is still set, so running this "
                     "again picks up where it left off." % ctl.agent_fetches)
+        # The payload this run actually set, not one rebuilt from state: the
+        # shape being tried is only written to state once it has worked, so a
+        # rebuild here would count the characters of a different shape.
+        self.hint = self.ask_the_unit(self.last_payload)
+        if self.hint == "fetch":
+            return ("the payload ran on the unit and could not download anything from "
+                    "this computer, so %s is reachable for the browser and not for the "
+                    "shell. The unit's own complaint is above." % where)
         for line in ctl.nothing_back()[1:]:
             log.info(line)
         log.info("if this unit's browser renders but never runs what we store "

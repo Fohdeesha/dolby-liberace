@@ -254,10 +254,92 @@ def writers():
     check("while the automatic choice is quiet", why, None)
 
 
+def asking_the_unit():
+    """The unit's own answer to "nothing came back", which has three shapes.
+
+    Before this, a shell that ran and could not download looked exactly like a
+    browser that ignored the switch: both are silence from here. The run then
+    spent four minutes per further shape on a unit where every shape would have
+    behaved the same. The payload writes one byte into its error file before it
+    tries to download anything, so the file's first byte is the answer.
+    """
+    print("\nasking the unit why nothing came back")
+    from liberace.engine import control, peek
+
+    def fake(err=None, script=None, port_open=True):
+        j = job.Job.__new__(job.Job)
+        j.host = "192.168.1.220"
+        j.opt = job.Options()
+        j.hint = None
+        got = {}
+        if err is not None:
+            got[control.ERR_PATH] = err
+        if script is not None:
+            got[control.SCRIPT_PATH] = script
+        peek.read_now = lambda host, paths, **kw: dict(got)
+        job.identify.tcp_open = lambda *a, **k: port_open
+        return j
+
+    real_read, real_open = peek.read_now, job.identify.tcp_open
+    try:
+        check("a shell that ran and could not download says so",
+              fake(err=control.SHELL_RAN).ask_the_unit(), "fetch")
+        check("and its complaint is carried, not just the verdict",
+              fake(err=control.SHELL_RAN + chr(10) + "sh: busybox: not found"
+                   ).ask_the_unit(), "fetch")
+        check("a script that arrived means the agent is what failed",
+              fake(err=control.SHELL_RAN, script="#!/bin/sh").ask_the_unit(), "agent")
+        check("no error file at all means nothing ran through the switch",
+              fake(err="ERR_FILE_NOT_FOUND").ask_the_unit(), "shape")
+        check("nor does an error page count as the marker",
+              fake(err="File not found").ask_the_unit(), "shape")
+        check("a closed debugging port means the switch never took effect",
+              fake(port_open=False).ask_the_unit(), "shape")
+        check("a browser with nothing to read gives no verdict",
+              fake().ask_the_unit(), None)
+        j = fake(err=control.SHELL_RAN)
+        j.opt = job.Options(no_cdp=True)
+        check("and it is not asked at all when the port was never opened",
+              j.ask_the_unit(), None)
+    finally:
+        peek.read_now, job.identify.tcp_open = real_read, real_open
+
+
+def reading_it_back():
+    """What a short read-back of the switch file means.
+
+    `devtools show-cmdline-switch` stops its own output at about 256
+    characters. Reading that as a short file refused every payload longer than
+    that, which is why the payload spent five releases wedged into 245
+    characters with room for only one way to download - and one unit's only
+    fault was that the one way was not on it. With the old rule, the first
+    check here fails.
+    """
+    print("\nreading the switch file back")
+    pay = "--a=1 --b=2 ;" + "x" * 300
+    check("as much as the command shows, and right so far, is whole",
+          job.readback_verdict(pay, pay[:256]), "shown")
+    check("all of it is whole",
+          job.readback_verdict(pay, pay), "whole")
+    check("a read-back that stops early really is truncated",
+          job.readback_verdict(pay, pay[:60]), "short")
+    check("something else entirely is something else",
+          job.readback_verdict(pay, "--other=1"), "other")
+    check("nothing read back at all is not a verdict",
+          job.readback_verdict(pay, None), "unknown")
+    check("but an empty one is its own answer",
+          job.readback_verdict(pay, ""), "empty")
+
+
 def no_agent():
     print("\nwhy no agent turned up")
     j = job.Job.__new__(job.Job)
     j.host = "192.168.1.220"
+    # no debugging port, so the unit is not asked and the message is the whole
+    # of what this checks
+    j.opt = job.Options(no_cdp=True)
+    j.hint = None
+    j.last_payload = None
 
     never = j._why_no_agent(FakeCtl(fetches=0))
     check("never connected: says nothing of ours ran",
@@ -333,6 +415,8 @@ def _raises(fn):
 def main():
     writers()
     no_agent()
+    asking_the_unit()
+    reading_it_back()
     regions()
     draws()
     page_marks()
