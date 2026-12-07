@@ -807,13 +807,24 @@ class Control:
             return False
         # In order of how little they disturb the unit. Each is a method call,
         # not a stored setting: a reboot undoes anything they do.
+        # `startWale` and `restartWale` are alternatives, never a sequence.
+        # On WAE 72 `startWale` is a no-op when the browser is already up; on
+        # WAE 67 it starts a second one, and `restartWale` then a third.
+        # Measured on K0005169: three wal-e instances at once, fighting over
+        # the debugging port - `bind() returned an error, errno=98: Address
+        # already in use` and `Cannot start http server for devtools`, which
+        # leaves the one live browser with no debugging port at all.
+        #
+        # Nothing here noticed, because the check between the calls is
+        # `has_page`, and on that firmware /json/list is refused outright, so
+        # it answers False whatever the browser is doing.
         tried = []
         for obj, method, why in (
                 ("device", "wake", "in case it was asleep"),
-                ("appManager", "startWale", "in case its app was never started - a "
-                                            "unit was found reporting App.Status "
-                                            "NOT_APPLICABLE, meaning no app at all"),
-                ("appManager", "restartWale", "in case its app died")):
+                ("appManager", "restartWale", "in case its app died or was never "
+                                              "started - a unit was found reporting "
+                                              "App.Status NOT_APPLICABLE, meaning no "
+                                              "app at all")):
             try:
                 with dapi.Dapi(host, timeout=15.0) as d:
                     d.call(obj, method)
@@ -825,6 +836,16 @@ class Control:
                 util.ok("the hub's browser has a page now, so a renderer can run "
                         "the payload")
                 return True
+        if "restartWale" not in tried:
+            # only if the restart itself was refused, and only then: this is
+            # the call that makes a second browser on the older firmware
+            try:
+                with dapi.Dapi(host, timeout=15.0) as d:
+                    d.call("appManager", "startWale")
+                tried.append("startWale")
+                util.info("the restart was refused, so its app was started instead")
+            except Exception as e:
+                util.debug("appManager.startWale did not go through: %s" % e)
         return bool(tried)
 
     def nothing_back(self):

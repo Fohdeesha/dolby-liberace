@@ -67,6 +67,7 @@ datas = [
     (os.path.join(BLOBS, "biosw"), "liberace/blobs"),
     (os.path.join(BLOBS, "flashrom-x86_64"), "liberace/blobs"),
     (os.path.join(BLOBS, "ucode-06-4e-03.bin"), "liberace/blobs"),
+    (os.path.join(BLOBS, "splash.jpg"), "liberace/blobs"),
 ]
 for src, _dest in datas:
     if not os.path.exists(src):

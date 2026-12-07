@@ -49,6 +49,7 @@ Process should take a little less than 10 minutes. Next to the exe/binary you ra
 - rebuilds two BIOS modules so neither comes back if the CMOS battery dies or BIOS is reset
 - Updates CPU microcode 0xC2 (2017) to 0xF0 (2021)
 - Sets a one-shot USB-first boot preference, so the next boot is your desired USB drive (OS installer etc)
+- Replaces Dolby's "connect your conference phone" screen with our splash, on every boot, scaled to fit whatever display you have
 
 It saves the unit's own 16 MB BIOS beside the program before writing anything
 and reads every byte back off the chip afterwards to verify the run. It never touches the ME, the
@@ -80,6 +81,7 @@ These should typically never be needed:
 | `microcode` | show what the BIOS carries, or update it |
 | `sh` | run something as root on the hub |
 | `diagnose` | everything about a unit in one file to send on. Writes nothing |
+| `probe` | try every way into a unit's browser and report which works. For firmware the unlock can't get root on. Writes nothing |
 | `where` | the folders it uses |
 
 Leave the address off and it sweeps the subnet. `bootorder` and `microcode` want a

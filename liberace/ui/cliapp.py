@@ -8,7 +8,7 @@ import argparse
 import sys
 
 from ..engine import (blobs, cli, dapi, diagnose, discover, identify, job,
-                      log, pukey, stage, state, syslog)
+                      log, probe, pukey, stage, state, syslog)
 
 
 SYSLOG_HELP = ("have the unit stream its own log here for the length of the run "
@@ -280,6 +280,18 @@ def cmd_diagnose(a):
     return 0
 
 
+def cmd_probe(a):
+    """Which way into this unit's browser works, on firmware we have not met."""
+    host = resolve_host(a)
+    try:
+        probe.run(host, cli.candidate_passwords(a.password, a.password_file),
+                  seconds=a.seconds, out=a.out, only=a.only)
+    except Exception as e:
+        log.fail("%s: %s" % (e.__class__.__name__, e))
+        return 1
+    return 0
+
+
 def cmd_where(a):
     print("working files   %s" % state.data_root())
     print("backups         %s" % state.backups_dir())
@@ -442,6 +454,25 @@ def build_parser():
     s.add_argument("--password-file")
     s.add_argument("--port", type=int, default=8399)
     s.set_defaults(fn=cmd_diagnose)
+
+    s = sub.add_parser("probe",
+                       help="try each way into a unit's browser and report which "
+                            "one works. For firmware the unlock cannot get root "
+                            "on. Writes nothing to the flash")
+    s.add_argument("host", nargs="?")
+    s.add_argument("--seconds", type=int, default=75,
+                   help="how long to watch each way in (default 75)")
+    s.add_argument("--only", help="just these ways in, comma separated: %s. Each "
+                                  "one costs a CLI login, and some units only "
+                                  "have a few in them"
+                                  % ",".join(n for n, _w, _y in probe.WAYS))
+    s.add_argument("--out", help="where to write the report")
+    s.add_argument("--debug", action="store_true")
+    s.add_argument("--log", metavar="FILE")
+    s.add_argument("--password", action="append", default=[])
+    s.add_argument("--password-file")
+    s.add_argument("--port", type=int, default=8399)
+    s.set_defaults(fn=cmd_probe)
 
     s = sub.add_parser("where", help="print the folders this tool uses")
     s.set_defaults(fn=cmd_where)

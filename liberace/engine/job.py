@@ -14,8 +14,8 @@ import os
 import time
 import uuid
 
-from . import (biosfix, blobs, cli, control, dapi, identify, log, pukey, stage,
-               state, syslog)
+from . import (biosfix, blobs, cli, control, dapi, identify, log, pukey, splash,
+               stage, state, syslog)
 
 CDP_PORT = 9222
 MICROCODE_BLOB = "ucode-06-4e-03.bin"
@@ -1320,6 +1320,11 @@ class Job:
         was = self.st.get("drew_was") or {}
         if not self.st.get("drew") or not was:
             return
+        # The splash screen is these same settings, set on purpose and meant to
+        # stay. Putting the old ones back would take it straight off again.
+        if self.st.get("splash"):
+            self.st.set(drew=False, drew_was={})
+            return
         left = {}
         chan = dapi.Session(self.host, timeout=20.0)
         for name, value in was.items():
@@ -1351,6 +1356,12 @@ class Job:
         if self.opt.keep_cdp:
             ctl.sh("printf '%%s' '%s' > %s" % (control.plain_switches(CDP_PORT), flag))
             log.ok("left the remote debugging port set, payload gone")
+        elif existed and splash.is_ours(
+                ctl.sh("cat %s 2>/dev/null" % flag, check=False)):
+            # not a payload: the switch that keeps the splash screen in front.
+            # Removing it here would take the splash off the next unit anybody
+            # ran any command against.
+            log.debug("leaving the splash switch in %s" % flag)
         elif existed:
             ctl.sh("rm -f %s" % flag)
         left = ctl.sh("cat %s 2>/dev/null" % flag, check=False).strip()
@@ -1389,6 +1400,10 @@ class Job:
         """Leave the hub tidy: our files gone, the agent stopped."""
         self.step("tidying up")
         self.clear_payload(ctl)
+        # Last, with the payload gone and every written byte already verified.
+        # Guarded inside: a unit that is unlocked but still shows Dolby's
+        # screen is a disappointment, not a failed run.
+        self.st.set(splash=splash.leave(ctl, self.host))
         if reboot:
             ctl.sh("rm -rf %s %s" % (stage.HUB_DIR, " ".join(HUB_LEFTOVERS)),
                    timeout=60, check=False)
@@ -1397,8 +1412,15 @@ class Job:
             self._restart(ctl)
             if wait_for_reboot(self.host):
                 log.ok("the hub is back up")
+            # After the reboot, not before: the page is only in front of the
+            # launcher's own screen once the browser it is told to raise has
+            # settled, and this reboot throws away any raise done earlier.
+            if self.st.get("splash"):
+                splash.bring_forward(self.host)
             self.st.done("finish")
             return
+        if self.st.get("splash"):
+            splash.bring_forward(self.host)
         res = ctl.stop_agent(rm=(stage.HUB_DIR,) + HUB_LEFTOVERS)
         if res and res.get("ok"):
             log.ok("agent removed %d of our files and stopped" % len(res.get("removed", [])))

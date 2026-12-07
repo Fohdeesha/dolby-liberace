@@ -16,6 +16,7 @@ usage: python -I tests/test_job_logic.py
 """
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -321,6 +322,14 @@ def regions():
     check("an identical range has no blocks", restore.block_diff(a, a, 0, 0x8000), [])
 
 
+
+def _raises(fn):
+    try:
+        fn()
+    except Exception:
+        return True
+    return False
+
 def main():
     writers()
     no_agent()
@@ -368,6 +377,72 @@ def main():
           [n for n in ("descriptor", "GbE") if diff.get(n, (0,))[0]],
           ["descriptor", "GbE"])
     check("the override is off by default", job.Options().any_reference, False)
+
+    print("\nthe splash screen cannot take an unlock down with it")
+    from liberace.engine import blobs, control, splash
+
+    # The tidy-up removes the flag file on every run of every command. It has
+    # to tell the splash switch from a payload, or the first `sh` or `diagnose`
+    # anybody runs takes the splash off the unit.
+    check("the splash switch is recognised as ours",
+          splash.is_ours(splash.SWITCH), True)
+    check("with whitespace around it too",
+          splash.is_ours("  %s\n" % splash.SWITCH), True)
+    check("a payload is not ours",
+          splash.is_ours(control.payload("192.0.2.1", 8399)), False)
+    check("an empty file is not ours", splash.is_ours(""), False)
+    check("and the payload check does not claim the splash switch",
+          control.looks_like_payload(splash.SWITCH), False)
+
+    # Every way this can go wrong has to end in False, never an exception and
+    # never SystemExit: it runs inside a finished unlock. `blobs.read` ends the
+    # process when a file is missing, which is why the image is not read with it.
+    class Exploding:
+        servedir = None
+
+        def sh(self, *a, **kw):
+            raise RuntimeError("the hub went away")
+
+        def call(self, *a, **kw):
+            raise RuntimeError("the hub went away")
+
+    got = []
+    try:
+        got.append(splash.leave(Exploding(), "203.0.113.9"))
+    except BaseException as e:                                  # noqa: BLE001
+        got.append("raised %s" % e.__class__.__name__)
+    check("a hub that vanishes mid-splash is just a False", got, [False])
+
+    real = splash.blobs.path
+    splash.blobs.path = lambda *p: os.path.join(tempfile.gettempdir(), "no-such-splash")
+    try:
+        check("a build with no picture in it is also just a False",
+              splash.image_bytes(), None)
+    finally:
+        splash.blobs.path = real
+
+    # The hook runs at every browser start for the life of the unit, so it has
+    # to survive the hub's silent truncation and must never hand the renderer's
+    # arguments to the launcher: that starts another browser, and it multiplies
+    # (7 launchers and 19 browsers in 30 seconds, measured).
+    check("the hook fits in what the hub keeps",
+          len(splash.SWITCH) <= control.SWITCH_LIMIT, True)
+    check("it execs the browser, not the launcher",
+          'exec /usr/bin/wal-e "$@"' in splash.SWITCH, True)
+    check("it does not exec the launcher", "/usr/bin/gui" in splash.SWITCH, False)
+    check("it takes the lock before starting a copy",
+          splash.SWITCH.index("mkdir") < splash.SWITCH.index("python3"), True)
+    check("a longer one is refused rather than silently cut",
+          _raises(lambda: splash.hook(flag_path="/x" * 200)), True)
+    src = blobs.read("hub", splash.RAISER)
+    compile(src.decode("utf-8"), splash.RAISER, "exec")
+    check("the raiser ships and is valid python", len(src) > 0, True)
+    check("and removes its own lock so a later start can retry",
+          b"rmdir" in src, True)
+
+    check("the page asks for the picture it ships", splash.IMAGE in splash.PAGE, True)
+    check("and never crops it", "object-fit" in splash.PAGE, False)
+    check("it fits rather than fills", "max-height: 100%" in splash.PAGE, True)
 
     print("")
     if FAILED:
