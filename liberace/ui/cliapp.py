@@ -27,7 +27,7 @@ def _opts(a, **extra):
     for name in ("yes", "writer", "mode", "no_write", "keep_agent", "keep_payload",
                  "syslog",
                  "keep_cdp", "fresh_payload", "serial", "password", "password_file",
-                 "flag_path", "fetch",
+                 "flag_path", "fetch", "shape",
                  "wait", "tries", "port", "refresh", "boot_order", "microcode",
                  "any_reference"):
         if hasattr(a, name):
@@ -361,6 +361,11 @@ def build_parser():
                         "is not the usual place. `peek --find` reads it off the "
                         "unit; a wrong one looks exactly like a payload that "
                         "never runs")
+    s.add_argument("--shape", choices=list(control.EVERY_SHAPE),
+                   help="which way into the browser to use. A run uses the one "
+                        "both working firmwares need; the others are for trying "
+                        "a firmware nothing is known about, and a quoted one "
+                        "stops a unit that does not strip quotes drawing at all")
     s.add_argument("--fetch", choices=list(control.FETCH_ORDER),
                    help="how the payload downloads from this computer. The "
                         "default tries every way in turn; naming one is for "

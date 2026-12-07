@@ -154,7 +154,16 @@ SHAPES = {
         "argv0": True,
     },
 }
-SHAPE_ORDER = ("renderer", "wrapped", "gpu", "zygote")
+# What a run walks by itself. Only shapes that cannot leave a unit worse off
+# than they found it: a quoted one kills every child on a firmware that does
+# not strip the quotes - measured on WAE 67, whose switch file a 0.1.32 run
+# left holding `--renderer-cmd-prefix='/bin/sh ...'` with its browser unable to
+# render anything - and the walk leaves the last shape it tried armed.
+#
+# The quoted ones are still here for `--shape`, because they do work on WAE 72
+# and would be the answer on a firmware that rejects the subprocess path.
+SHAPE_ORDER = ("renderer",)
+EVERY_SHAPE = ("renderer", "wrapped", "gpu", "zygote")
 
 
 def fetch_command(name, server, port, out=SCRIPT_PATH, path="/s", err=None):

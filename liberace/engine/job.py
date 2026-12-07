@@ -64,6 +64,9 @@ class Options:
         # which is what a run wants; naming one is for finding out which of
         # them a unit can do.
         self.fetch = None
+        # Which way into the browser to use, instead of what a run walks by
+        # itself. For trying a shape on a firmware nothing is known about.
+        self.shape = None
         self.refresh = False
         self.fresh_payload = False
         self.keep_payload = False
@@ -286,6 +289,9 @@ class Job:
         """
         last = None
         shapes = list(control.SHAPE_ORDER)
+        if getattr(self.opt, "shape", None):
+            shapes = [self.opt.shape]
+            log.info("using the %s way into the browser, as asked" % self.opt.shape)
         shape = shapes.pop(0)
         # The ways of downloading the default chain does not already contain.
         # Walked only when the unit itself has said its shell ran and the
@@ -720,7 +726,14 @@ class Job:
                 since = time.time()
             facts = ctl.wait_hello(timeout=self.opt.wait, since=since)
         if not facts:
-            self.fail(self._why_no_agent(ctl))
+            why = self._why_no_agent(ctl)
+            if self.hint == "shape":
+                # Nothing of ours ran, so the payload is no use to a later run
+                # and this firmware's browser may not survive it: one unit was
+                # left unable to render anything with a payload its launcher
+                # choked on. Take it away rather than leave it armed.
+                self._disarm()
+            self.fail(why)
         if facts.get("uid") != 0:
             self.fail("the agent is running as uid %s, not root" % facts.get("uid"))
         if not self.opt.keep_payload:
@@ -926,6 +939,29 @@ class Job:
             log.info("restart asked for through the agent")
             return True
         return False
+
+    def _disarm(self):
+        """Put the switch file back to nothing, through the CLI, with no root.
+
+        Used when a run gives up having learnt that nothing of ours ran: the
+        payload is then no help to a later run, and a firmware whose children
+        cannot exec it is left unable to draw anything at all while it sits
+        there. `clr-cmdline-switch` reports success and leaves the file alone,
+        so this sets an empty one instead.
+        """
+        try:
+            with self._session() as sess:
+                sess.run("devtools set-cmdline-switch %s" % cli.quote_arg(""),
+                         total=40, require=False)
+            self.st.set(payload_set=False)
+            log.ok("the switch file is empty again, so the unit is as it was")
+            return True
+        except (cli.CliError, JobError) as e:
+            log.warn("could not clear the switch file (%s). Run `peek %s` or "
+                     "`unlock` again to replace it; a unit left with a payload "
+                     "its browser cannot start may not draw anything until "
+                     "then" % (str(e)[:80], self.host))
+            return False
 
     def ask_the_unit(self, expect=None):
         """Read the payload's own trace off the unit, running nothing on it.

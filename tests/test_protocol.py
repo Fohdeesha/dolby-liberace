@@ -132,7 +132,7 @@ def main(dumps):
     # added, the check still keyed on the renderer switch alone and called it
     # "not a payload" - which would have let the tidy-up report a unit clean
     # with root still armed on it.
-    for shape in control.SHAPE_ORDER:
+    for shape in control.EVERY_SHAPE:
         p = control.payload("10.0.0.1", 8399, shape=shape)
         check("the %s shape is recognised as a payload" % shape,
               control.looks_like_payload(p), True)
@@ -145,6 +145,15 @@ def main(dumps):
                   'exec "$@"' in p, True)
     check("the renderer shape is still what a run tries first",
           control.SHAPE_ORDER[0], "renderer")
+    # A quoted shape kills every child on a firmware that does not strip the
+    # quotes, and the walk leaves the last shape it tried armed - which left
+    # one unit unable to render anything at all. So nothing a run walks by
+    # itself may be quoted.
+    for name in control.SHAPE_ORDER:
+        if "'" in " ".join(control.SHAPES[name]["need"]):
+            FAILED.append("the walk would try the quoted %s shape" % name)
+    check("and every shape is still reachable by name",
+          sorted(control.EVERY_SHAPE), sorted(control.SHAPES))
 
     # Reading the switch file's path out of the launcher's own init script is
     # what tells a unit whose browser will not run the payload from one whose
@@ -197,7 +206,7 @@ def main(dumps):
     # before anything else, so the cut costs the download and not the unit.
     check("the process is handed back even if the rest is cut off",
           pay.index("trap ") < pay.index("busybox"), True)
-    for shape in control.SHAPE_ORDER:
+    for shape in control.EVERY_SHAPE:
         p = control.payload("10.0.0.1", 8399, shape=shape)
         hand = 'exec "$@"' if control.SHAPES[shape]["argv0"] \
             else 'exec %s "$@"' % control.BROWSER_BINARY
