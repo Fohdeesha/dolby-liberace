@@ -101,6 +101,12 @@ because the old one can't be read back. Use `--password` if you know it.
   That's the only port that has to be open - everything else is outbound to the
   unit. `--port N` moves it if 8399 is taken. Nothing's been written to the unit
   at that point.
+- **It waits forever on a unit that was never set up.** Some arrive with their
+  out-of-box setup unfinished, and those run no app at all - the browser holds
+  no page, so there's nothing for the payload to attach to and no amount of
+  waiting helps. The tool spots that now, tells the unit its setup is done,
+  points its app at a page it serves itself and carries on. Nothing to pass,
+  and it puts the settings back afterwards.
 - **The shell being awkward** - normal, and not a failure. The hub has a handful
   of shell slots and holds each one for three minutes. The tool tries twice,
   reboots the unit over its control channel, and starts again. Still nothing

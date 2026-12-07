@@ -47,6 +47,136 @@ class FakeCtl:
             hub_answers=self.hub_answers)
 
 
+class FakeState:
+    def __init__(self, **kw):
+        self.d = dict(kw)
+
+    def get(self, k, default=None):
+        return self.d.get(k, default)
+
+    def set(self, **kw):
+        self.d.update(kw)
+
+
+class FakeHub:
+    """A hub's control channel, with its own spelling of every setting."""
+
+    def __init__(self, values, refuse=()):
+        self.values = dict(values)
+        self.refuse = set(refuse)
+        self.writes = []
+        self.calls = []
+
+    def __call__(self, host, timeout=None):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def value(self, name):
+        return self.values.get(name)
+
+    def real_name(self, name):
+        return name if name in self.values else None
+
+    def set_value(self, name, value, must=True):
+        from liberator.engine import dapi
+        if name in self.refuse:
+            raise dapi.DapiError("the hub refused %s" % name)
+        if name not in self.values:
+            raise dapi.DapiError("this hub has no %s setting" % name)
+        self.writes.append((name, value))
+        self.values[name] = value
+        return 0
+
+    def call(self, obj, method, args=None):
+        self.calls.append(method)
+        return 0
+
+
+def draws():
+    """A hub that draws nothing is made to draw, and put back afterwards."""
+    from liberator.engine import job as _job
+
+    print("\na hub whose browser has no page")
+    real = _job.dapi
+    factory = FakeHub({"Device.SetupCompleted": False,
+                       "Device.App.Status": "NOT_APPLICABLE",
+                       "Device.WAEVersion": "67-3396.14",
+                       "Features.OperationMode": "DUALMODE",
+                       "Dvms.HubApp.Url": "http://app.console.dolbyvoice.com/index.html",
+                       "Dvms.HubApp.OobUrl": ""})
+
+    class FakeDapi:
+        Dapi = factory
+    try:
+        _job.dapi = FakeDapi
+        j = _job.Job.__new__(_job.Job)
+        j.host = "192.0.2.9"
+        j.st = FakeState()
+        j._make_it_draw(FakeCtl(advertise="192.0.2.1", port=8399))
+        url = "http://192.0.2.1:8399/oob"
+        check("it says setup was never completed",
+              factory.values["Device.SetupCompleted"], True)
+        check("it points the app at a page it serves",
+              factory.values["Dvms.HubApp.Url"], url)
+        check("and the out-of-box URL too",
+              factory.values["Dvms.HubApp.OobUrl"], url)
+        check("it restarts the app", "restartWale" in factory.calls, True)
+        check("it asks the app manager for the URL too",
+              "setUrl" in factory.calls, True)
+
+        j._put_settings_back()
+        check("setup completed is put back",
+              factory.values["Device.SetupCompleted"], False)
+        check("the app URL is put back",
+              factory.values["Dvms.HubApp.Url"],
+              "http://app.console.dolbyvoice.com/index.html")
+        check("the out-of-box URL is put back",
+              factory.values["Dvms.HubApp.OobUrl"], "")
+        check("and nothing is left marked as lent", j.st.get("drew"), False)
+
+        # A unit that is already set up keeps its setting: the only reason to
+        # write it is that it is false.
+        done = FakeHub({"Device.SetupCompleted": True,
+                        "Device.App.Status": "FAIL_CONNECTION_REFUSED",
+                        "Device.WAEVersion": "72-3626.33",
+                        "Features.OperationMode": "DUALMODE",
+                        "Dvms.HubApp.Url": "http://app.console.dolbyvoice.com/index.html",
+                        "Dvms.HubApp.OobUrl": ""})
+        FakeDapi.Dapi = done
+        j2 = _job.Job.__new__(_job.Job)
+        j2.host = "192.0.2.9"
+        j2.st = FakeState()
+        j2._make_it_draw(FakeCtl(advertise="192.0.2.1", port=8399))
+        check("a unit that is already set up is left alone about it",
+              [w for w in done.writes if w[0] == "Device.SetupCompleted"], [])
+
+        # One setting refusing must not cost the others their restore.
+        stuck = FakeHub({"Device.SetupCompleted": False,
+                         "Device.App.Status": "NOT_APPLICABLE",
+                         "Device.WAEVersion": "67-3396.14",
+                         "Features.OperationMode": "DUALMODE",
+                         "Dvms.HubApp.Url": "http://old/",
+                         "Dvms.HubApp.OobUrl": ""},
+                        refuse=("Device.SetupCompleted",))
+        FakeDapi.Dapi = stuck
+        j3 = _job.Job.__new__(_job.Job)
+        j3.host = "192.0.2.9"
+        j3.st = FakeState()
+        j3._make_it_draw(FakeCtl(advertise="192.0.2.1", port=8399))
+        check("a setting the hub refuses does not stop the others",
+              stuck.values["Dvms.HubApp.Url"], "http://192.0.2.1:8399/oob")
+        j3._put_settings_back()
+        check("and they are still put back",
+              stuck.values["Dvms.HubApp.Url"], "http://old/")
+    finally:
+        _job.dapi = real
+
+
 def writers():
     print("\nwhich writer reaches the BIOS region")
     cases = (
@@ -142,6 +272,7 @@ def main():
     writers()
     no_agent()
     regions()
+    draws()
     # What the front door does with its arguments. Nothing here starts a run:
     # it checks only which command the arguments resolve to.
     print("\nthe front door")

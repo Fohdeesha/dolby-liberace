@@ -128,7 +128,12 @@ class _Socket:
 
     def _read(self, n):
         while len(self._buf) < n:
-            chunk = self.sock.recv(65536)
+            try:
+                chunk = self.sock.recv(65536)
+            except DapiError:
+                raise
+            except Exception as e:
+                raise DapiError("the control channel went away while reading: %s" % e)
             if not chunk:
                 raise DapiError("the control channel closed")
             self._buf += chunk
@@ -162,7 +167,13 @@ class _Socket:
             head = struct.pack("!BBH", 0x80 | self.TEXT, 0x80 | 126, n)
         else:
             head = struct.pack("!BBQ", 0x80 | self.TEXT, 0x80 | 127, n)
-        self.sock.sendall(head + mask + body)
+        try:
+            self.sock.sendall(head + mask + body)
+        except Exception as e:
+            # ssl raises its own errors here, and on Windows a connection the
+            # hub has already closed comes back as FileNotFoundError - neither
+            # of which any caller of this module is watching for.
+            raise DapiError("the control channel would not take the message: %s" % e)
 
     def recv(self):
         """One complete text message, reassembling continuation frames."""
@@ -208,6 +219,11 @@ class Dapi:
         self.ws = None
         self._objects = None
         self._next = 1
+        # core_services closes the connection on some requests - asking
+        # `isParameterChangeable` about a parameter it does not have is one -
+        # and the failure then lands on whatever is sent next. Remembering it
+        # here keeps the blame with the call that caused it.
+        self._dead = None
 
     # ---- plumbing -------------------------------------------------------
     def open(self):
@@ -239,6 +255,10 @@ class Dapi:
         return False
 
     def _send(self, msg):
+        if self._dead:
+            raise DapiError("the hub closed the control channel after %s" % self._dead)
+        if self.ws is None:
+            raise DapiError("the control channel is not open")
         self._next += 1
         msg = dict(msg, id=self._next)
         self.ws.send(json.dumps(msg))
@@ -259,6 +279,10 @@ class Dapi:
             if msg.get("type") == RESPONSE and msg.get("id") == want_id:
                 return msg
         raise DapiError("the control channel never answered message %d" % want_id)
+
+    def _note_dead(self, what):
+        if not self._dead:
+            self._dead = what
 
     # ---- the object model -----------------------------------------------
     def objects(self, refresh=False):
@@ -289,6 +313,7 @@ class Dapi:
             return self._recv(mid, timeout=10).get("data")
         except DapiError:
             # a call that restarts the unit never answers, which is not an error
+            self._note_dead("%s.%s" % (obj, name))
             return None
 
     # ---- parameters -----------------------------------------------------
@@ -300,6 +325,28 @@ class Dapi:
         the parameter name with the dots taken out.
         """
         return parameter.replace(".", "")
+
+    def published(self, name):
+        """Everything the hub publishes about one setting, keyed by property.
+
+        The hub spells out its own `name`, and whether the setting is
+        `changeable`, already `provisioned`, `secure`, and whether changing it
+        needs a reboot. Reading that is always better than this tool believing
+        it knows, which is how a whole parameter name came to be wrong.
+        """
+        return self.parameter(name)
+
+    def real_name(self, name):
+        """What this firmware calls the setting, or None if it has no such one.
+
+        An object is found by the name with the dots removed, so
+        `Dvms.Hub.App.OobUrl` and `Dvms.HubApp.OobUrl` find the same object -
+        and only one of them is a name the hub will accept in a write.
+        """
+        p = self.parameter(name)
+        if p is None:
+            return None
+        return p.get("name") or name
 
     def parameter(self, name):
         """Everything the hub publishes about one setting, or None."""
@@ -316,12 +363,34 @@ class Dapi:
         p = self.parameter(name)
         return None if p is None else p.get("value")
 
-    def set_value(self, name, value):
-        """Change a setting. Returns what the hub said."""
-        return self.call("configuration", "setParameter", [name, value])
+    def set_value(self, name, value, must=True):
+        """Change a setting, by the name the hub itself publishes for it.
+
+        `must` off returns the hub's status code instead of raising, for a
+        caller that has a second way to try.
+        """
+        real = self.real_name(name)
+        if real is None:
+            if must:
+                raise DapiError("this hub has no %s setting" % name)
+            return -1
+        p = self.parameter(name) or {}
+        if p.get("changeable") is False and must:
+            raise DapiError("this hub says %s cannot be changed" % real)
+        rc = self.call("configuration", "setParameter", [real, value])
+        if must and rc not in (0, None):
+            raise DapiError("the hub refused %s (%s)" % (real, _rc(rc)))
+        return rc
 
     def changeable(self, name):
-        return bool(self.call("configuration", "isParameterChangeable", [name]))
+        """Whether this setting can be written.
+
+        Read from the object the hub publishes, never asked as a question:
+        `isParameterChangeable` about a parameter this firmware does not have
+        is answered by closing the connection.
+        """
+        p = self.parameter(name)
+        return bool(p and p.get("changeable"))
 
     # ---- what the tool actually wants -----------------------------------
     INFO = (

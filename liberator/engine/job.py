@@ -18,7 +18,7 @@ from . import biosfix, blobs, cli, control, dapi, identify, log, pukey, stage, s
 
 CDP_PORT = 9222
 MICROCODE_BLOB = "ucode-06-4e-03.bin"
-GUI_BINARY = "/usr/bin/gui"
+GUI_BINARY = control.BROWSER_BINARY
 
 HUB_LEFTOVERS = (
     "/usr/dolby/data/flashrom", "/tmp/.dvh-agent", "/tmp/.dvh-agent.pid",
@@ -544,7 +544,7 @@ class Job:
             # has no out-of-box URL - so it draws nothing, and a renderer
             # command prefix with no renderer never runs. Detected, so fixed.
             if not control.has_page(self.host, CDP_PORT):
-                self._lend_oob_url(ctl)
+                self._make_it_draw(ctl)
 
             live = identify.tcp_open(self.host, CDP_PORT, 2.0)
             first = min(self.opt.wait, self.CDP_PATIENCE if live
@@ -1183,58 +1183,109 @@ class Job:
         self.st.done("microcode")
         return True
 
-    OOB_PARAM = "Dvms.Hub.App.OobUrl"
+    # The settings that decide whether this unit's browser draws anything.
+    # Spelled the way the hub spells them - every parameter object publishes
+    # its own name, and `set_value` looks it up there, so a firmware that
+    # renames one still gets written correctly.
+    SETUP_DONE = "Device.SetupCompleted"
+    APP_URL = "Dvms.HubApp.Url"
+    OOB_PARAM = "Dvms.HubApp.OobUrl"
 
-    def _lend_oob_url(self, ctl):
-        """Lend the hub a setup page to draw, and remember to take it back.
+    def _make_it_draw(self, ctl):
+        """Give a browser with no page something to draw, and take it back after.
 
-        A factory-fresh unit (`Device.SetupCompleted` False) runs no app and
-        wants its out-of-box page instead - and on the unit this was written
-        for that URL is blank, so it draws nothing at all and no renderer ever
-        exists. Pointing it at a page this tool serves gives it something to
-        draw.
+        A renderer command prefix needs a renderer, and a renderer needs a page.
+        On a unit whose setup was never completed the hub runs no app at all
+        (`Device.App.Status` NOT_APPLICABLE), so CEF holds no browser however
+        long anybody waits - the state the hub's own log calls "No apps to load
+        for OOB".
 
-        Done whenever the browser has no page, without asking: these units are
-        being repurposed, so their Dolby settings are disposable, and hiding
-        the cure behind a flag only leaves people stuck. The old value is put
-        back afterwards because that is free.
+        Telling it setup is done and pointing its app at a page this tool serves
+        turns that into a page, a renderer, and the payload running. The unit
+        that works does exactly this by itself, except that its app URL is a
+        Dolby domain that no longer resolves - so it draws an error page, which
+        is just as good a renderer.
+
+        No flag: these hubs are being repurposed, their Dolby settings are
+        disposable, and a cure hidden behind an option leaves people stuck.
+        Everything changed here is put back afterwards, and nothing here
+        touches the flash.
         """
         url = "http://%s:%d/oob" % (ctl.advertise, ctl.port)
+        log.ok("the hub's browser has no page open, so it has nothing to draw "
+               "and nothing to run the payload")
+        seen = {}
         try:
             with dapi.Dapi(self.host, timeout=20.0) as d:
-                was = d.value(self.OOB_PARAM)
-                d.set_value(self.OOB_PARAM, url)
-            self.st.set(oob_lent=True, oob_was=was or "")
-            log.ok("the hub's browser has no page open, so it has nothing to draw "
-                   "and nothing to run the payload")
-            log.ok("lent it a setup page at %s%s"
-                   % (url, (" (it had %s)" % was) if was else " (it had none)"))
-            for obj, method in (("appManager", "setOobUrl"), ("appManager", "restartWale")):
-                try:
-                    with dapi.Dapi(self.host, timeout=15.0) as d:
-                        d.call(obj, method, [url] if method == "setOobUrl" else None)
-                except Exception as e:
-                    log.debug("%s.%s: %s" % (obj, method, e))
+                for name in (self.SETUP_DONE, "Device.App.Status", "Device.WAEVersion",
+                             "Features.OperationMode", self.APP_URL):
+                    seen[name] = d.value(name)
         except Exception as e:
-            log.warn("could not lend it a setup page: %s" % e)
+            log.warn("could not read the hub's app settings: %s" % e)
+            return
+        log.info("setup completed %r, app status %r, web engine %r"
+                 % (seen.get(self.SETUP_DONE), seen.get("Device.App.Status"),
+                    seen.get("Device.WAEVersion")))
 
-    def _return_oob_url(self):
-        """Put the out-of-box URL back, because it is free to.
+        changes = []
+        if seen.get(self.SETUP_DONE) in (False, "false", "False", 0, "0"):
+            log.info("this unit's out-of-box setup was never completed, which is "
+                     "why it runs no app and draws nothing")
+            changes.append((self.SETUP_DONE, True))
+        changes.append((self.APP_URL, url))
+        changes.append((self.OOB_PARAM, url))
+
+        was = dict(self.st.get("drew_was") or {})
+        for name, value in changes:
+            try:
+                with dapi.Dapi(self.host, timeout=20.0) as d:
+                    before = was.get(name, d.value(name))
+                    d.set_value(name, value)
+                # recorded only now: a setting the hub refused was never
+                # changed, and putting back what was never taken is a write
+                # that can only do harm
+                was[name] = before
+                self.st.set(drew=True, drew_was=was)
+                log.ok("set %s to %r (it was %r)" % (name, value, before))
+            except Exception as e:
+                log.warn("could not set %s: %s" % (name, e))
+
+        # Each of these only exists on some firmware, so ask for them by name
+        # and let the ones this build does not have fail quietly.
+        for method, args in (("setUrl", [url]), ("setOobUrl", [url]),
+                             ("startWale", None), ("restartWale", None),
+                             ("restart", None)):
+            try:
+                with dapi.Dapi(self.host, timeout=15.0) as d:
+                    d.call("appManager", method, args)
+                log.debug("called appManager.%s" % method)
+            except Exception as e:
+                log.debug("appManager.%s: %s" % (method, e))
+        log.ok("pointed its app at %s and restarted it; a fetch of that page is "
+               "the hub telling us it has a renderer" % url)
+
+    def _put_settings_back(self):
+        """Undo what `_make_it_draw` changed, because it is free to.
 
         Not because it matters: these units are being repurposed and their
         Dolby configuration goes away with the next operating system. So a
         failure here is a debug line, not a warning.
         """
-        if not self.st.get("oob_lent"):
+        was = self.st.get("drew_was") or {}
+        if not self.st.get("drew") or not was:
             return
-        try:
-            with dapi.Dapi(self.host, timeout=20.0) as d:
-                d.set_value(self.OOB_PARAM, self.st.get("oob_was") or "")
-            self.st.set(oob_lent=False)
-            log.info("put the out-of-box URL back to what it was")
-        except Exception as e:
-            log.debug("left the out-of-box URL pointing at us (%s); harmless on a "
-                      "unit that is about to boot something else" % e)
+        left = {}
+        for name, value in was.items():
+            try:
+                with dapi.Dapi(self.host, timeout=20.0) as d:
+                    d.set_value(name, "" if value is None else value)
+            except Exception as e:
+                left[name] = value
+                log.debug("left %s as this tool set it (%s); harmless on a unit "
+                          "that is about to boot something else" % (name, e))
+        self.st.set(drew=bool(left), drew_was=left)
+        if not left:
+            log.info("put the hub's app settings back to what they were")
 
     # ---- tidying up -----------------------------------------------------
     def clear_payload(self, ctl):
@@ -1380,7 +1431,7 @@ class Job:
         # what THIS run concluded, not what some earlier run left on disk: the
         # state file is for resuming, and reading it here once meant a run whose
         # write failed could still be reported as a success
-        self._return_oob_url()
+        self._put_settings_back()
 
         if done:
             self.step("done")

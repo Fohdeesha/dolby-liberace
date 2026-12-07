@@ -81,17 +81,30 @@ def main(dumps):
     for piece in ("--remote-debugging-port=9222", "--renderer-cmd-prefix=/bin/sh",
                   "--gpu-launcher=/bin/sh",
                   "--browser-subprocess-path=" + control.FLAG_PATH,
-                  "http://10.0.0.1:8399/s", 'exec /usr/bin/gui "$@"'):
+                  "http://10.0.0.1:8399/s",
+                  'exec %s "$@"' % control.BROWSER_BINARY):
         if piece not in pay:
             FAILED.append("payload missing %s" % piece)
     print("  ok    payload has every switch, the url and the exec")
+    # CEF runs the renderer as `<prefix> <browser-subprocess-path> --type=...`,
+    # so the last thing the switch does has to turn the process back into that
+    # renderer. /usr/bin/gui is the Qt launcher, not the browser: exec'ing it
+    # starts a whole second browser, and its renderers start a third.
+    check("the exec hands back to the browser, not the launcher",
+          'exec /usr/bin/gui "$@"' in pay, False)
+    check("and the browser is the binary CEF actually runs",
+          control.BROWSER_BINARY, "/usr/bin/wal-e")
+    check("the script checks the browser is there before relying on it",
+          control.BROWSER_BINARY in control.run_script("10.0.0.1", 8399), True)
+    check("and says so if it is not",
+          "/m/nobrowser" in control.run_script("10.0.0.1", 8399), True)
     check("payload has no newline", "\n" in pay, False)
     check("no cdp port when asked", "--remote-debugging-port" in
           control.payload("10.0.0.1", 8399, cdp_port=0), False)
 
     # The hub keeps about 256 characters of switch and drops the rest without
     # a word. A marker added in 0.1.11 pushed the payload to 297 and amputated
-    # `exec /usr/bin/gui "$@"` - so a renderer that started would run a broken
+    # the exec at the end of it - so a renderer that started would run a broken
     # script and exit. It went unnoticed for five releases because the only
     # check for it is a read-back that was failing on the affected unit.
     print("\nthe length the hub silently enforces")

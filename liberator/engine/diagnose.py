@@ -47,9 +47,9 @@ CLI_PROBES = [
 
 # URLs the hub loads by itself. If one of these can be pointed at us, it tests
 # whether the hub can reach this computer without needing the payload to run.
-FETCH_URLS = ("Dvms.Hub.App.Url", "Dvms.Hub.App.OobUrl", "Phone.App.Url",
+FETCH_URLS = ("Dvms.HubApp.Url", "Dvms.HubApp.OobUrl", "Phone.App.Url",
               "Phone.App.OobUrl", "Provisioning.Server.Address",
-              "Logging.Remote.Syslog.Address")
+              "Provisioning.Server.Type", "Logging.Remote.Syslog.Address")
 
 # Why a browser might have no pages at all. A hub with no screen, or asleep,
 # has nothing to draw - and the payload only runs when it draws.
@@ -59,7 +59,17 @@ AWAKE = ("Device.Sleeping", "Device.Idle", "Displays.MonitorCount",
          "Device.App.Status", "Device.App.Version", "Phone.App.Status",
          "Preferences.PowerSaving.IdleTimeout", "Device.SetupCompleted",
          "Device.Status.ProvisionSuccessful", "Dvms.ServiceName",
-         "Device.WAEVersion", "Device.Status.SystemWarning")
+         "Device.WAEVersion", "Device.Status.SystemWarning",
+         "Features.OperationMode", "Device.Status.ServiceCode",
+         "Device.Status.ConfigurationErrors")
+
+# Ports found on these units, plus the ones a hub might answer on that nothing
+# has looked for yet. A sweep of all 65535 would be better and takes minutes;
+# this is the list that has ever mattered, and it costs two seconds.
+EXTRA_PORTS = (21, 23, 53, 80, 111, 139, 443, 445, 554, 631, 8000, 8008, 8080,
+               8443, 9222, 9223, 12345, 12346, 12347, 12348, 22333, 22334,
+               5900, 5901, 6000, 6001, 3000, 4000, 1935, 1883, 5060, 5061,
+               8554, 10000, 49152)
 
 CDP_PORT = 9222
 WATCH_DEFAULT = 60
@@ -104,12 +114,37 @@ def _host_side(r, host):
 
 
 def _ports(r, host):
+    """Everything listening that this tool has ever cared about, in parallel.
+
+    The unit holds more than the four ports the sweep looks for, and one of
+    them - gui's own app link server, which is how the browser is told what to
+    draw - would be worth finding if it were ever bound to the network.
+    """
+    import threading
+
     r.head("what answers on the unit")
-    for port in list(identify.HUB_PORTS) + [dapi.PORT_WSS, 9222]:
+    ports = sorted(set(list(identify.HUB_PORTS) + [dapi.PORT_WSS, CDP_PORT]
+                       + list(EXTRA_PORTS)))
+    found = {}
+    lock = threading.Lock()
+
+    def probe(p):
         t0 = time.time()
-        open_ = identify.tcp_open(host, port, 2.0)
-        r.say("tcp/%d" % port, "%s (%.2fs)" % ("open" if open_ else "closed",
-                                               time.time() - t0))
+        open_ = identify.tcp_open(host, p, 2.0)
+        with lock:
+            found[p] = (open_, time.time() - t0)
+
+    threads = [threading.Thread(target=probe, args=(p,), daemon=True) for p in ports]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    opened = [p for p in ports if found.get(p, (False,))[0]]
+    for p in opened:
+        r.say("tcp/%d" % p, "open (%.2fs)" % found[p][1])
+    r.say("closed", ", ".join(str(p) for p in ports if p not in opened) or "none")
+    r.say("", "%d of %d probed ports answer" % (len(opened), len(ports)))
+    return opened
 
 
 def _identify(r, host):
@@ -169,11 +204,12 @@ def _cdp(r, host):
     import urllib.request as _u
 
     r.head("the hub's browser (tcp/%d)" % CDP_PORT)
+    pages = [None]
     if not identify.tcp_open(host, CDP_PORT, 3.0):
         r.say("open", "no")
         r.say("", "closed means our command line never took effect, or no "
                   "payload is armed")
-        return
+        return pages[0]
     r.say("open", "YES - so the command line we set was applied")
     for path in ("/json/version", "/json/list"):
         url = "http://%s:%d%s" % (host, CDP_PORT, path)
@@ -190,6 +226,7 @@ def _cdp(r, host):
             r.quiet(body[:4000])
             continue
         if path == "/json/list":
+            pages[0] = len(parsed) if isinstance(parsed, list) else None
             r.say("pages open", len(parsed) if isinstance(parsed, list) else "?")
             if isinstance(parsed, list) and not parsed:
                 r.say("", "NONE - so no renderer exists, and the payload has "
@@ -207,6 +244,7 @@ def _cdp(r, host):
         r.quiet("")
         r.quiet("--- %s ---" % path)
         r.quiet(_json.dumps(parsed, indent=2)[:8000])
+    return pages[0]
 
 
 def _awake(r, host):
@@ -221,15 +259,22 @@ def _awake(r, host):
     if not dapi.reachable(host, timeout=4.0):
         r.say("control channel", "not reachable")
         return
+    seen = {}
     try:
         with dapi.Dapi(host, timeout=20.0) as d:
             for name in AWAKE:
                 try:
-                    r.say(name, d.value(name))
+                    real = d.real_name(name)
+                    if real is None:
+                        r.say(name, "not on this firmware")
+                        continue
+                    seen[name] = d.value(name)
+                    r.say(real, seen[name])
                 except Exception as e:
-                    r.say(name, "not on this firmware (%s)" % str(e)[:50])
+                    r.say(name, "could not read it (%s)" % str(e)[:50])
     except Exception as e:
         r.say("reading it failed", "%s: %s" % (e.__class__.__name__, e))
+    return seen
 
 
 def _fetch_urls(r, host):
@@ -287,6 +332,48 @@ def _shell(r, host, passwords):
         r.say("the session failed", "%s: %s" % (e.__class__.__name__, e))
 
 
+def _verdict(r, pages, seen):
+    """What the facts above add up to, in the words somebody can act on.
+
+    Two units, one difference. The hub that works has its setup completed and
+    an app that fails to load a Dolby domain that no longer exists - a page, a
+    renderer, and the payload runs on it. The hub that never ran the payload
+    has setup not completed and `Device.App.Status` NOT_APPLICABLE: no app at
+    all, no browser, nothing for a renderer command prefix to attach to.
+    core_services calls that state "No apps to load for OOB".
+    """
+    r.head("what this adds up to")
+    setup = seen.get("Device.SetupCompleted")
+    status = str(seen.get("Device.App.Status") or "")
+    if pages is None:
+        r.say("", "the browser's debugging port is not open, so there is nothing "
+                  "to conclude about renderers yet. Run `unlock`, which is what "
+                  "opens it.")
+        return
+    if pages:
+        r.say("", "the browser has %d page(s), so a renderer exists and the "
+                  "payload has something to attach to. If nothing came back, "
+                  "the problem is downstream of that." % pages)
+        return
+    r.say("pages open", 0)
+    if setup in (False, "false", "False", 0, "0") or status == "NOT_APPLICABLE":
+        r.say("", "THIS IS THE CAUSE. Setup was never completed on this unit, so "
+                  "it runs no app at all (App.Status %s). The out-of-box wizard "
+                  "is drawn by the native UI, not by the browser, so CEF holds "
+                  "no page and a renderer command prefix has nothing to "
+                  "prefix." % (status or "unknown"))
+        r.say("", "the cure is to tell it setup is done and point its app at a "
+                  "page the tool serves. `unlock` does that by itself from "
+                  "0.1.17 on - no flag, nothing to pass.")
+        r.say("", "on the unit that works: SetupCompleted true, App.Status "
+                  "FAIL_CONNECTION_REFUSED - the app cannot reach Dolby's dead "
+                  "cloud, draws an error page, and that page's renderer is what "
+                  "has run the payload every time.")
+    else:
+        r.say("", "no pages, but setup IS completed - so the app should be "
+                  "running and is not. Its status is %r." % status)
+
+
 def _watch(r, host, seconds):
     r.head("does anything come back from the unit")
     r.say("", "a payload left armed by an earlier run would show up here")
@@ -313,18 +400,20 @@ def run(host, passwords, watch=WATCH_DEFAULT, dest=None):
     def step(fn, *a):
         """One section failing must not cost the rest of the report."""
         try:
-            fn(r, *a)
+            return fn(r, *a)
         except Exception as e:
             r.say("this section failed", "%s: %s" % (e.__class__.__name__, e))
             log.warn("that section failed (%s); carrying on with the rest" % e)
+            return None
 
     try:
         step(_host_side, host)
         step(_ports, host)
         step(_identify, host)
         step(_channel, host)
-        step(_cdp, host)
-        step(_awake, host)
+        pages = step(_cdp, host)
+        seen = step(_awake, host) or {}
+        step(_verdict, pages, seen)
         step(_fetch_urls, host)
         step(_shell, host, passwords)
         if watch:

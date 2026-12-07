@@ -27,7 +27,11 @@ FLAG_PATH = "/usr/dolby/data/poweruser/flag_devtools"
 AGENT_PATH = "/tmp/.dvh-agent"
 PIDFILE = "/tmp/.dvh-agent.pid"
 WORKDIR = "/tmp/.dvh"
-GUI_BINARY = "/usr/bin/gui"
+# The CEF browser, which is what a renderer has to go back to being. NOT
+# /usr/bin/gui: that is the Qt launcher that starts this one, and exec'ing it
+# from a renderer makes a second browser, whose renderers make a third.
+BROWSER_BINARY = "/usr/bin/wal-e"
+GUI_BINARY = BROWSER_BINARY
 AGENT_SRC = None   # resolved through blobs.path("hub", "agent.py")
 
 
@@ -42,7 +46,7 @@ SWITCH_LIMIT = 245
 SCRIPT_PATH = "/tmp/.r"
 
 
-def payload(server, port, cdp_port=9222, gui=GUI_BINARY, flag_path=FLAG_PATH):
+def payload(server, port, cdp_port=9222, gui=BROWSER_BINARY, flag_path=FLAG_PATH):
     """The polyglot flag_devtools string: a CEF switch list and a tiny script.
 
     All it does is fetch the real script and run it. That keeps this string far
@@ -53,6 +57,11 @@ def payload(server, port, cdp_port=9222, gui=GUI_BINARY, flag_path=FLAG_PATH):
     browser with no page open still starts a GPU process - and a unit was found
     whose browser never draws anything, where a renderer prefix alone can never
     fire.
+
+    It ends by exec'ing the browser binary with the arguments the renderer was
+    launched with, so the process goes back to being the renderer CEF asked
+    for. Handing it to the launcher instead starts another browser, and that
+    multiplies: 7 launchers and 19 browsers in 30 seconds, measured.
     """
     url = "http://%s:%d/s" % (server, port)
     script = ";".join([
@@ -73,7 +82,7 @@ def payload(server, port, cdp_port=9222, gui=GUI_BINARY, flag_path=FLAG_PATH):
     return out
 
 
-def run_script(server, port, agent_path=AGENT_PATH):
+def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY):
     """What the switch fetches and runs, where length does not matter.
 
     Marks that it got here before Python is involved, which splits "the payload
@@ -87,11 +96,12 @@ def run_script(server, port, agent_path=AGENT_PATH):
     return "\n".join([
         "#!/bin/sh",
         "busybox wget -q -O /dev/null %s/m/here" % base,
-        # The switch ends with `exec /usr/bin/gui "$@"`, which has never been
-        # checked on anything but one firmware. If that path is wrong the
-        # subprocess dies after this script instead of becoming the browser
-        # child it was meant to be, and the browser may stop spawning them.
-        "[ -x /usr/bin/gui ] || busybox wget -q -O /dev/null %s/m/nogui" % base,
+        # The switch ends by exec'ing the browser binary, which has only ever
+        # been checked on one firmware. If that path is wrong the subprocess
+        # dies after this script instead of becoming the renderer it was meant
+        # to be, and the browser may stop spawning them.
+        "[ -x %s ] || busybox wget -q -O /dev/null %s/m/nobrowser"
+        % (browser, base),
         "busybox wget -q -O %s %s/a" % (agent_path, base),
         "busybox wget -q -O /dev/null %s/m/fetched" % base,
         "for p in python3 python /usr/bin/python3 /usr/bin/python; do",
@@ -233,7 +243,8 @@ def open_port_lines(port):
             "  sudo iptables -I INPUT -p tcp --dport %d -j ACCEPT" % port]
 
 
-def why_nothing_came_back(where, port, hub_answers=None, software=None, stages=()):
+def why_nothing_came_back(where, port, hub_answers=None, software=None, stages=(),
+                          drew=0, ran=0):
     """Both reasons the agent never arrived, and which the evidence favours.
 
     Zero fetches means either this machine cannot be reached on tcp/<port>, or
@@ -241,6 +252,25 @@ def why_nothing_came_back(where, port, hub_answers=None, software=None, stages=(
     not sends people to check something already correct, so this says what is
     known and what it implies rather than picking one.
     """
+    if ran and not stages:
+        return [
+            "the hub fetched the script, so the payload DID run and the network "
+            "is fine - but none of the script's own marks came back.",
+            "that means the script started and stopped early. The first thing it "
+            "does is `busybox wget`, so a firmware without busybox would look "
+            "exactly like this.",
+            "`diagnose` records what the unit has; send that file.",
+        ]
+    if drew and not stages:
+        return [
+            "the hub loaded the page this tool lent it, so its browser now has a "
+            "renderer and tcp/%d is open from the hub - two of the three things "
+            "that were missing." % port,
+            "what has not happened is the renderer running our command prefix. "
+            "The switch is stored (it was read back), so the next renderer the "
+            "browser starts should carry it; restarting the unit is what makes "
+            "the browser pick the switch up.",
+        ]
     if stages:
         return [
             "the payload DID run on the hub (%d marks), and the hub reached this "
@@ -322,6 +352,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(data, "application/octet-stream")
         elif path == "/s":
             # the real script: the switch only has room to fetch this
+            self.ctl.script_fetches += 1
+            if self.ctl.script_fetches == 1:
+                util.ok("the hub fetched the script, so the payload is running on it")
             self.ctl.note("%s fetched the script - the payload is running" % peer)
             self._send(self.ctl.run_script(), "text/plain")
         elif path.startswith("/m/"):
@@ -331,6 +364,10 @@ class _Handler(BaseHTTPRequestHandler):
             # Something for an un-set-up hub to draw. Drawing it is the whole
             # point: it makes the browser spawn a renderer, and the renderer
             # is what runs the payload.
+            self.ctl.oob_fetches += 1
+            if self.ctl.oob_fetches == 1:
+                util.ok("the hub loaded the page we lent it, so its browser has a "
+                        "renderer and it can reach this computer")
             self.ctl.note("%s loaded the setup page - it has a renderer now" % peer)
             self._send("<!doctype html><title>setup</title>"
                        "<body style='background:#111;color:#ccc;font:16px sans-serif'>"
@@ -399,6 +436,11 @@ class Control:
         # 'it could not connect' and 'it connected and then went wrong' is
         # the difference between a blocked port and a real fault.
         self.agent_fetches = 0
+        # the hub loading the page we lent it, and the hub fetching the real
+        # script: both are the hub opening a connection to this computer, and
+        # both say how far it got
+        self.oob_fetches = 0
+        self.script_fetches = 0
         # how far the payload's own script got, as it reports each step
         self.stages = []
         # The id identifies the agent this tool is driving on THIS hub, not one
@@ -519,7 +561,7 @@ class Control:
             if self.hello_at and (since is None or self.hello_at > since):
                 return self.facts
             waited = time.time() - started
-            if not hinted and waited >= hint_after and not self.agent_fetches:
+            if not hinted and waited >= hint_after and not self.reached_us():
                 hinted = True
                 for i, line in enumerate(self.nothing_back()):
                     (util.warn if i == 0 else util.info)(line)
@@ -529,6 +571,15 @@ class Control:
                 util.info("still waiting for the hub to call back (%ds)" % waited)
             time.sleep(1.0)
         return None
+
+    def reached_us(self):
+        """Has the hub opened any connection to this computer at all?
+
+        Anything it fetched answers the firewall question, so the hint about
+        opening a port is worse than useless once one of these has arrived.
+        """
+        return bool(self.agent_fetches or self.oob_fetches or self.script_fetches
+                    or self.stages)
 
     def mark(self, peer, path):
         """A stage mark from the payload: /m/<stage>.
@@ -541,9 +592,10 @@ class Control:
                     "shell, and the hub can reach this computer",
             "fetched": "the agent was downloaded",
             "python": "a Python was found and is being tried",
-            "nogui": "/usr/bin/gui is NOT on this hub, so the switch cannot hand "
-                     "the process back to the browser - the exec at the end of it "
-                     "names the wrong binary on this firmware",
+            "nobrowser": "%s is NOT on this hub, so the switch cannot hand the "
+                         "process back to being a renderer - the exec at the end "
+                         "of it names the wrong binary on this firmware"
+                         % BROWSER_BINARY,
             "nopython": "NO PYTHON on this hub - the agent cannot run, and that "
                         "is the whole problem, not the network",
         }
@@ -624,7 +676,9 @@ class Control:
             pass
         return why_nothing_came_back("%s:%d" % (self.advertise, self.port),
                                      self.port, hub_answers=answers,
-                                     software=software, stages=list(self.stages))
+                                     software=software, stages=list(self.stages),
+                                     drew=self.oob_fetches,
+                                     ran=self.script_fetches)
 
     def call(self, op, timeout=300, **kw):
         """Queue one job and wait for its result."""

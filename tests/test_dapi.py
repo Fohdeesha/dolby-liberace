@@ -26,8 +26,23 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from liberator.engine import dapi, log  # noqa: E402
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+# What the hub answers when asked what a setting is called. Measured on a unit:
+# the object is `DvmsHubAppOobUrl` and its `name` property is
+# `Dvms.HubApp.OobUrl` - which is NOT what taking the dots out of the object
+# name would give you, and is the only spelling a write is accepted under.
+REAL_NAMES = {
+    "DvmsHubAppOobUrl": "Dvms.HubApp.OobUrl",
+    "DeviceSerialNumber": "Device.SerialNumber",
+    "DeviceModel": "Device.Model",
+    "DeviceMacAddress": "Device.MacAddress",
+    "DeviceUserAgent": "Device.UserAgent",
+    "DeviceSystemResourceSystemUptime": "Device.SystemResource.SystemUptime",
+    "AuthenticationLocalAdmin": "Authentication.Local.Admin",
+    "DeviceSetupCompleted": "Device.SetupCompleted",
+}
 FAILED = []
-SEEN = {"masked": [], "requests": []}
+SEEN = {"masked": [], "requests": [], "set": []}
 
 
 def check(name, got, want):
@@ -95,15 +110,18 @@ def big_init():
                          "DolbyVoiceHub/5.0.3.436 (SN K0002213; MAC "
                          "00:d0:46:0e:0e:7e; MODEL VPU9000)"),
                         ("DeviceSystemResourceSystemUptime", "4242"),
-                        ("AuthenticationLocalAdmin", "U2FsdGVkX1+PADDING")):
+                        ("AuthenticationLocalAdmin", "U2FsdGVkX1+PADDING"),
+                        ("DvmsHubAppOobUrl", ""),
+                        ("DeviceSetupCompleted", False)):
         objects[name] = {
             "methods": [["deleteLater", 3]],
             "properties": [[0, "objectName", [1, 2], ""],
-                           [1, "name", [2, 3], name],
+                           [1, "name", [2, 3], REAL_NAMES.get(name, name)],
                            [2, "value", [3, 4], value],
                            [3, "rebootOnChange", [4, 5], False],
                            [4, "provisioned", [5, 6], False],
-                           [5, "changeable", [6, 7], True],
+                           [5, "changeable", [6, 7],
+                            name != "DeviceSerialNumber"],
                            [6, "secure", [7, 8], name.startswith("Authentication")]],
             "signals": [["destroyed", 0]],
         }
@@ -164,6 +182,13 @@ def serve(sock, objects):
                 reply = {"type": dapi.RESPONSE, "id": mid, "data": 0}
                 if msg.get("method") == 17:
                     reply["data"] = "K0002213"
+                if msg.get("method") == 23:          # setParameter
+                    args = msg.get("args") or []
+                    SEEN["set"].append(list(args))
+                    # a real hub answers -1 for a name it does not have, which
+                    # is exactly what the tool used to send and ignore
+                    known = set(REAL_NAMES.values())
+                    reply["data"] = 0 if (args and args[0] in known) else -1
                 conn.sendall(frame(json.dumps(reply).encode()))
     finally:
         conn.close()
@@ -225,7 +250,38 @@ def main():
         check("a call returns the reply",
               d.call("configuration", "getParameterValueString",
                      ["Device.SerialNumber"]), "K0002213")
-        check("setParameter reports OK", d.set_value("Preferences.RingerVolume", 6), 0)
+        check("a setting is written by the hub's own name for it",
+              d.set_value("Dvms.HubApp.OobUrl", "http://x/oob"), 0)
+        check("and that name went out on the wire",
+              SEEN["set"][-1], ["Dvms.HubApp.OobUrl", "http://x/oob"])
+        check("the spelling the tool used to use is translated, not sent",
+              d.set_value("Dvms.Hub.App.OobUrl", "http://x/oob2"), 0)
+        check("so the hub still got its own name",
+              SEEN["set"][-1][0], "Dvms.HubApp.OobUrl")
+        check("the hub's name is readable", d.real_name("Dvms.Hub.App.OobUrl"),
+              "Dvms.HubApp.OobUrl")
+        check("a setting this firmware lacks has no name",
+              d.real_name("Nope.Not.Here"), None)
+        try:
+            d.set_value("Nope.Not.Here", 1)
+            FAILED.append("writing a setting the hub lacks was not refused")
+        except dapi.DapiError as e:
+            check("writing a setting the hub lacks is refused",
+                  "has no" in str(e), True)
+        try:
+            d.set_value("Device.SerialNumber", "K9999999")
+            FAILED.append("writing an unchangeable setting was not refused")
+        except dapi.DapiError as e:
+            check("writing an unchangeable setting is refused",
+                  "cannot be changed" in str(e), True)
+        check("changeable comes from the object, with nothing asked of the hub",
+              (d.changeable("Device.SetupCompleted"),
+               d.changeable("Device.SerialNumber"),
+               d.changeable("Nope.Not.Here")), (True, False, False))
+        before = len(SEEN["set"])
+        check("a refused write is reported, not swallowed",
+              d.set_value("Nope.Not.Here", 1, must=False), -1)
+        check("and nothing was sent for it", len(SEEN["set"]), before)
 
     check("every client frame was masked",
           SEEN["masked"] and all(SEEN["masked"]), True)
