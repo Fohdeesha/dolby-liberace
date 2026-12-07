@@ -379,24 +379,12 @@ def main():
     check("the override is off by default", job.Options().any_reference, False)
 
     print("\nthe splash screen cannot take an unlock down with it")
-    from liberace.engine import blobs, control, splash
+    from liberace.engine import control, splash
 
-    # The tidy-up removes the flag file on every run of every command. It has
-    # to tell the splash switch from a payload, or the first `sh` or `diagnose`
-    # anybody runs takes the splash off the unit.
-    check("the splash switch is recognised as ours",
-          splash.is_ours(splash.SWITCH), True)
-    check("with whitespace around it too",
-          splash.is_ours("  %s\n" % splash.SWITCH), True)
-    check("a payload is not ours",
-          splash.is_ours(control.payload("192.0.2.1", 8399)), False)
-    check("an empty file is not ours", splash.is_ours(""), False)
-    check("and the payload check does not claim the splash switch",
-          control.looks_like_payload(splash.SWITCH), False)
-
-    # Every way this can go wrong has to end in False, never an exception and
-    # never SystemExit: it runs inside a finished unlock. `blobs.read` ends the
-    # process when a file is missing, which is why the image is not read with it.
+    # Every way this can go wrong has to end in a sentence, never an exception
+    # and never SystemExit: it runs inside a finished unlock. `blobs.read` ends
+    # the process when a file is missing, which is why the picture is not read
+    # with it.
     class Exploding:
         servedir = None
 
@@ -421,28 +409,35 @@ def main():
     finally:
         splash.blobs.path = real
 
-    # The hook runs at every browser start for the life of the unit, so it has
-    # to survive the hub's silent truncation and must never hand the renderer's
-    # arguments to the launcher: that starts another browser, and it multiplies
-    # (7 launchers and 19 browsers in 30 seconds, measured).
-    check("the hook fits in what the hub keeps",
-          len(splash.SWITCH) <= control.SWITCH_LIMIT, True)
-    check("it execs the browser, not the launcher",
-          'exec /usr/bin/wal-e "$@"' in splash.SWITCH, True)
-    check("it does not exec the launcher", "/usr/bin/gui" in splash.SWITCH, False)
-    check("it takes the lock before starting a copy",
-          splash.SWITCH.index("mkdir") < splash.SWITCH.index("python3"), True)
-    check("a longer one is refused rather than silently cut",
-          _raises(lambda: splash.hook(flag_path="/x" * 200)), True)
-    src = blobs.read("hub", splash.RAISER)
-    compile(src.decode("utf-8"), splash.RAISER, "exec")
-    check("the raiser ships and is valid python", len(src) > 0, True)
-    check("and removes its own lock so a later start can retry",
-          b"rmdir" in src, True)
+    class Refusing:
+        servedir = tempfile.gettempdir()
 
+        def sh(self, *a, **kw):
+            return ""
+
+        def call(self, *a, **kw):
+            return {"ok": False, "error": "no"}
+
+    check("a refused file gives a reason, not a bare False",
+          isinstance(splash.put(Refusing()), str), True)
+
+    # The page has to carry on doing these three things or the splash is
+    # invisible, or cropped, or leaves something behind on the unit.
     check("the page asks for the picture it ships", splash.IMAGE in splash.PAGE, True)
+    check("it fits the picture rather than filling",
+          "max-height: 100%" in splash.PAGE, True)
     check("and never crops it", "object-fit" in splash.PAGE, False)
-    check("it fits rather than fills", "max-height: 100%" in splash.PAGE, True)
+    check("it raises itself over the control channel, not 12347",
+          splash.CHANNEL in splash.PAGE and "12345" in splash.CHANNEL, True)
+    check("it asks for both names the firmwares use",
+          all(a in splash.PAGE for a in splash.APPS), True)
+    check("it is served by the hub, not opened as a file",
+          splash.URL.startswith("http://127.0.0.1:8080/"), True)
+    # The whole point of the page doing its own raising: nothing is executed on
+    # the unit and nothing is left in the file the payload uses.
+    check("nothing of ours is left in the switch file",
+          control.FLAG_PATH in splash.PAGE or control.FLAG_PATH in splash.URL,
+          False)
 
     print("")
     if FAILED:

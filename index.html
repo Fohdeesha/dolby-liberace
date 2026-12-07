@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>unlocked</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  img {
+    display: block;
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+  }
+</style>
+</head>
+<body>
+<img id="s" src="splash.jpg" alt="">
+<script>
+(function () {
+  function say(what) {
+    // The browser sends console output to the unit's syslog, which is the only
+    // account this page can give of itself if it ever comes up wrong on
+    // somebody else's unit. `unlock --syslog` collects it.
+    try { console.log("DVH-SPLASH " + what); } catch (e) {}
+  }
+  function report() {
+    var i = document.getElementById("s");
+    var r = i.getBoundingClientRect();
+    var w = window.innerWidth, h = window.innerHeight;
+    var fit = i.naturalWidth && i.naturalHeight
+      ? Math.min(w / i.naturalWidth, h / i.naturalHeight) : 0;
+    say("viewport=" + w + "x" + h
+        + " image=" + i.naturalWidth + "x" + i.naturalHeight
+        + " drawn=" + Math.round(r.width) + "x" + Math.round(r.height)
+        + " at=" + Math.round(r.left) + "," + Math.round(r.top)
+        + " want=" + Math.round(i.naturalWidth * fit)
+        + "x" + Math.round(i.naturalHeight * fit));
+  }
+  var img = document.getElementById("s");
+  img.addEventListener("load", report);
+  img.addEventListener("error", function () { say("image failed to load"); });
+  if (img.complete && img.naturalWidth) { report(); }
+  window.addEventListener("resize", function () { setTimeout(report, 50); });
+})();
+</script>
+</body>
+</html>

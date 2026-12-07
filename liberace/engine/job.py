@@ -1356,12 +1356,6 @@ class Job:
         if self.opt.keep_cdp:
             ctl.sh("printf '%%s' '%s' > %s" % (control.plain_switches(CDP_PORT), flag))
             log.ok("left the remote debugging port set, payload gone")
-        elif existed and splash.is_ours(
-                ctl.sh("cat %s 2>/dev/null" % flag, check=False)):
-            # not a payload: the switch that keeps the splash screen in front.
-            # Removing it here would take the splash off the next unit anybody
-            # ran any command against.
-            log.debug("leaving the splash switch in %s" % flag)
         elif existed:
             ctl.sh("rm -f %s" % flag)
         left = ctl.sh("cat %s 2>/dev/null" % flag, check=False).strip()
