@@ -3,6 +3,20 @@
 Unlocks a Dolby Voice Hub over the network so you can run whatever you like on
 it. No more disassembly and BIOS SPI flashing required
 
+![Dolby Voice Hub](docs/dolby-voice-hub.png)
+
+- **CPU** Intel Core i3-6100U, 2C/4T Skylake-U with HD Graphics 520
+- **RAM** one DDR4 SO-DIMM, 4 GB stock, single channel. 16 GB works
+- **Network** two gigabit Intel NICs, an I219-LM and an I211. One of them is the PoE port that fed the conference phone
+- **Wi-Fi** Intel Dual Band Wireless-AC 3168, 1x1 ac + Bluetooth, on M.2 E-key
+- **Storage** 8 GB SanDisk eMMC on the board
+- **Free slots** one M.2 2242, which people run NVMe in. The E-key and the mini-PCIe are taken by the Wi-Fi and the capture card
+- **Video out** two HDMI, 4K30 max
+- **Video in** one HDMI, 1080p, an AverMedia C353 capture card
+- **Ports** three USB 3.0 plus a USB OTG port
+- **Power** 19V 2A locking barrel jack, around 10-11 W idle
+- **Also on board** Infineon SLB9665 TPM 2.0, IT8528 EC, 16 MB SPI flash
+
 ## Using it
 A couple prereqs:
  - the Dolby box needs its network port (*not* the one with the round symbol, that's for the conf phone) plugged into the same local network as the machine you run this tool from
