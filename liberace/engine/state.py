@@ -26,6 +26,14 @@ import tempfile
 
 APP = "dolby-liberace"
 BACKUPS = "dolby-liberace-backups"
+
+# What this program has been called before. The name changed after 25 releases,
+# and everything it had already written was under the old one: unpack folders
+# it is meant to tidy up - 6265 files and 317 MB on the machine it was renamed
+# on, which the new name could not see - and the folder holding units' original
+# flash, which `restore` reads. Finding files this program wrote itself is not
+# a compatibility layer, and this list only grows if the name changes again.
+WAS_CALLED = ("dolby-liberator",)
 _backups = None
 
 
@@ -41,14 +49,15 @@ def program_dir():
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def data_root():
-    if os.environ.get("DOLBY_LIBERACE_HOME"):
-        return os.environ["DOLBY_LIBERACE_HOME"]
+def data_root(app=APP):
+    for var in ("DOLBY_LIBERACE_HOME", "DOLBY_LIBERATOR_HOME"):
+        if os.environ.get(var):
+            return os.environ[var]
     if sys.platform.startswith("win"):
         base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-        return os.path.join(base, APP)
+        return os.path.join(base, app)
     base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    return os.path.join(base, APP)
+    return os.path.join(base, app)
 
 
 def _writable(d):
@@ -69,6 +78,16 @@ def backups_dir():
     if _backups:
         return _backups
     beside = os.path.join(program_dir(), BACKUPS)
+    # A unit's original flash is the one thing here that cannot be fetched
+    # again. Every copy taken before the rename is in a folder under the old
+    # name, so keep using that one where it exists rather than start an empty
+    # one beside it and leave `restore` unable to find a unit's own backup.
+    if not os.path.isdir(beside):
+        for old in WAS_CALLED:
+            theirs = os.path.join(program_dir(), "%s-backups" % old)
+            if os.path.isdir(theirs) and _writable(theirs):
+                _backups = theirs
+                return _backups
     if _writable(beside):
         _backups = beside
         return _backups
@@ -105,27 +124,34 @@ def sweep_unpacked(older_than=86400):
     """
     import shutil
     import time
-    base = os.path.join(data_root(), "run")
-    if not os.path.isdir(base):
-        return 0
     cutoff = time.time() - older_than
     gone = 0
-    try:
-        names = os.listdir(base)
-    except OSError:
-        return 0
-    for name in names:
-        if not name.startswith("_MEI"):
+    # Under every name this program has had: the ones left by the old name are
+    # still ours to clear up, and nothing else will ever look for them.
+    roots = []
+    for root in [data_root()] + [data_root(old) for old in WAS_CALLED]:
+        if root not in roots:      # one root when DOLBY_*_HOME names it
+            roots.append(root)
+    for root in roots:
+        base = os.path.join(root, "run")
+        if not os.path.isdir(base):
             continue
-        p = os.path.join(base, name)
         try:
-            if os.path.getmtime(p) > cutoff:
-                continue
-            shutil.rmtree(p, ignore_errors=True)
-            if not os.path.exists(p):
-                gone += 1
+            names = os.listdir(base)
         except OSError:
-            pass
+            continue
+        for name in names:
+            if not name.startswith("_MEI"):
+                continue
+            p = os.path.join(base, name)
+            try:
+                if os.path.getmtime(p) > cutoff:
+                    continue
+                shutil.rmtree(p, ignore_errors=True)
+                if not os.path.exists(p):
+                    gone += 1
+            except OSError:
+                pass
     return gone
 
 

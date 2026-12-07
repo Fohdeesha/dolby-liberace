@@ -120,6 +120,59 @@ def main():
         check("still ignored under the old name: %s" % old.split("-2")[0],
               ignored(old), True)
 
+    print("\nthe program can still find what it wrote under its old name")
+    import shutil
+    import tempfile
+    check("it remembers having been called something else",
+          bool(state.WAS_CALLED), True)
+
+    # Unpack folders: left under the old name by every run before the rename.
+    # 6265 files and 317 MB of them on the machine this was found on, which the
+    # new name could not see and nothing else would ever clear up.
+    home = tempfile.mkdtemp(prefix="liberace-test-")
+    try:
+        old_env = {k: os.environ.pop(k, None)
+                   for k in ("DOLBY_LIBERACE_HOME", "DOLBY_LIBERATOR_HOME",
+                             "LOCALAPPDATA", "XDG_DATA_HOME")}
+        os.environ["LOCALAPPDATA"] = home
+        os.environ["XDG_DATA_HOME"] = home
+        try:
+            stale = os.path.join(state.data_root(state.WAS_CALLED[0]),
+                                 "run", "_MEIold")
+            os.makedirs(stale)
+            open(os.path.join(stale, "x"), "w").close()
+            os.utime(stale, (0, 0))
+            check("an unpack folder under the old name is swept",
+                  state.sweep_unpacked(older_than=1) >= 1, True)
+            check("and is really gone", os.path.isdir(stale), False)
+            os.environ["DOLBY_LIBERATOR_HOME"] = home
+            check("the old home variable is still honoured",
+                  state.data_root(), home)
+        finally:
+            for k, v in old_env.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+    # A unit's own flash backup is the one file here that cannot be taken
+    # again, and every copy made before the rename is in the old folder.
+    beside = tempfile.mkdtemp(prefix="liberace-test-")
+    try:
+        theirs = os.path.join(beside, "%s-backups" % state.WAS_CALLED[0])
+        os.makedirs(theirs)
+        real_dir, real_cache = state.program_dir, state._backups
+        state.program_dir = lambda: beside
+        state._backups = None
+        try:
+            check("backups already taken under the old name are still found",
+                  state.backups_dir(), theirs)
+        finally:
+            state.program_dir, state._backups = real_dir, real_cache
+    finally:
+        shutil.rmtree(beside, ignore_errors=True)
+
     print("")
     if FAILED:
         print("%d FAILED: %s" % (len(FAILED), ", ".join(FAILED)))
