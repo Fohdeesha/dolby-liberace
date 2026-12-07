@@ -14,7 +14,7 @@ it. No more disassembly and BIOS SPI flashing required. These were [once popular
 - **Video out** two HDMI, 4K30 max
 - **Video in** one HDMI, 1080p, an AverMedia C353 capture card
 - **Ports** three USB 3.0 plus a USB OTG port
-- **Power** 19V 2A locking barrel jack, around 10-11 W idle
+- **Power** 19V 2A on a standard 5.5x2.5mm locking barrel jack, 10w idle
 - **Also on board** Infineon SLB9665 TPM 2.0, IT8528 EC, 16 MB SPI flash
 
 ## Using the unlocker
