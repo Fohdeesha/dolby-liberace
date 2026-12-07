@@ -231,6 +231,21 @@ def _cdp(r, host):
             if isinstance(parsed, list) and not parsed:
                 r.say("", "NONE - so no renderer exists, and the payload has "
                           "nothing to attach to. This is the blocking problem.")
+        if path == "/json/version":
+            # The port being open proves `--remote-debugging-port` was applied
+            # and nothing else. wal-e parses the custom switches itself and
+            # has a whitelist, so a firmware that keeps that one and drops
+            # `--renderer-cmd-prefix` looks identical from out here - and the
+            # prefix is the whole payload.
+            cmd = control.browser_command_line(host, CDP_PORT)
+            if cmd:
+                r.say("started with", cmd[:300])
+                r.say("", "renderer prefix applied: %s"
+                          % ("YES" if "renderer-cmd-prefix" in cmd else
+                             "NO - that is why the payload never runs"))
+            else:
+                r.say("started with", "the browser would not say "
+                                      "(no Browser.getBrowserCommandLine)")
         if path == "/json/list" and isinstance(parsed, list) and not parsed:
             ok, said = control.create_target(host, CDP_PORT)
             r.say("Target.createTarget", "worked" if ok else "refused")
@@ -356,6 +371,17 @@ def _verdict(r, pages, seen):
                   "the problem is downstream of that." % pages)
         return
     r.say("pages open", 0)
+    if status == "FAIL_INTERNAL":
+        r.say("", "setup is complete and the app is being started, but it fails "
+                  "with FAIL_INTERNAL. A page the tool lends the unit never "
+                  "satisfies the app watchdog, so gui restarts the browser every "
+                  "few seconds - which is harmless, and is what the repeated "
+                  "fetches of our page are.")
+        r.say("", "if the payload still has not run, the question is whether a "
+                  "renderer exists at all. The lent page reports that itself "
+                  "now: watch an `unlock` run for \"JavaScript RAN in the hub's "
+                  "browser\".")
+        return
     if setup in (False, "false", "False", 0, "0") or status == "NOT_APPLICABLE":
         r.say("", "THIS IS THE CAUSE. Setup was never completed on this unit, so "
                   "it runs no app at all (App.Status %s). The out-of-box wizard "

@@ -97,6 +97,48 @@ class FakeHub:
         return 0
 
 
+def page_marks():
+    """What the lent page reports, and what it is allowed to mean."""
+    from liberator.engine import control
+
+    print("\nwhat the page the hub drew is allowed to prove")
+    ctl = control.Control("203.0.113.9", port=18399)
+    try:
+        ctl.mark("203.0.113.9", "/m/page")
+        ctl.mark("203.0.113.9", "/m/js")
+        check("a page mark is not payload progress", ctl.stages, [])
+        check("it is kept as what it is", ctl.page_marks, ["page", "js"])
+        check("and it still counts as the hub reaching us", ctl.reached_us(), True)
+        ctl.mark("203.0.113.9", "/m/here")
+        check("a payload mark still is one", [n for n, _ in ctl.stages], ["here"])
+    finally:
+        ctl.httpd.server_close()
+
+    def says(**kw):
+        return " ".join(control.why_nothing_came_back(
+            "10.0.0.1:8399", 8399, hub_answers=True, **kw)).lower()
+
+    drew_only = says(drew=5)
+    check("a page fetched but nothing rendering it says so",
+          "nothing is actually rendering it" in drew_only, True)
+    check("and does not claim the payload ran",
+          "payload did run" in drew_only, False)
+
+    ran_js = says(drew=5, rendered=["page", "js"])
+    check("javascript running names the dropped switch",
+          "renderer-cmd-prefix" in ran_js, True)
+    check("and says the open port does not prove it",
+          "debugging port" in ran_js, True)
+
+    with_cmd = says(drew=5, rendered=["js"], cmdline="--remote-debugging-port=9222")
+    check("the browser's own command line is quoted when known",
+          "--remote-debugging-port=9222" in with_cmd, True)
+
+    real = says(stages=[("here", "")])
+    check("a real payload mark still reads as the payload running",
+          "payload did run" in real, True)
+
+
 def draws():
     """A hub that draws nothing is made to draw, and put back afterwards."""
     from liberator.engine import job as _job
@@ -273,6 +315,7 @@ def main():
     no_agent()
     regions()
     draws()
+    page_marks()
     # What the front door does with its arguments. Nothing here starts a run:
     # it checks only which command the arguments resolve to.
     print("\nthe front door")

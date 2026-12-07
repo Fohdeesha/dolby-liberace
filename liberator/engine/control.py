@@ -212,6 +212,68 @@ def create_target(host, cdp_port=9222, url="about:blank", timeout=12.0):
             pass
 
 
+def browser_command_line(host, cdp_port=9222, timeout=8.0):
+    """What the hub's browser says it was started with, or None.
+
+    The one question nothing else answers: the debugging port being open
+    proves `--remote-debugging-port` was applied, and nothing more. wal-e
+    parses the custom switches itself and has a whitelist - "Unsupported id
+    for remote-debugging-port" is one of its own strings - so a firmware that
+    keeps that one and drops `--renderer-cmd-prefix` looks exactly like a
+    firmware that keeps both.
+
+    Read-only, over the debugging port that is already open.
+    """
+    import json as _json
+    import urllib.request
+    from . import dapi
+
+    try:
+        with urllib.request.urlopen("http://%s:%d/json/version" % (host, cdp_port),
+                                    timeout=timeout) as f:
+            ws = _json.loads(f.read().decode("utf-8", "replace")).get(
+                "webSocketDebuggerUrl") or ""
+    except Exception:
+        return None
+    if "/devtools/" not in ws:
+        return None
+    sock = None
+    try:
+        sock = dapi._Socket(host, cdp_port, False, timeout,
+                            path=ws[ws.index("/devtools/"):])
+        for i, method in enumerate(("Browser.getBrowserCommandLine",
+                                    "SystemInfo.getProcessInfo"), start=1):
+            sock.send(_json.dumps({"id": i, "method": method}))
+            for _ in range(8):
+                reply = sock.recv()
+                if reply is None:
+                    break
+                try:
+                    msg = _json.loads(reply)
+                except ValueError:
+                    continue
+                if msg.get("id") != i:
+                    continue
+                if "error" in msg:
+                    break
+                got = msg.get("result") or {}
+                args = got.get("arguments")
+                if args:
+                    return " ".join(args)
+                if got:
+                    return _json.dumps(got)[:1000]
+                break
+        return None
+    except Exception:
+        return None
+    finally:
+        try:
+            if sock:
+                sock.close()
+        except Exception:
+            pass
+
+
 def has_page(host, cdp_port=9222, timeout=5.0):
     """Does the hub's browser have any page open?
 
@@ -244,7 +306,7 @@ def open_port_lines(port):
 
 
 def why_nothing_came_back(where, port, hub_answers=None, software=None, stages=(),
-                          drew=0, ran=0):
+                          drew=0, ran=0, rendered=(), cmdline=None):
     """Both reasons the agent never arrived, and which the evidence favours.
 
     Zero fetches means either this machine cannot be reached on tcp/<port>, or
@@ -262,15 +324,34 @@ def why_nothing_came_back(where, port, hub_answers=None, software=None, stages=(
             "`diagnose` records what the unit has; send that file.",
         ]
     if drew and not stages:
-        return [
-            "the hub loaded the page this tool lent it, so its browser now has a "
-            "renderer and tcp/%d is open from the hub - two of the three things "
-            "that were missing." % port,
-            "what has not happened is the renderer running our command prefix. "
-            "The switch is stored (it was read back), so the next renderer the "
-            "browser starts should carry it; restarting the unit is what makes "
-            "the browser pick the switch up.",
-        ]
+        out = ["the hub fetched the page this tool lent it %d time(s), so it can "
+               "reach this computer and tcp/%d is not the problem." % (drew, port)]
+        if "js" in rendered:
+            out += [
+                "JavaScript from that page RAN on the hub, so a renderer exists "
+                "and our command prefix is not reaching it. This firmware's "
+                "browser is dropping `--renderer-cmd-prefix`: it keeps the "
+                "debugging port, which is why tcp/9222 is open, and that is not "
+                "the same thing.",
+                "nothing more can be done through the renderer on this unit. "
+                "Send a `diagnose` file - it now asks the browser for its own "
+                "command line, which says which switches survived.",
+            ]
+        elif "page" in rendered:
+            out += [
+                "something parsed the page but no JavaScript ran, so whatever "
+                "loaded it is not a live renderer.",
+            ]
+        else:
+            out += [
+                "but nothing in that page ever came back - no image, no "
+                "JavaScript - so nothing is actually rendering it. The fetch is "
+                "the hub checking the address is reachable before handing it to "
+                "its browser, not the browser drawing it.",
+            ]
+        if cmdline:
+            out.append("the browser says it was started with: %s" % cmdline[:400])
+        return out
     if stages:
         return [
             "the payload DID run on the hub (%d marks), and the hub reached this "
@@ -366,13 +447,21 @@ class _Handler(BaseHTTPRequestHandler):
             # is what runs the payload.
             self.ctl.oob_fetches += 1
             if self.ctl.oob_fetches == 1:
-                util.ok("the hub loaded the page we lent it, so its browser has a "
-                        "renderer and it can reach this computer")
-            self.ctl.note("%s loaded the setup page - it has a renderer now" % peer)
-            self._send("<!doctype html><title>setup</title>"
-                       "<body style='background:#111;color:#ccc;font:16px sans-serif'>"
-                       "<p>Configuring this unit. You can close this.</p>",
-                       "text/html")
+                util.ok("the hub fetched the page we lent it, so it can reach this "
+                        "computer; whether anything is rendering it follows")
+            self.ctl.note("%s fetched the setup page" % peer)
+            # The page reports what it reached. An <img> load means something
+            # parsed the HTML; the fetch means JavaScript ran, and JavaScript
+            # only runs in a renderer - which is the thing the payload needs
+            # and the thing we cannot otherwise see.
+            self._send(
+                "<!doctype html><title>setup</title>"
+                "<body style='background:#111;color:#ccc;font:16px sans-serif'>"
+                "<p>Configuring this unit. You can close this.</p>"
+                "<img src='/m/page' width='1' height='1' alt=''>"
+                "<script>fetch('/m/js').catch(function(){"
+                "new Image().src='/m/js';});</script>",
+                "text/html")
         elif path == "/ping":
             self._send("ok")
         else:
@@ -441,6 +530,12 @@ class Control:
         # both say how far it got
         self.oob_fetches = 0
         self.script_fetches = 0
+        # what the lent page itself reported: it being parsed, and JavaScript
+        # running in it. Kept apart from `stages`, which is the payload's own
+        # progress - one is the hub drawing something, the other is our code
+        # running as root, and reading the first as the second would be the
+        # worst thing this tool could say.
+        self.page_marks = []
         # how far the payload's own script got, as it reports each step
         self.stages = []
         # The id identifies the agent this tool is driving on THIS hub, not one
@@ -579,7 +674,7 @@ class Control:
         opening a port is worse than useless once one of these has arrived.
         """
         return bool(self.agent_fetches or self.oob_fetches or self.script_fetches
-                    or self.stages)
+                    or self.stages or self.page_marks)
 
     def mark(self, peer, path):
         """A stage mark from the payload: /m/<stage>.
@@ -599,14 +694,25 @@ class Control:
             "nopython": "NO PYTHON on this hub - the agent cannot run, and that "
                         "is the whole problem, not the network",
         }
+        page = {
+            "page": "the hub's browser PARSED our page, so it really is "
+                    "rendering it and not just checking the address",
+            "js": "JavaScript RAN in the hub's browser, so a renderer exists. "
+                  "The payload is a renderer command prefix, so if it has not "
+                  "run, this firmware is not applying that switch",
+        }
         stage = path.strip("/").split("/")[-1]
         with self._lock:
-            first = stage not in [s for s, _ in self.stages]
-            self.stages.append((stage, ""))
+            if stage in page:
+                first = stage not in self.page_marks
+                self.page_marks.append(stage)
+            else:
+                first = stage not in [s for s, _ in self.stages]
+                self.stages.append((stage, ""))
         if not first:
             return
         say = util.fail if stage == "nopython" else util.ok
-        say("the hub says: %s" % meaning.get(stage, stage))
+        say("the hub says: %s" % (page.get(stage) or meaning.get(stage, stage)))
 
     def spawn_renderer_on(self, host, cdp_port=9222):
         """Get a renderer to exist, so there is something to prefix.
@@ -678,7 +784,9 @@ class Control:
                                      self.port, hub_answers=answers,
                                      software=software, stages=list(self.stages),
                                      drew=self.oob_fetches,
-                                     ran=self.script_fetches)
+                                     ran=self.script_fetches,
+                                     rendered=list(self.page_marks),
+                                     cmdline=browser_command_line(self.hub_host))
 
     def call(self, op, timeout=300, **kw):
         """Queue one job and wait for its result."""

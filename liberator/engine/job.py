@@ -1261,8 +1261,9 @@ class Job:
                 log.debug("called appManager.%s" % method)
             except Exception as e:
                 log.debug("appManager.%s: %s" % (method, e))
-        log.ok("pointed its app at %s and restarted it; a fetch of that page is "
-               "the hub telling us it has a renderer" % url)
+        log.ok("pointed its app at %s and restarted it; the page reports back "
+               "what loaded it, so we see whether anything is really rendering "
+               "it" % url)
 
     def _put_settings_back(self):
         """Undo what `_make_it_draw` changed, because it is free to.
@@ -1378,6 +1379,14 @@ class Job:
 
     # ---- the whole thing ------------------------------------------------
     def unlock(self):
+        try:
+            return self._unlock()
+        finally:
+            # A failed run is when this matters most: the unit is left pointing
+            # its app at a server that has stopped listening otherwise.
+            self._put_settings_back()
+
+    def _unlock(self):
         self.identify()
         reboot = False
         done = False
@@ -1427,11 +1436,6 @@ class Job:
                 self.phase_finish(ctl, reboot=reboot)
             elif done:
                 log.info("leaving the agent running")
-
-        # what THIS run concluded, not what some earlier run left on disk: the
-        # state file is for resuming, and reading it here once meant a run whose
-        # write failed could still be reported as a success
-        self._put_settings_back()
 
         if done:
             self.step("done")
