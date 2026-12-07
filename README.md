@@ -1,7 +1,7 @@
 # Dolby Liberator
 
 Unlocks a Dolby Voice Hub remotely over the network so you can run whatever you like on
-it. No more disassembly and BIOS SPI flashing required. These were once popular on ServeTheHome forums as they were $9 on ebay and made an interesting super low power lab box, with HDMI capture capabilities
+it. No more disassembly and BIOS SPI flashing required. These were [once popular on ServeTheHome forums](https://forums.servethehome.com/index.php?threads/20-mini-pc-dolby-controller-with-unknown-firmware-password.45679/) as they were $9 on ebay and made an interesting super low power lab box, with HDMI capture capabilities
 
 ![Dolby Voice Hub](docs/dolby-voice-hub.png)
 
