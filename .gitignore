@@ -1,9 +1,13 @@
 __pycache__/
 *.pyc
 
-# what the tool writes beside itself when it is run from this folder
-dolby-liberator-backups/
-dolby-liberator-*.log
+# What the tool writes beside itself when it is run from this folder. A run log
+# holds the unit's CLI password and its power user key, so these patterns also
+# cover the name this project used to have - the files are still on disk under
+# it. tests/test_output.py asserts they cover whatever `state` names today.
+dolby-liber*-backups/
+dolby-liber*-*.log
+dolby-liber*-diagnosis-*.txt
 
 # build output
 dist/

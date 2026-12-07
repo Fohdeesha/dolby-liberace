@@ -335,7 +335,7 @@ def open_port_lines(port):
     if sys.platform.startswith("win"):
         return ["allow it through Windows Defender Firewall on private networks, or in "
                 "an admin PowerShell:",
-                '  New-NetFirewallRule -DisplayName dolby-liberator -Direction Inbound '
+                '  New-NetFirewallRule -DisplayName dolby-liberace -Direction Inbound '
                 '-Protocol TCP -LocalPort %d -Action Allow' % port]
     return ["open it with whichever one this machine uses:",
             "  sudo ufw allow %d/tcp" % port,
@@ -714,7 +714,7 @@ class Control:
                 util.info("that is what is being checked by whatever fetches the "
                           "address every 15 seconds; its browser never gets as "
                           "far as a page.")
-                util.info("the unit will say why itself: run `dolby-liberator "
+                util.info("the unit will say why itself: run `dolby-liberace "
                           "syslog %s` and send that file." % self.hub_host)
                 util.info("still waiting, in case this unit is only slow")
             elif time.time() - said >= self.SAY_EVERY:

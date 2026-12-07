@@ -15,10 +15,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import importlib.util  # noqa: E402
 
-from liberator.engine import blobs, control, identify as ident  # noqa: E402
-from liberator.engine import cli as epsh  # noqa: E402
-from liberator.engine import job, provision, pukey  # noqa: E402
-from liberator.engine import stage as flash  # noqa: E402
+from liberace.engine import blobs, control, identify as ident  # noqa: E402
+from liberace.engine import cli as epsh  # noqa: E402
+from liberace.engine import job, provision, pukey  # noqa: E402
+from liberace.engine import stage as flash  # noqa: E402
 
 
 def _hub_module(name):

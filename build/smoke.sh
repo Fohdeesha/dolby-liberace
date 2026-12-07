@@ -12,7 +12,7 @@
 # being checked is only that each one gets far enough to fail on the network
 # rather than on an import.
 #
-# usage: sh build/smoke.sh /path/to/dolby-liberator
+# usage: sh build/smoke.sh /path/to/dolby-liberace
 set -e
 exe=${1:?usage: smoke.sh <path to the built binary>}
 dead=203.0.113.9          # reserved for documentation; never a real host

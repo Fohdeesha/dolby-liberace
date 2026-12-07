@@ -18,7 +18,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from liberator.engine import control, log, state  # noqa: E402
+from liberace.engine import control, log, state  # noqa: E402
 
 FAILED = []
 
@@ -42,7 +42,7 @@ def main():
     made = []
     try:
         for i in range(3):
-            d = tempfile.mkdtemp(prefix="liberator-test-")
+            d = tempfile.mkdtemp(prefix="liberace-test-")
             made.append(control.Control("192.168.1.%d" % (220 + i), port=base,
                                         servedir=d, uploaddir=d,
                                         runid="run%04d" % i))

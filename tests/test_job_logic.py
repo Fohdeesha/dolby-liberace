@@ -19,7 +19,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from liberator.engine import job, restore  # noqa: E402
+from liberace.engine import job, restore  # noqa: E402
 
 FAILED = []
 
@@ -41,7 +41,7 @@ class FakeCtl:
 
     def nothing_back(self):
         # the real one asks the hub at the moment of asking; here it is given
-        from liberator.engine import control
+        from liberace.engine import control
         return control.why_nothing_came_back(
             "%s:%d" % (self.advertise, self.port), self.port,
             hub_answers=self.hub_answers)
@@ -90,7 +90,7 @@ class FakeHub:
         return name if name in self.values else None
 
     def set_value(self, name, value, must=True):
-        from liberator.engine import dapi
+        from liberace.engine import dapi
         if name in self.refuse:
             raise dapi.DapiError("the hub refused %s" % name)
         if name not in self.values:
@@ -106,7 +106,7 @@ class FakeHub:
 
 def page_marks():
     """What the lent page reports, and what it is allowed to mean."""
-    from liberator.engine import control
+    from liberace.engine import control
 
     print("\nwhat the page the hub drew is allowed to prove")
     ctl = control.Control("203.0.113.9", port=18399)
@@ -148,7 +148,7 @@ def page_marks():
 
 def draws():
     """A hub that draws nothing is made to draw, and put back afterwards."""
-    from liberator.engine import job as _job
+    from liberace.engine import job as _job
 
     print("\na hub whose browser has no page")
     real = _job.dapi
@@ -330,7 +330,7 @@ def main():
     # What the front door does with its arguments. Nothing here starts a run:
     # it checks only which command the arguments resolve to.
     print("\nthe front door")
-    from liberator import __main__ as entry
+    from liberace import __main__ as entry
     def routes_to(args):
         argv = list(args)
         if not argv or argv[0] == "gui":
@@ -353,7 +353,7 @@ def main():
     # difference there means the reference came off another unit, and restore
     # is the one unattended path that writes megabytes from a hand-named file.
     print("\na reference from the wrong unit")
-    from liberator.engine import restore as _r
+    from liberace.engine import restore as _r
     same = bytearray(0x1000000)
     other = bytearray(0x1000000)
     other[0x500] = 0x99          # inside the descriptor

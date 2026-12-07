@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the Linux UEFIExtract and UEFIReplace that ship in liberator/blobs/uefitool-linux.
+# Build the Linux UEFIExtract and UEFIReplace that ship in liberace/blobs/uefitool-linux.
 #
 # Why this exists: LongSoft publish Linux builds of UEFIExtract but not of
 # UEFIReplace, which only lives on the `old_engine` branch (UEFITool 0.28, the
@@ -34,7 +34,7 @@
 # Windows binaries produce, which tests/test_biosfix.py asserts against
 # known-good images from two different units.
 set -e
-out=${1:-$(cd "$(dirname "$0")/.." && pwd)/liberator/blobs/uefitool-linux}
+out=${1:-$(cd "$(dirname "$0")/.." && pwd)/liberace/blobs/uefitool-linux}
 work=${WORK:-/root/uefitool-build}
 jobs=${JOBS:-$(nproc)}
 log() { echo "=== $* ==="; }

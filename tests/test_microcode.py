@@ -21,14 +21,14 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from liberator.engine import log, microcode as mc  # noqa: E402
+from liberace.engine import log, microcode as mc  # noqa: E402
 
 IMAGES = os.environ.get("DOLBY_IMAGES") or os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 # the build's own copy by default, so this gate runs wherever the source is
 BLOB = os.environ.get("DOLBY_UCODE") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "liberator", "blobs", "ucode-06-4e-03.bin")
+    "liberace", "blobs", "ucode-06-4e-03.bin")
 
 FAILED = []
 

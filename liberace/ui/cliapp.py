@@ -66,7 +66,7 @@ def _nothing_found():
     log.info("your DHCP server's leases are worth a look too, though a unit "
              "with a static address will not have one.")
     log.info("with the address, every command here takes it: "
-             "`dolby-liberator diagnose <address>`")
+             "`dolby-liberace diagnose <address>`")
     log.info("failing all that, factory reset it: %s. That puts it back on "
              "DHCP with the CLI password at 1739." % cli.TAP_R)
 
@@ -291,11 +291,11 @@ def cmd_where(a):
 def build_parser():
     from .. import __version__
     p = argparse.ArgumentParser(
-        prog="dolby-liberator",
+        prog="dolby-liberace",
         description="Unlock a Dolby Voice Hub over the network: find it, get root, "
                     "back up its BIOS, patch it and write it back.")
     p.add_argument("--version", action="version",
-                   version="dolby-liberator %s" % __version__)
+                   version="dolby-liberace %s" % __version__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("scan", help="find hubs on the network")
@@ -460,7 +460,7 @@ def main(argv=None):
     if path or getattr(a, "debug", False):
         path = path or state.logfile_path()
         log.set_combined(log.open_log(path))
-        log.info("dolby-liberator %s" % __import__("liberator").__version__)
+        log.info("dolby-liberace %s" % __import__("liberace").__version__)
         log.info("detailed log: %s" % path)
         log.info("it contains this unit's CLI password and power user key")
     try:

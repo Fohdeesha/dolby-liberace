@@ -15,7 +15,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from liberator.engine import log  # noqa: E402
+from liberace.engine import log  # noqa: E402
 
 FAILED = []
 
@@ -89,6 +89,36 @@ def main():
     finally:
         sys.stdout = real
     check("a dead stream does not raise either", raised, None)
+
+    print("")
+    print("nothing the tool writes beside itself can be committed")
+    import fnmatch
+    import time
+
+    from liberace.engine import diagnose, state
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pats = [ln.strip() for ln in
+            io.open(os.path.join(root, ".gitignore"), encoding="utf-8")
+            if ln.strip() and not ln.startswith("#")]
+
+    def ignored(name):
+        return any(fnmatch.fnmatch(name, p.rstrip("/")) for p in pats)
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    check("the backups folder is ignored", ignored(state.BACKUPS), True)
+    check("a run log is ignored",
+          ignored(os.path.basename(state.logfile_path(stamp))), True)
+    check("a diagnosis is ignored", ignored(diagnose.NAME % stamp), True)
+    check("something else is not", ignored("README.md"), False)
+    # The names this project used before it was renamed. Those files are still
+    # in the working folder of anyone who ran an earlier build, and a run log
+    # opens by saying it holds the unit's CLI password and power user key - so
+    # a rename must never make them committable again.
+    for old in ("dolby-liberator-backups",
+                "dolby-liberator-20261207-043318.log",
+                "dolby-liberator-diagnosis-20261207-043317.txt"):
+        check("still ignored under the old name: %s" % old.split("-2")[0],
+              ignored(old), True)
 
     print("")
     if FAILED:

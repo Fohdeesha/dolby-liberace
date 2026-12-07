@@ -3,7 +3,7 @@
 No arguments at all opens the window, which is what double-clicking the
 executable does. Anything else is the command line. `gui` forces the window.
 
-Nothing but flags - `dolby-liberator --yes --debug` - means the same as
+Nothing but flags - `dolby-liberace --yes --debug` - means the same as
 `unlock` with those flags, because the window's one button finds a unit and
 unlocks it, and somebody reaching for the command line version of that button
 should not have to find out what it is called first.
@@ -32,7 +32,7 @@ def main(argv=None):
             # this, and a Python traceback is not an answer to it.
             print("the window cannot open: %s" % e)
             print("if there is no display here, the command line does the same job.")
-        print("try: dolby-liberator --help")
+        print("try: dolby-liberace --help")
         return 2
     if argv[0].startswith("-") and argv[0] not in GLOBAL_FLAGS:
         argv.insert(0, "unlock")

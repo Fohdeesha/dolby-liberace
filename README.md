@@ -1,4 +1,4 @@
-# Dolby Liberator
+# Dolby Liberace
 
 Chains together several new & novel exp*oits to completely unlock a Dolby Voice Hub remotely over the network so you can run whatever you like on
 it. No more disassembly and BIOS SPI flashing required. These were [once popular on ServeTheHome forums](https://forums.servethehome.com/index.php?threads/20-mini-pc-dolby-controller-with-unknown-firmware-password.45679/) as they were $9 on ebay and made an interesting super low power lab box, with HDMI capture capabilities
@@ -25,18 +25,18 @@ A couple simple prereqs:
 
 **Then just double click the tool's exe or \*nix binary on a desktop environment, and hit unlock in the GUI!** Works from the CLI as well if you have no desktop environment:
 ```
-dolby-liberator.exe --yes                        find a unit and unlock it
-dolby-liberator.exe --yes 192.168.1.220          skip the scan, you know where it is
+dolby-liberace.exe --yes                        find a unit and unlock it
+dolby-liberace.exe --yes 192.168.1.220          skip the scan, you know where it is
 ```
 
-On Linux, `chmod +x dolby-liberator-*-linux-x86_64` and then the same
+On Linux, `chmod +x dolby-liberace-*-linux-x86_64` and then the same
 commands. No root needed  
 
 Process should take a little less than 10 minutes. Next to the exe/binary you ran, you'll get a backup of your stock bios and a log of the run
 
 **!!! Inbound tcp/8399 on your machine must be open** - the dolby box calls back on it. If you have windows firewall enabled or any fw on linux:
 
-    Windows, admin  New-NetFirewallRule -DisplayName dolby-liberator -Direction Inbound -Protocol TCP -LocalPort 8399 -Action Allow
+    Windows, admin  New-NetFirewallRule -DisplayName dolby-liberace -Direction Inbound -Protocol TCP -LocalPort 8399 -Action Allow
     Linux           sudo ufw allow 8399/tcp
                     sudo firewall-cmd --add-port=8399/tcp
                     sudo iptables -I INPUT -p tcp --dport 8399 -j ACCEPT
@@ -58,8 +58,8 @@ flash descriptor, the GbE region, the eMMC or the TPM
 
 It probably just needs a factory reset first, see the start of this readme. If it still fails, run it with the debug flag, and then again with the diagnose flag, then open an issue and attach the resulting debug log and diagnose log files:
 ```
-dolby-liberator.exe --yes --debug --syslog
-dolby-liberator.exe diagnose --syslog
+dolby-liberace.exe --yes --debug --syslog
+dolby-liberace.exe diagnose --syslog
 ```
 `--syslog` makes the hub stream its own log into those files, which is usually the
 fastest way to see what it thinks is wrong. It needs inbound UDP 5514 open too,
@@ -126,5 +126,5 @@ Ten suites, no hardware or network. One that needs a unit:
     python -I tests/cycle.py HOST REFERENCE.bin 3
 
 It restores, unlocks, checks it really is unlocked, and repeats. Set
-`LIBERATOR_EXE` to point it at the built binary instead of the source - the only
+`LIBERACE_EXE` to point it at the built binary instead of the source - the only
 way to know the thing people download works

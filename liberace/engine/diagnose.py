@@ -86,6 +86,10 @@ EXTRA_PORTS = (21, 23, 53, 80, 111, 139, 443, 445, 554, 631, 8000, 8008, 8080,
                8554, 10000, 49152)
 
 CDP_PORT = 9222
+# One place that knows what a diagnosis is called, so .gitignore can be
+# checked against it rather than against a copy of the string.
+NAME = "dolby-liberace-diagnosis-%s.txt"
+
 WATCH_DEFAULT = 60
 
 
@@ -116,7 +120,7 @@ class Report:
 
 def _host_side(r, host):
     r.head("this computer")
-    r.say("tool", __import__("liberator").__version__)
+    r.say("tool", __import__("liberace").__version__)
     r.say("python", sys.version.split()[0])
     r.say("platform", "%s %s (%s)" % (platform.system(), platform.release(),
                                       platform.machine()))
@@ -266,7 +270,7 @@ def _web(r, host):
     for url in ("http://%s/" % host, "https://%s/" % host,
                 "https://%s:22333/" % host, "http://%s/cgi-bin/" % host):
         try:
-            req = _u.Request(url, headers={"User-Agent": "dolby-liberator"})
+            req = _u.Request(url, headers={"User-Agent": "dolby-liberace"})
             with _u.urlopen(req, timeout=8, context=ctx) as f:
                 body = f.read(4000).decode("utf-8", "replace")
                 server = f.headers.get("Server") or ""
@@ -706,7 +710,7 @@ def _hub_log(r, capture, secrets=()):
 def run(host, passwords, watch=WATCH_DEFAULT, dest=None, hub_log=False):
     """Collect the lot and write it where it can be found."""
     r = Report()
-    r.lines.append("dolby-liberator diagnosis, %s"
+    r.lines.append("dolby-liberace diagnosis, %s"
                    % time.strftime("%Y-%m-%d %H:%M:%S"))
     r.lines.append("Nothing here writes to the unit.")
 
@@ -748,7 +752,7 @@ def run(host, passwords, watch=WATCH_DEFAULT, dest=None, hub_log=False):
         dest = dest or os.path.join(
             state.program_dir() if state._writable(state.program_dir())
             else state.data_root(),
-            "dolby-liberator-diagnosis-%s.txt" % time.strftime("%Y%m%d-%H%M%S"))
+            NAME % time.strftime("%Y%m%d-%H%M%S"))
         with open(dest, "w", encoding="utf-8", newline="\n") as f:
             f.write(r.text())
         log.ok("written to %s" % dest)

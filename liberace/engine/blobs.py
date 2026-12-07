@@ -29,7 +29,7 @@ SHA256 = {
 def root():
     base = getattr(sys, "_MEIPASS", None)
     if base:
-        return os.path.join(base, "liberator", "blobs")
+        return os.path.join(base, "liberace", "blobs")
     here = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(os.path.dirname(here), "blobs")
 

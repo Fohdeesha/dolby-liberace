@@ -61,8 +61,8 @@ def main():
         print("no display here (%s); skipping" % str(e)[:60])
         return 0
 
-    from liberator.engine import log
-    from liberator.ui import gui
+    from liberace.engine import log
+    from liberace.ui import gui
 
     log.VERBOSE = False
     app = gui.App()

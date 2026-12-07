@@ -25,11 +25,11 @@ root = os.path.abspath(os.path.join(SPECPATH, ".."))
 # `~` alone on POSIX, where it would make a directory actually called "~" in
 # whatever folder the program was started from. Linux keeps the default /tmp,
 # which costs nothing and is cleared at boot.
-RUNTIME_TMPDIR = ("%LOCALAPPDATA%\\dolby-liberator\\run"
+RUNTIME_TMPDIR = ("%LOCALAPPDATA%\\dolby-liberace\\run"
                   if sys.platform.startswith("win") else None)
 
 def _all_modules():
-    """Every module under liberator, found by walking the tree.
+    """Every module under liberace, found by walking the tree.
 
     Not `collect_submodules`, which has to import the package to enumerate it
     and quietly returns less than everything when it cannot - it missed
@@ -37,7 +37,7 @@ def _all_modules():
     cannot fail that way.
     """
     out = []
-    base = os.path.join(root, "liberator")
+    base = os.path.join(root, "liberace")
     for dirpath, dirnames, filenames in os.walk(base):
         dirnames[:] = [d for d in dirnames if d not in ("__pycache__", "blobs")]
         for name in filenames:
@@ -48,12 +48,12 @@ def _all_modules():
             if mod.endswith(".__init__"):
                 mod = mod[:-9]
             out.append(mod)
-    if "liberator.engine.diagnose" not in out:
+    if "liberace.engine.diagnose" not in out:
         raise SystemExit("the module walk found nothing; the build would ship broken")
     return sorted(set(out))
 
 
-BLOBS = os.path.join(root, "liberator", "blobs")
+BLOBS = os.path.join(root, "liberace", "blobs")
 
 # The hub-side scripts, the two static Linux binaries and the microcode go in
 # every build - they are used on the hub, not here.
@@ -63,10 +63,10 @@ BLOBS = os.path.join(root, "liberator", "blobs")
 # not one at run time either - the microcode phase simply said it had nothing to
 # write - so the check below makes it one.
 datas = [
-    (os.path.join(BLOBS, "hub"), "liberator/blobs/hub"),
-    (os.path.join(BLOBS, "biosw"), "liberator/blobs"),
-    (os.path.join(BLOBS, "flashrom-x86_64"), "liberator/blobs"),
-    (os.path.join(BLOBS, "ucode-06-4e-03.bin"), "liberator/blobs"),
+    (os.path.join(BLOBS, "hub"), "liberace/blobs/hub"),
+    (os.path.join(BLOBS, "biosw"), "liberace/blobs"),
+    (os.path.join(BLOBS, "flashrom-x86_64"), "liberace/blobs"),
+    (os.path.join(BLOBS, "ucode-06-4e-03.bin"), "liberace/blobs"),
 ]
 for src, _dest in datas:
     if not os.path.exists(src):
@@ -78,16 +78,16 @@ for src, _dest in datas:
 # put on the loader's path.
 _uefitool = "uefitool" if sys.platform.startswith("win") else "uefitool-linux"
 if os.path.isdir(os.path.join(BLOBS, _uefitool)):
-    datas.append((os.path.join(BLOBS, _uefitool), "liberator/blobs/" + _uefitool))
+    datas.append((os.path.join(BLOBS, _uefitool), "liberace/blobs/" + _uefitool))
 else:
     raise SystemExit("this build is missing %s" % os.path.join(BLOBS, _uefitool))
 
 a = Analysis(
-    [os.path.join(root, "dolby-liberator.py")],
+    [os.path.join(root, "dolby-liberace.py")],
     pathex=[root],
     binaries=[],
     datas=datas,
-    # Everything under liberator, found rather than listed. Several modules are
+    # Everything under liberace, found rather than listed. Several modules are
     # imported inside the function that uses them - to keep startup quick and
     # to let one of them be missing without breaking the rest - and PyInstaller
     # cannot see those. A hand-written list of them went stale the first time a
@@ -105,7 +105,7 @@ exe = EXE(
     a.scripts,
     a.binaries,
     a.datas,
-    name="dolby-liberator",
+    name="dolby-liberace",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

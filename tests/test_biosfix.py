@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from liberator.engine import biosfix, log  # noqa: E402
+from liberace.engine import biosfix, log  # noqa: E402
 
 IMAGES = os.environ.get("DOLBY_IMAGES") or os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
@@ -140,7 +140,7 @@ def verdicts():
     Lock was put back for testing while Secure Boot stayed off, so it is neither
     stock nor fixed, and anything that called it either would be wrong.
     """
-    from liberator.engine import restore
+    from liberace.engine import restore
 
     print("\nstockcheck verdicts")
     cases = (

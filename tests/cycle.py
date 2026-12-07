@@ -16,15 +16,15 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-TOOL = os.path.join(ROOT, "dolby-liberator.py")
-LOGS = os.environ.get("CYCLE_LOGS") or r"C:\work\liberator-cycles"
+TOOL = os.path.join(ROOT, "dolby-liberace.py")
+LOGS = os.environ.get("CYCLE_LOGS") or r"C:\work\liberace-cycles"
 
 
-# Set LIBERATOR_EXE to drive the built one-file binary instead of the source.
+# Set LIBERACE_EXE to drive the built one-file binary instead of the source.
 # That is the only way to know the thing people are actually given works: the
 # frozen build finds its staged files through sys._MEIPASS, which the source
 # never exercises.
-EXE = os.environ.get("LIBERATOR_EXE")
+EXE = os.environ.get("LIBERACE_EXE")
 
 
 def run(step, args, logpath):

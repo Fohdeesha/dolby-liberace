@@ -24,8 +24,8 @@ import os
 import sys
 import tempfile
 
-APP = "dolby-liberator"
-BACKUPS = "dolby-liberator-backups"
+APP = "dolby-liberace"
+BACKUPS = "dolby-liberace-backups"
 _backups = None
 
 
@@ -42,8 +42,8 @@ def program_dir():
 
 
 def data_root():
-    if os.environ.get("DOLBY_LIBERATOR_HOME"):
-        return os.environ["DOLBY_LIBERATOR_HOME"]
+    if os.environ.get("DOLBY_LIBERACE_HOME"):
+        return os.environ["DOLBY_LIBERACE_HOME"]
     if sys.platform.startswith("win"):
         base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
         return os.path.join(base, APP)
@@ -89,7 +89,7 @@ def logfile_path(stamp=None):
     overwrite the evidence from the first.
     """
     import time
-    name = "dolby-liberator-%s.log" % (stamp or time.strftime("%Y%m%d-%H%M%S"))
+    name = "dolby-liberace-%s.log" % (stamp or time.strftime("%Y%m%d-%H%M%S"))
     beside = program_dir()
     if _writable(beside):
         return os.path.join(beside, name)

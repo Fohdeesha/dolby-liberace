@@ -24,7 +24,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from ..engine import biosfix, discover, identify, job, log, state
 
-TITLE = "Dolby Liberator"
+TITLE = "Dolby Liberace"
 TICK, UNTICK = "☑", "☐"
 
 
@@ -191,7 +191,7 @@ class App(tk.Tk):
                     # reachable but not findable. Naming it by hand still works.
                     self.q.put(("log", None,
                                 "if you know its address, run it by hand: "
-                                "dolby-liberator unlock <address>"))
+                                "dolby-liberace unlock <address>"))
             except Exception as e:
                 self.q.put(("status", None, "Search failed: %s" % e))
             finally:
@@ -250,7 +250,7 @@ class App(tk.Tk):
             return
         dest = filedialog.asksaveasfilename(
             title="Save the log", defaultextension=".log",
-            initialfile="dolby-liberator-%s.log" % time.strftime("%Y%m%d-%H%M"),
+            initialfile="dolby-liberace-%s.log" % time.strftime("%Y%m%d-%H%M"),
             filetypes=[("Log files", "*.log"), ("All files", "*.*")])
         if not dest:
             return

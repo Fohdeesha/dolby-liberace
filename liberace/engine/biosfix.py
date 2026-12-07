@@ -422,7 +422,7 @@ def compute_full_patch(data, keep_bios_lock=False, keep_pk=False, tools=None,
     writing it needs an erase.
     """
     img, patch, counts, lines = compute_nvram_patch(data, keep_bios_lock, keep_pk)
-    work = workdir or tempfile.mkdtemp(prefix="liberator-full-")
+    work = workdir or tempfile.mkdtemp(prefix="liberace-full-")
     made_work = workdir is None
     try:
         full = patch_modules(tools, bytes(img), work)
