@@ -862,6 +862,13 @@ class Job:
                     "again picks up where it left off." % ctl.agent_fetches)
         for line in ctl.nothing_back()[1:]:
             log.info(line)
+        log.info("if this unit's browser renders but never runs what we store "
+                 "for it, the next thing to read is where it keeps that file: "
+                 "`dolby-liberace peek %s` says, without root and without "
+                 "running anything on it. A unit that keeps it somewhere other "
+                 "than %s is being pointed at a file that is not there, and "
+                 "`unlock --flag-path` is then the whole fix."
+                 % (self.host, control.FLAG_PATH))
         return ("the hub never connected to this computer on %s, so nothing of ours ran "
                 "on it and nothing has been changed on the unit." % where)
 

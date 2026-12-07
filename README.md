@@ -82,6 +82,7 @@ These should typically never be needed:
 | `sh` | run something as root on the hub |
 | `diagnose` | everything about a unit in one file to send on. Writes nothing |
 | `probe` | try every way into a unit's browser and report which works. For firmware the unlock can't get root on. Writes nothing |
+| `peek` | read a unit's own files through its browser, with no root and nothing run on it. Says where that unit keeps the browser's switch file |
 | `where` | the folders it uses |
 
 Leave the address off and it sweeps the subnet. `bootorder` and `microcode` want a

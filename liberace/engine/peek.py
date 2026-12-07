@@ -22,7 +22,7 @@ import re
 import time
 import urllib.request
 
-from . import cli, control, dapi, log
+from . import cli, control, dapi, identify, log
 
 PORT = 9222
 
@@ -132,10 +132,12 @@ def _only_debug_port(host, passwords):
 # nothing of ours running, and gives the browser a real page - which is all
 # this needs, because a page means a renderer and a renderer means a target to
 # drive.
-DRAW_URL = "http://127.0.0.1/"
+# Tried in order. The hub refuses a URL it does not consider well formed, and
+# which it accepts differs between firmware, so this does not rest on one.
+DRAW_URLS = ("about:blank", "http://127.0.0.1/", "http://127.0.0.1:8080/")
 
 
-def _draw(host, url=DRAW_URL):
+def _draw(host, urls=DRAW_URLS):
     was = {}
     try:
         chan = dapi.Session(host, timeout=25.0)
@@ -149,13 +151,21 @@ def _draw(host, url=DRAW_URL):
                 was[name] = chan.value(name)
             except Exception:
                 pass
-        for name, value in (("Device.SetupCompleted", True),
-                            ("Dvms.HubApp.Url", url),
-                            ("Dvms.HubApp.OobUrl", url)):
-            try:
-                chan.set_value(name, value)
-            except Exception as e:
-                log.debug("%s: %s" % (name, e))
+        try:
+            chan.set_value("Device.SetupCompleted", True)
+        except Exception as e:
+            log.debug("Device.SetupCompleted: %s" % e)
+        for url in urls:
+            kept = False
+            for name in ("Dvms.HubApp.Url", "Dvms.HubApp.OobUrl"):
+                try:
+                    chan.set_value(name, url)
+                    kept = True
+                except Exception as e:
+                    log.debug("%s = %r: %s" % (name, url, e))
+            if kept:
+                log.info("pointed its app at %s" % url)
+                break
         try:
             chan.call("appManager", "restartWale")
         except Exception as e:
@@ -229,19 +239,42 @@ def run(host, passwords, paths=None, cmdline=True, find=True):
     was = _draw(host)
     pages = []
     try:
-        for _ in range(30):
+        # The port opening and a page existing are two different waits, and
+        # saying which one never happened is the difference between "the
+        # switch did not take" and "the browser has nothing open".
+        opened = False
+        for n in range(60):
             time.sleep(5)
+            if not opened:
+                opened = identify.tcp_open(host, PORT, 2.0)
+                if opened:
+                    log.ok("its debugging port is open after %ds" % ((n + 1) * 5))
+            if not opened:
+                continue
             try:
                 ts = targets(host)
             except Exception:
-                continue
+                ts = []
             pages = [t for t in ts if t.get("webSocketDebuggerUrl")]
             if pages:
-                log.ok("its debugging port is answering, with %d targets" % len(ts))
+                log.ok("the browser has %d targets to read files with" % len(ts))
                 break
+            if n % 6 == 5:
+                # no page of its own, so ask for one
+                try:
+                    urllib.request.urlopen(
+                        "http://%s:%d/json/new?about:blank" % (host, PORT),
+                        timeout=8).read()
+                    log.debug("asked the browser to open a tab")
+                except Exception as e:
+                    log.debug("/json/new: %s" % e)
         if not pages:
-            log.fail("the browser never answered on tcp/%d, so there is nothing "
-                     "to read it with" % PORT)
+            if opened:
+                log.fail("its debugging port is open but the browser has no "
+                         "page, so there is no renderer to read files with")
+            else:
+                log.fail("the browser never opened tcp/%d, so the switches "
+                         "this set were not applied" % PORT)
             return None
         got = {}
         cdp = Cdp(pages[0]["webSocketDebuggerUrl"])
