@@ -29,7 +29,7 @@ C_ERR = "\033[31m"
 C_STEP = "\033[36m"
 
 HEADER = (
-    "dvhkit debug log. It is complete on purpose, which means it contains this\n"
+    "dolby-liberace debug log. It is complete on purpose, which means it contains this\n"
     "unit's CLI password and its derived power user key. Treat it as a secret.\n"
 )
 

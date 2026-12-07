@@ -170,7 +170,7 @@ def cmd_ask(a):
 
 
 def cmd_sh(a):
-    """Run a command as root on the hub. For diagnosis, and for Jon."""
+    """Run a command as root on the hub, for diagnosis."""
     host = resolve_host(a)
     j = job.Job(host, _opts(a))
     try:

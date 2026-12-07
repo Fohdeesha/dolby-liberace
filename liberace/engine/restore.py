@@ -4,7 +4,7 @@ This exists so the unlock can be tested from a genuinely stock unit over and
 over. It is also the undo button: every run keeps the unit's own untouched
 flash, and this is what writes it back.
 
-What the hardware allows, measured (HANDOFF 1i):
+What the hardware allows, measured on this board:
 
     descriptor  0x000000-0x000fff   writable from the OS
     GbE         0x001000-0x002fff   writable
