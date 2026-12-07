@@ -23,6 +23,8 @@ Process should take a little less than 10 minutes. Next to the exe/binary you ra
 
     Windows, admin  New-NetFirewallRule -DisplayName dolby-liberator -Direction Inbound -Protocol TCP -LocalPort 8399 -Action Allow
     Linux           sudo ufw allow 8399/tcp
+                    sudo firewall-cmd --add-port=8399/tcp
+                    sudo iptables -I INPUT -p tcp --dport 8399 -j ACCEPT
 
 
 ## What it does
