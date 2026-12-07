@@ -49,6 +49,14 @@ Beside the program:
 That backup is the first read ever taken off the unit and it's what `restore`
 writes back
 
+## If it fails
+
+run it with the debug flag, and then again with the diagnose flag, then open an issue and attach the resulting debug log and diagnose log files:
+```
+dolby-liberator.exe --yes --debug
+dolby-liberator.exe diagnose
+```
+
 ## The other commands
 
 These should typically never be needed:
@@ -67,14 +75,6 @@ These should typically never be needed:
 | `where` | the folders it uses |
 
 Leave the address off any of them and it sweeps the subnet
-
-## If it goes wrong
-
-run it with the debug flag, and then again with the diagnose flag, then open an issue or otherwise send me the resulting dbug log and diagnose log files:
-```
-dolby-liberator.exe --yes --debug
-dolby-liberator.exe diagnose
-```
 
 ## Building
 
