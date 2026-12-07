@@ -637,6 +637,9 @@ class Control:
     # ---- tool side ------------------------------------------------------
     HINT_AFTER = 25          # seconds of silence that mean the firewall
     SAY_EVERY = 30           # so the terminal does not look dead
+    # three fetches of the lent page with nothing rendering it is already
+    # conclusive, and the run used to sit for another ten minutes
+    NOT_RENDERING_AFTER = 90
 
     def wait_hello(self, timeout=240, since=None, hint_after=None):
         """Block until the agent checks in. Returns its facts, or None.
@@ -651,6 +654,7 @@ class Control:
         started = time.time()
         deadline = started + timeout
         hinted = False
+        said_dead = False
         said = started
         while time.time() < deadline:
             if self.hello_at and (since is None or self.hello_at > since):
@@ -661,6 +665,20 @@ class Control:
                 for i, line in enumerate(self.nothing_back()):
                     (util.warn if i == 0 else util.info)(line)
                 util.info("still waiting, in case it is only slow")
+            elif (not said_dead and waited >= self.NOT_RENDERING_AFTER
+                  and self.oob_fetches >= 3 and not self.page_marks):
+                said_dead = True
+                util.warn("the hub has fetched our page %d times and not once "
+                          "rendered it - no image, no JavaScript came back. So "
+                          "nothing on this unit is drawing it, and a renderer "
+                          "command prefix has nothing to attach to."
+                          % self.oob_fetches)
+                util.info("that is what is being checked by whatever fetches the "
+                          "address every 15 seconds; its browser never gets as "
+                          "far as a page.")
+                util.info("the unit will say why itself: run `dolby-liberator "
+                          "syslog %s` and send that file." % self.hub_host)
+                util.info("still waiting, in case this unit is only slow")
             elif time.time() - said >= self.SAY_EVERY:
                 said = time.time()
                 util.info("still waiting for the hub to call back (%ds)" % waited)

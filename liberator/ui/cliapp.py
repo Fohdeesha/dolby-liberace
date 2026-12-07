@@ -8,7 +8,7 @@ import argparse
 import sys
 
 from ..engine import (blobs, cli, dapi, diagnose, discover, identify, job,
-                      log, pukey, stage, state)
+                      log, pukey, stage, state, syslog)
 
 
 def _add_common(p):
@@ -252,6 +252,17 @@ def cmd_diagnose(a):
     return 0
 
 
+def cmd_syslog(a):
+    host = resolve_host(a)
+    try:
+        syslog.run(host, seconds=a.seconds, port=a.udp_port, dest=a.out,
+                   kick=not a.no_kick)
+    except Exception as e:
+        log.fail("%s: %s" % (e.__class__.__name__, e))
+        return 1
+    return 0
+
+
 def cmd_where(a):
     print("working files   %s" % state.data_root())
     print("backups         %s" % state.backups_dir())
@@ -412,6 +423,25 @@ def build_parser():
     s.add_argument("--password-file")
     s.add_argument("--port", type=int, default=8399)
     s.set_defaults(fn=cmd_diagnose)
+
+    s = sub.add_parser("syslog",
+                       help="have the unit stream its own log here and read it, "
+                            "for a unit nothing else explains")
+    s.add_argument("host", nargs="?")
+    s.add_argument("--seconds", type=int, default=syslog.DEFAULT_SECONDS,
+                   help="how long to listen (default %d)" % syslog.DEFAULT_SECONDS)
+    s.add_argument("--udp-port", type=int, default=syslog.DEFAULT_PORT,
+                   help="the UDP port to listen on. Not 514, which would need "
+                        "root here")
+    s.add_argument("--no-kick", action="store_true",
+                   help="do not restart the unit's app while listening")
+    s.add_argument("--out", help="where to write the file")
+    s.add_argument("--debug", action="store_true")
+    s.add_argument("--log", metavar="FILE")
+    s.add_argument("--password", action="append")
+    s.add_argument("--password-file")
+    s.add_argument("--port", type=int, default=8399)
+    s.set_defaults(fn=cmd_syslog)
 
     s = sub.add_parser("where", help="print the folders this tool uses")
     s.set_defaults(fn=cmd_where)
