@@ -9,9 +9,10 @@ A couple prereqs:
  - the machine you run this from has inbound port 8399 (tcp) open. That might mean opening it in windows firewall, or ufw/iptables/etc in *nix
  - If the tool fails, the hub probably needs factory reset first. Just spam the r key on a keyboard while it powers up, should land in a "factory reset" menu
 
-**Then just double click the tool's exe or *nix binary on a desktop environment, and hit unlock in the GUI! Works from the CLI as well if you have no desktop environment:
+**Then just double click the tool's exe or \*nix binary on a desktop environment, and hit unlock in the GUI!** Works from the CLI as well if you have no desktop environment:
 ```
 dolby-liberator.exe --yes                        find a unit and unlock it
+dolby-liberator.exe --yes 192.168.1.220          skip the scan, you know where it is
 ```
 
 On Linux, `chmod +x dolby-liberator-*-linux-x86_64` and then the same
@@ -46,6 +47,9 @@ It probably just needs a factory reset first, see the start of this readme. If i
 dolby-liberator.exe --yes --debug --syslog
 dolby-liberator.exe diagnose --syslog
 ```
+`--syslog` makes the hub stream its own log into those files, which is usually the
+fastest way to see what it thinks is wrong. It needs inbound UDP 5514 open too,
+the same way 8399 is
 
 ## The other commands
 
@@ -64,7 +68,29 @@ These should typically never be needed:
 | `diagnose` | everything about a unit in one file to send on. Writes nothing |
 | `where` | the folders it uses |
 
-Leave the address off any of them and it sweeps the subnet
+Leave the address off and it sweeps the subnet. `bootorder` and `microcode` want a
+word first (`bootorder usb-first`, `microcode show`), and `sh` wants the address
+
+## The flags
+
+On `unlock`, which is the one you'll run:
+
+| | |
+|---|---|
+| `--yes` | don't ask before writing |
+| `--debug` | write the detailed log |
+| `--syslog` | fold the hub's own log into it. Needs inbound UDP 5514 |
+| `--no-write` | do everything up to the write, then stop |
+| `--mode nvram` | the shallow fix: unlocks it now, lock comes back on a CMOS clear |
+| `--no-microcode` | leave the CPU microcode alone |
+| `--no-boot-order` | don't make USB first |
+| `--no-reboot` | leave it running afterwards |
+| `--password PW` | a CLI password to try, if the unit isn't on the factory one |
+| `--serial K000xxxx` | the serial, if its certificate can't be read |
+
+`--debug` and `--log FILE` work on every command. `scan` takes `--subnet
+192.168.1.0/24` and `--all-interfaces`, `restore` takes `--reference IMAGE.bin`,
+`diagnose` takes `--out FILE` and `--watch SECONDS`
 
 ## Building
 

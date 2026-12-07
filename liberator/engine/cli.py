@@ -46,6 +46,12 @@ PROMPT_RE = re.compile(r"(?:\A|\n)[ \t]*([A-Za-z][\w .'\-]{0,40})>[ \t\r]*\Z")
 PW_PROMPT = "Enter password:"
 TOO_MANY = "Too many connections!"
 
+# How to factory reset a unit, in the one wording that works. Holding the key
+# down mostly does not: the loader polls the keyboard once, at a moment nothing
+# on screen marks.
+TAP_R = ("tap R over and over while it powers up, with a USB keyboard - "
+         "holding the key down usually misses the one moment the loader reads it")
+
 # the factory password; a provisioned unit has whatever its fleet set instead
 DEFAULT_PASSWORDS = ("1739",)
 
@@ -622,10 +628,10 @@ def login(host, passwords, user="admin", port=22, attempts=None, backoff=None):
             log.warn("no prompt for candidate %d; trying the next password" % (i + 1))
     raise CliError(
         "none of the %d candidate CLI passwords were accepted. Three ways on: give the "
-        "fleet's password, factory reset the unit (hold R at power-on with a USB keyboard, "
-        "which sets it back to 1739), or let the tool answer the unit's provisioning "
+        "fleet's password, factory reset the unit (%s), which sets it back to 1739, "
+        "or let the tool answer the unit's provisioning "
         "request and tell it what its password is - that needs no credentials at all."
-        % len(passwords))
+        % (len(passwords), TAP_R))
 
 
 def candidate_passwords(explicit=None, password_file=None):

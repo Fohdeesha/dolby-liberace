@@ -398,8 +398,8 @@ class Job:
         if not dapi.reachable(self.host):
             self.fail("this unit's CLI password is not one we know and its control "
                       "channel is not reachable, so there is no way in. Give the "
-                      "fleet's password, or factory reset the unit by holding R at "
-                      "power-on with a USB keyboard.")
+                      "fleet's password, or factory reset the unit: %s."
+                      % cli.TAP_R)
         new = cli.DEFAULT_PASSWORDS[0]
         log.warn("setting this unit's CLI password to %s over its own control channel, "
                  "which needs no credentials. This cannot be undone: the hub keeps it "

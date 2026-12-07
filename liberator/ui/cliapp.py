@@ -67,9 +67,8 @@ def _nothing_found():
              "with a static address will not have one.")
     log.info("with the address, every command here takes it: "
              "`dolby-liberator diagnose <address>`")
-    log.info("failing all that, hold R while powering it on. That factory "
-             "resets it, which puts it back on DHCP and the CLI password back "
-             "to 1739.")
+    log.info("failing all that, factory reset it: %s. That puts it back on "
+             "DHCP with the CLI password at 1739." % cli.TAP_R)
 
 
 def cmd_scan(a):
