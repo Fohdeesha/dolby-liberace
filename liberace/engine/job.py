@@ -11,6 +11,7 @@ counter-intuitive. The comments that say why are kept with them.
 import contextlib
 import json
 import os
+import re
 import time
 import uuid
 
@@ -84,6 +85,11 @@ class Options:
             self.state_dir = os.path.join(state.data_root(), "hubs")
         if self.flashrom is None:
             self.flashrom = blobs.path("flashrom-x86_64")
+
+
+# The two ways `_why_no_agent` says "the browser never ran it". Matched rather
+# than typed out twice, so the message and the test for it stay together.
+NO_AGENT = re.compile(r"never checked in|never connected to this computer")
 
 
 class JobError(Exception):
@@ -243,19 +249,25 @@ class Job:
         last = None
         shapes = list(control.SHAPE_ORDER)
         shape = shapes.pop(0)
-        for attempt in range(1, attempts + 1):
+        # The CLI retries and the shape changes are separate budgets: a unit
+        # with a sulking shell and a firmware that needs another shape should
+        # get both, not one at the cost of the other.
+        for attempt in range(1, attempts + len(control.SHAPE_ORDER)):
             try:
                 return self._root_once(ctl, shape=shape)
-            except JobError:
-                # The payload was stored and nothing came back. That is the
-                # shape of a unit whose browser will not run it - WAE 67 is
-                # one - so try a shape that gets into the browser a different
-                # way before giving up on the unit.
-                if not shapes:
+            except JobError as e:
+                # Only the failure another shape could fix: the payload was
+                # stored and nothing ever came back. Everything else - a
+                # payload that did not stay, an agent running as the wrong
+                # user, a refused key - means something a different way into
+                # the browser will not mend, and retrying it costs three times
+                # the run for the same answer.
+                if not shapes or not NO_AGENT.search(str(e)):
                     raise
                 shape = shapes.pop(0)
-                log.warn("no agent came back with that way into the browser; "
-                         "trying the %s one, which some firmware needs" % shape)
+                log.warn("nothing came back from the hub with that way into "
+                         "its browser; trying the %s one, which some firmware "
+                         "needs" % shape)
                 self.st.set(payload_set=False)
                 continue
             except cli.CliError as e:

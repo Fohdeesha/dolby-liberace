@@ -29,14 +29,19 @@ PORT = 9222
 # What to read on a unit that cannot run the payload, in the order that
 # answers the question fastest.
 DEFAULT = (
+    # First, because it names the switch file's path outright and so answers
+    # in one read what a search of the filesystem takes minutes to.
+    "/etc/init.d/vh-gui",
     control.FLAG_PATH.rsplit("/", 1)[0] + "/",   # does the switch file exist?
     "/usr/dolby/data/",
-    # The launcher's init script is what puts the switch file's path on the
-    # browser's command line, so on a firmware that moved it, this names the
-    # real one. It is the shortest path to the answer.
-    "/etc/init.d/vh-gui",
     "/proc/version",
 )
+
+# How the launcher's init script names the switch file. Any path it tests for
+# readability or reads is a candidate; on WAE 72 the line is
+#     if [ -r "/usr/dolby/data/poweruser/flag_devtools" ]; then
+SWITCH_IN_SCRIPT = re.compile(
+    r"['\"\s=]((?:/[\w.+-]+)+)" , re.I)
 
 
 def targets(host, port=PORT, timeout=8.0):
@@ -87,6 +92,27 @@ class Cdp:
             pass
 
 
+
+def switch_file_from_script(text):
+    """The switch file's path, out of the launcher's own init script.
+
+    The launcher tests the file for readability before putting it on the
+    browser's command line, so the script names the path. That is the whole
+    question on a unit whose child processes die: this tool writes the file
+    where WAE 72 keeps it, and a firmware that keeps it elsewhere is being
+    told to run a file that is not there.
+
+    Every absolute path in the script is a candidate; the one wanted is the
+    one whose last part says what it is.
+    """
+    wanted = ("flag", "devtools", "cmdline", "switch")
+    for m in SWITCH_IN_SCRIPT.finditer(text or ""):
+        path = m.group(1)
+        last = path.rsplit("/", 1)[-1].lower()
+        if any(w in last for w in wanted):
+            return path
+    return None
+
 def _only_debug_port(host, passwords):
     session, _pw = cli.login(host, passwords)
     try:
@@ -101,7 +127,15 @@ def _only_debug_port(host, passwords):
             pass
 
 
-def _draw(host, url="about:blank"):
+# The hub refuses a URL that is not well formed, and `about:blank` is not. Its
+# own login page is served on every unit of both firmware generations, needs
+# nothing of ours running, and gives the browser a real page - which is all
+# this needs, because a page means a renderer and a renderer means a target to
+# drive.
+DRAW_URL = "http://127.0.0.1/"
+
+
+def _draw(host, url=DRAW_URL):
     was = {}
     try:
         chan = dapi.Session(host, timeout=25.0)
@@ -213,18 +247,43 @@ def run(host, passwords, paths=None, cmdline=True, find=True):
         cdp = Cdp(pages[0]["webSocketDebuggerUrl"])
         try:
             for p in paths:
-                text = cdp.read(p)
+                try:
+                    text = cdp.read(p)
+                except Exception as e:
+                    log.warn("could not read %s: %s" % (p, e))
+                    continue
                 got[p] = text
                 log.step(p)
                 for line in (text or "(nothing)").splitlines()[:40]:
                     log.info("    %s" % line[:200])
-            if find:
-                got["switch_file"] = find_switch_file(host, passwords, cdp=cdp)
+            named = switch_file_from_script(got.get("/etc/init.d/vh-gui") or "")
+            if named:
+                got["switch_file"] = named
+                log.ok("this unit's launcher reads its switch file from %s" % named)
+                if named != control.FLAG_PATH:
+                    log.warn("that is NOT where this tool puts it (%s), which is "
+                             "why nothing it writes there is ever read"
+                             % control.FLAG_PATH)
+                    log.info("run the unlock again with --flag-path %s" % named)
+                else:
+                    log.info("which is where this tool puts it, so the switch "
+                             "file is not the problem on this unit")
+            elif find:
+                try:
+                    got["switch_file"] = find_switch_file(host, passwords, cdp=cdp)
+                except Exception as e:
+                    log.warn("the search for the switch file stopped: %s" % e)
             if cmdline:
                 log.step("what its browser was started with")
-                got["cmdline"] = browser_command_line(cdp)
+                try:
+                    got["cmdline"] = browser_command_line(cdp)
+                except Exception as e:
+                    log.warn("could not read the browser's command line: %s" % e)
         finally:
-            cdp.close()
+            try:
+                cdp.close()
+            except Exception:
+                pass
         return got
     finally:
         _put_back(host, passwords, was)

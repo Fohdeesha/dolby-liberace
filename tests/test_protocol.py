@@ -139,6 +139,28 @@ def main(dumps):
     check("the renderer shape is still what a run tries first",
           control.SHAPE_ORDER[0], "renderer")
 
+    # Reading the switch file's path out of the launcher's own init script is
+    # what tells a unit whose browser will not run the payload from one whose
+    # switch file is simply somewhere else. The first pattern for it was
+    # greedy and missed the one real example it exists to match.
+    from liberace.engine import peek
+    real = 'if [ -r "/usr/dolby/data/poweruser/flag_devtools" ]; then'
+    check("the path is read out of the real init script line",
+          peek.switch_file_from_script(real), control.FLAG_PATH)
+    check("and when the script reads it with cat",
+          peek.switch_file_from_script("SW=$(cat %s)" % control.FLAG_PATH),
+          control.FLAG_PATH)
+    check("a firmware that moved it is read too",
+          peek.switch_file_from_script('[ -r "/usr/dolby/sdata/devtools_flags" ]'),
+          "/usr/dolby/sdata/devtools_flags")
+    check("paths that are not the switch file do not win",
+          peek.switch_file_from_script(
+              chr(10).join([". /etc/profile",
+                            "source /etc/profile.d/pulseaudio.sh", real])),
+          control.FLAG_PATH)
+    check("a script that names none gives none",
+          peek.switch_file_from_script("case $1 in start) echo hi;; esac"), None)
+
     check("the limit is below what the hub keeps", control.SWITCH_LIMIT < 256, True)
     print("  payload is %d characters, limit %d" % (len(pay), control.SWITCH_LIMIT))
     check("the payload is inside it", len(pay) <= control.SWITCH_LIMIT, True)
