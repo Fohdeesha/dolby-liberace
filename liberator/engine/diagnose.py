@@ -29,7 +29,7 @@ import platform
 import sys
 import time
 
-from . import cli, control, dapi, identify, log, state
+from . import cli, control, dapi, identify, log, state, syslog
 
 # Read-only, and every one of them exists to answer a specific question.
 CLI_PROBES = [
@@ -416,7 +416,26 @@ def _watch(r, host, seconds):
                 r.quiet(line)
 
 
-def run(host, passwords, watch=WATCH_DEFAULT, dest=None):
+def _hub_log(r, capture):
+    """Everything the unit said about itself while this was running."""
+    r.head("the unit's own log, while this was running")
+    lines = capture.lines if capture else []
+    if capture is None:
+        r.say("", "not asked for. Add --syslog and the unit streams its own log "
+                  "into this file, which is the fastest way to find out why one "
+                  "misbehaves.")
+        return
+    if not lines:
+        r.say("", "asked for, but the unit sent nothing. Either UDP is blocked "
+                  "inbound on this machine or this firmware ignores the setting.")
+        return
+    r.say("lines", len(lines))
+    r.quiet("")
+    for at, peer, text in lines:
+        r.quiet("%7.1fs %s" % (at, text))
+
+
+def run(host, passwords, watch=WATCH_DEFAULT, dest=None, hub_log=False):
     """Collect the lot and write it where it can be found."""
     r = Report()
     r.lines.append("dolby-liberator diagnosis, %s"
@@ -432,6 +451,12 @@ def run(host, passwords, watch=WATCH_DEFAULT, dest=None):
             log.warn("that section failed (%s); carrying on with the rest" % e)
             return None
 
+    capture = None
+    if hub_log:
+        # started first and closed last, so it spans everything below
+        capture = syslog.Capture(host, on_line=lambda t: None, loud=True)
+        capture.__enter__()
+        syslog.kick_app(host)
     try:
         step(_host_side, host)
         step(_ports, host)
@@ -444,7 +469,12 @@ def run(host, passwords, watch=WATCH_DEFAULT, dest=None):
         step(_shell, host, passwords)
         if watch:
             step(_watch, host, watch)
+        if capture is not None:
+            capture.listener and time.sleep(2.0)
+        step(_hub_log, capture)
     finally:
+        if capture is not None:
+            capture.__exit__(None, None, None)
         dest = dest or os.path.join(
             state.program_dir() if state._writable(state.program_dir())
             else state.data_root(),

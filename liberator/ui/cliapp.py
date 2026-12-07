@@ -11,6 +11,11 @@ from ..engine import (blobs, cli, dapi, diagnose, discover, identify, job,
                       log, pukey, stage, state, syslog)
 
 
+SYSLOG_HELP = ("have the unit stream its own log here for the length of the run "
+               "and fold it into the log file. Needs inbound UDP 5514, and turns "
+               "the log file on by itself")
+
+
 def _add_common(p):
     p.add_argument("host", nargs="?", help="the hub's address; omit to search for one")
     p.add_argument("--debug", action="store_true", help="write a detailed log")
@@ -20,6 +25,7 @@ def _add_common(p):
 def _opts(a, **extra):
     kw = dict(extra)
     for name in ("yes", "writer", "mode", "no_write", "keep_agent", "keep_payload",
+                 "syslog",
                  "keep_cdp", "fresh_payload", "serial", "password", "password_file",
                  "wait", "tries", "port", "refresh", "boot_order", "microcode",
                  "any_reference"):
@@ -245,18 +251,7 @@ def cmd_diagnose(a):
     host = resolve_host(a)
     try:
         diagnose.run(host, cli.candidate_passwords(a.password, a.password_file),
-                     watch=a.watch, dest=a.out)
-    except Exception as e:
-        log.fail("%s: %s" % (e.__class__.__name__, e))
-        return 1
-    return 0
-
-
-def cmd_syslog(a):
-    host = resolve_host(a)
-    try:
-        syslog.run(host, seconds=a.seconds, port=a.udp_port, dest=a.out,
-                   kick=not a.no_kick)
+                     watch=a.watch, dest=a.out, hub_log=a.syslog)
     except Exception as e:
         log.fail("%s: %s" % (e.__class__.__name__, e))
         return 1
@@ -309,6 +304,7 @@ def build_parser():
     s.add_argument("--no-reboot", dest="reboot", action="store_false", default=None)
     s.add_argument("--keep-agent", action="store_true")
     s.add_argument("--keep-payload", action="store_true")
+    s.add_argument("--syslog", action="store_true", help=SYSLOG_HELP)
     s.add_argument("--keep-cdp", action="store_true")
     s.add_argument("--fresh-payload", action="store_true",
                    help="ignore any agent already on the hub and land a new one")
@@ -416,6 +412,7 @@ def build_parser():
     s.add_argument("host", nargs="?")
     s.add_argument("--watch", type=int, default=60,
                    help="seconds to listen for anything coming back (0 to skip)")
+    s.add_argument("--syslog", action="store_true", help=SYSLOG_HELP)
     s.add_argument("--out", help="where to write the file")
     s.add_argument("--debug", action="store_true")
     s.add_argument("--log", metavar="FILE")
@@ -424,25 +421,6 @@ def build_parser():
     s.add_argument("--port", type=int, default=8399)
     s.set_defaults(fn=cmd_diagnose)
 
-    s = sub.add_parser("syslog",
-                       help="have the unit stream its own log here and read it, "
-                            "for a unit nothing else explains")
-    s.add_argument("host", nargs="?")
-    s.add_argument("--seconds", type=int, default=syslog.DEFAULT_SECONDS,
-                   help="how long to listen (default %d)" % syslog.DEFAULT_SECONDS)
-    s.add_argument("--udp-port", type=int, default=syslog.DEFAULT_PORT,
-                   help="the UDP port to listen on. Not 514, which would need "
-                        "root here")
-    s.add_argument("--no-kick", action="store_true",
-                   help="do not restart the unit's app while listening")
-    s.add_argument("--out", help="where to write the file")
-    s.add_argument("--debug", action="store_true")
-    s.add_argument("--log", metavar="FILE")
-    s.add_argument("--password", action="append")
-    s.add_argument("--password-file")
-    s.add_argument("--port", type=int, default=8399)
-    s.set_defaults(fn=cmd_syslog)
-
     s = sub.add_parser("where", help="print the folders this tool uses")
     s.set_defaults(fn=cmd_where)
     return p
@@ -450,6 +428,10 @@ def build_parser():
 
 def main(argv=None):
     a = build_parser().parse_args(argv)
+    # The unit's own log is only worth collecting if there is a file to
+    # collect it into, so asking for one turns the other on.
+    if getattr(a, "syslog", False):
+        a.debug = True
     if getattr(a, "debug", False):
         log.VERBOSE = True
     path = getattr(a, "log", None)

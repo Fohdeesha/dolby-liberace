@@ -71,11 +71,15 @@ These should typically never be needed:
 | `bootorder` | show it, make USB first, or put it back |
 | `microcode` | show what the BIOS carries, or update it |
 | `sh` | run something as root on the hub |
-| `syslog` | have the unit stream its own log here and watch it live. The fastest way to find out why a unit misbehaves |
 | `diagnose` | everything about a unit in one file to send on. Writes nothing |
 | `where` | the folders it uses |
 
 Leave the address off any of them and it sweeps the subnet
+
+Add `--syslog` to `unlock` or `diagnose` and the unit streams its own log into
+the file for the length of the run - the fastest way to see what it thinks is
+wrong. That needs inbound UDP 5514 too, and the logging settings go back
+afterwards
 
 ## Building
 

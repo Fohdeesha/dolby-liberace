@@ -50,7 +50,8 @@ class Listener(threading.Thread):
 
     daemon = True
 
-    def __init__(self, port, bind="0.0.0.0"):
+    def __init__(self, port, bind="0.0.0.0", on_line=None):
+        self.on_line = on_line
         super().__init__()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -74,7 +75,11 @@ class Listener(threading.Thread):
                 if not text:
                     continue
                 self.lines.append((time.time() - self.started, peer[0], text))
-                log.info("  %s" % text[:400])
+                if self.on_line:
+                    try:
+                        self.on_line(text)
+                    except Exception:
+                        pass
 
     def close(self):
         self.stop = True
@@ -84,112 +89,117 @@ class Listener(threading.Thread):
             pass
 
 
-def _bind(port, tries=20):
+def _bind(port, tries=20, on_line=None):
     last = None
     for candidate in range(port, port + tries):
         try:
-            return Listener(candidate)
+            return Listener(candidate, on_line=on_line)
         except OSError as e:
             last = e
     raise OSError("no free UDP port in %d..%d (%s)" % (port, port + tries - 1, last))
 
 
-def run(host, seconds=DEFAULT_SECONDS, port=DEFAULT_PORT, dest=None, kick=True):
-    """Point the unit's syslog here, listen, then put everything back."""
-    listener = _bind(port)
-    where = control.local_ip(host)
-    target = "%s:%d" % (where, listener.port)
-    was = {}
+class Capture:
+    """The unit's log pointed here for as long as this is open.
 
-    try:
-        with dapi.Dapi(host, timeout=25.0) as d:
-            for name in (ADDRESS, ENABLE) + NOISY:
-                real = d.real_name(name)
-                if real is None:
-                    log.debug("this firmware has no %s" % name)
-                    continue
-                was[name] = d.value(name)
-        if ADDRESS not in was:
-            log.fail("this firmware does not publish %s, so its log cannot be "
-                     "pointed anywhere" % ADDRESS)
-            return None
-    except Exception as e:
-        log.fail("could not read the unit's logging settings: %s" % e)
-        return None
+    A context manager so a run can wrap itself in it: whatever happens, the
+    five settings it changes go back. Nothing it does is allowed to end a run -
+    a unit that will not stream its log is a unit without a log, not a failure.
+    """
 
-    log.ok("listening for the unit's own log on %s" % target)
-    listener.start()
+    def __init__(self, host, port=DEFAULT_PORT, on_line=None, loud=True):
+        self.host = host
+        self.port = port
+        self.on_line = on_line if on_line is not None else self._to_log
+        self.loud = loud
+        self.listener = None
+        self.was = {}
+        self.target = None
 
-    def put(name, value):
+    @staticmethod
+    def _to_log(text):
+        log.debug("hub: %s" % text[:500])
+
+    @property
+    def lines(self):
+        return list(self.listener.lines) if self.listener else []
+
+    def _put(self, name, value):
         try:
-            with dapi.Dapi(host, timeout=20.0) as d:
+            with dapi.Dapi(self.host, timeout=20.0) as d:
                 d.set_value(name, value)
             return True
         except Exception as e:
             log.debug("%s = %r: %s" % (name, value, e))
             return False
 
-    for name in NOISY:
-        if name not in was:
-            continue
-        for level in LEVELS:
-            if put(name, level):
-                log.info("%s turned up to %s (was %r)" % (name, level, was[name]))
-                break
+    def __enter__(self):
+        try:
+            self.listener = _bind(self.port, on_line=self.on_line)
+        except OSError as e:
+            log.warn("could not listen for the unit's log: %s" % e)
+            return self
+        self.target = "%s:%d" % (control.local_ip(self.host), self.listener.port)
+        try:
+            with dapi.Dapi(self.host, timeout=25.0) as d:
+                for name in (ADDRESS, ENABLE) + NOISY:
+                    if d.real_name(name) is not None:
+                        self.was[name] = d.value(name)
+        except Exception as e:
+            log.warn("could not read the unit's logging settings: %s" % e)
+        if ADDRESS not in self.was:
+            log.warn("this firmware does not publish %s, so its log cannot be "
+                     "pointed here" % ADDRESS)
+            self.listener.close()
+            self.listener = None
+            return self
+        self.listener.start()
+        for name in NOISY:
+            if name not in self.was:
+                continue
+            for level in LEVELS:
+                if self._put(name, level):
+                    log.debug("%s turned up to %s (was %r)"
+                              % (name, level, self.was[name]))
+                    break
+        if not self._put(ADDRESS, self.target):
+            log.warn("the unit would not take %s as its log address" % self.target)
+            self.close()
+            return self
+        self._put(ENABLE, True)
+        if self.loud:
+            log.ok("the unit's own log is coming to %s and goes into this run's "
+                   "log; UDP %d has to be open here, the same way tcp/8399 is"
+                   % (self.target, self.listener.port))
+        return self
 
-    if not put(ADDRESS, target):
-        log.fail("the unit would not take %s" % target)
-        listener.close()
-        return None
-    put(ENABLE, True)
-    log.ok("the unit's syslog now points here; it restarts its logger, which "
-           "takes a few seconds")
+    def close(self):
+        if self.listener is not None:
+            self.listener.close()
+            self.listener = None
+        for name, value in self.was.items():
+            self._put(name, "" if value is None else value)
+        self.was = {}
 
-    if kick:
-        time.sleep(8.0)
-        log.info("restarting its app, so whatever goes wrong goes wrong while "
-                 "we are watching")
-        for method in ("restartWale", "startWale"):
-            try:
-                with dapi.Dapi(host, timeout=15.0) as d:
-                    d.call("appManager", method)
-            except Exception as e:
-                log.debug("appManager.%s: %s" % (method, e))
+    def __exit__(self, *exc):
+        got = len(self.lines)
+        self.close()
+        if self.loud:
+            if got:
+                log.ok("the unit sent %d lines of its own log, all of them in "
+                       "this run's log" % got)
+            elif self.target:
+                log.warn("the unit never sent a line of its log. Either UDP %s "
+                         "is blocked here or this firmware ignores the setting."
+                         % self.target.rsplit(":", 1)[-1])
+        return False
 
-    end = time.time() + seconds
-    said = time.time()
-    try:
-        while time.time() < end:
-            time.sleep(1.0)
-            if time.time() - said >= 30:
-                said = time.time()
-                log.info("%d lines so far, %ds left"
-                         % (len(listener.lines), int(end - time.time())))
-    except KeyboardInterrupt:
-        log.info("stopping early, as asked")
 
-    listener.close()
-    for name, value in was.items():
-        put(name, "" if value is None else value)
-    log.info("put the unit's logging settings back")
-
-    dest = dest or os.path.join(
-        state.program_dir() if state._writable(state.program_dir())
-        else state.data_root(),
-        "dolby-liberator-syslog-%s.txt" % time.strftime("%Y%m%d-%H%M%S"))
-    with open(dest, "w", encoding="utf-8", newline="\n") as f:
-        f.write("the unit's own log, %s, from %s\n"
-                % (time.strftime("%Y-%m-%d %H:%M:%S"), host))
-        f.write("nothing was written to the unit; its logging settings are back "
-                "as they were\n\n")
-        for at, peer, text in listener.lines:
-            f.write("%7.1fs %s %s\n" % (at, peer, text))
-    if not listener.lines:
-        log.warn("not one line arrived. Either the unit cannot reach this "
-                 "machine on UDP %d, or this firmware ignores the setting."
-                 % listener.port)
-        log.info("UDP %d has to be open inbound here, the same way tcp/8399 is."
-                 % listener.port)
-    else:
-        log.ok("%d lines, written to %s" % (len(listener.lines), dest))
-    return dest
+def kick_app(host):
+    """Restart the unit's app, so whatever goes wrong goes wrong while we watch."""
+    for method in ("restartWale", "startWale"):
+        try:
+            with dapi.Dapi(host, timeout=15.0) as d:
+                d.call("appManager", method)
+        except Exception as e:
+            log.debug("appManager.%s: %s" % (method, e))

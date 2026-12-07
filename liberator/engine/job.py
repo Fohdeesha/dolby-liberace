@@ -14,7 +14,8 @@ import os
 import time
 import uuid
 
-from . import biosfix, blobs, cli, control, dapi, identify, log, pukey, stage, state
+from . import (biosfix, blobs, cli, control, dapi, identify, log, pukey, stage,
+               state, syslog)
 
 CDP_PORT = 9222
 MICROCODE_BLOB = "ucode-06-4e-03.bin"
@@ -43,6 +44,10 @@ class Options:
         self.wait = 420
         self.tries = 3
         self.port = 8399
+        # Ask the unit to stream its own log here for the length of the run.
+        # Off by default because it needs another port open; on, it is the
+        # fastest way to find out why a unit misbehaves.
+        self.syslog = False
         self.keep_bios_lock = False
         self.keep_pk = False
         self.flashrom = None
@@ -1378,9 +1383,21 @@ class Job:
         return facts
 
     # ---- the whole thing ------------------------------------------------
+    def hub_log(self):
+        """The unit's own log for the length of a run, if it was asked for.
+
+        Its lines go into the debug log beside everything else, in order, so
+        one file holds both halves of the story: what this tool did and what
+        the unit thought of it.
+        """
+        if not self.opt.syslog:
+            return contextlib.nullcontext()
+        return syslog.Capture(self.host)
+
     def unlock(self):
         try:
-            return self._unlock()
+            with self.hub_log():
+                return self._unlock()
         finally:
             # A failed run is when this matters most: the unit is left pointing
             # its app at a server that has stopped listening otherwise.
