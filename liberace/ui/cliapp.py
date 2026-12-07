@@ -8,7 +8,7 @@ import argparse
 import sys
 
 from ..engine import (blobs, cli, dapi, diagnose, discover, identify, job,
-                      log, probe, pukey, stage, state, syslog)
+                      log, peek, probe, pukey, stage, state, syslog)
 
 
 SYSLOG_HELP = ("have the unit stream its own log here for the length of the run "
@@ -27,6 +27,7 @@ def _opts(a, **extra):
     for name in ("yes", "writer", "mode", "no_write", "keep_agent", "keep_payload",
                  "syslog",
                  "keep_cdp", "fresh_payload", "serial", "password", "password_file",
+                 "flag_path",
                  "wait", "tries", "port", "refresh", "boot_order", "microcode",
                  "any_reference"):
         if hasattr(a, name):
@@ -292,6 +293,19 @@ def cmd_probe(a):
     return 0
 
 
+def cmd_peek(a):
+    """Read a unit's own files through its browser. No root, nothing executed."""
+    host = resolve_host(a)
+    try:
+        got = peek.run(host, cli.candidate_passwords(a.password, a.password_file),
+                       paths=a.path or None, cmdline=not a.no_cmdline,
+                       find=not a.no_find)
+    except Exception as e:
+        log.fail("%s: %s" % (e.__class__.__name__, e))
+        return 1
+    return 0 if got else 1
+
+
 def cmd_where(a):
     print("working files   %s" % state.data_root())
     print("backups         %s" % state.backups_dir())
@@ -342,6 +356,11 @@ def build_parser():
     s.add_argument("--keep-cdp", action="store_true")
     s.add_argument("--fresh-payload", action="store_true",
                    help="ignore any agent already on the hub and land a new one")
+    s.add_argument("--flag-path", dest="flag_path",
+                   help="where this unit keeps the browser's switch file, if it "
+                        "is not the usual place. `peek --find` reads it off the "
+                        "unit; a wrong one looks exactly like a payload that "
+                        "never runs")
     s.add_argument("--serial", help="the unit's serial, if its certificate cannot be read")
     s.add_argument("--password", action="append", default=[],
                    help="a CLI password to try (repeatable)")
@@ -473,6 +492,24 @@ def build_parser():
     s.add_argument("--password-file")
     s.add_argument("--port", type=int, default=8399)
     s.set_defaults(fn=cmd_probe)
+
+    s = sub.add_parser("peek",
+                       help="read a unit's own files through its browser, with "
+                            "no root and nothing executed on it. For firmware "
+                            "the unlock cannot get into")
+    s.add_argument("host", nargs="?")
+    s.add_argument("path", nargs="*",
+                   help="files or directories to read; a directory ends in /")
+    s.add_argument("--no-cmdline", action="store_true",
+                   help="skip working out what the browser was started with")
+    s.add_argument("--no-find", action="store_true",
+                   help="skip finding where the unit keeps its switch file")
+    s.add_argument("--debug", action="store_true")
+    s.add_argument("--log", metavar="FILE")
+    s.add_argument("--password", action="append", default=[])
+    s.add_argument("--password-file")
+    s.add_argument("--port", type=int, default=8399)
+    s.set_defaults(fn=cmd_peek)
 
     s = sub.add_parser("where", help="print the folders this tool uses")
     s.set_defaults(fn=cmd_where)

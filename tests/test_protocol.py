@@ -121,6 +121,24 @@ def main(dumps):
     check("the check does not depend on the agent's path",
           control.AGENT_PATH in pay, False)
 
+    # Every shape has to be recognised as a payload. When the zygote shape was
+    # added, the check still keyed on the renderer switch alone and called it
+    # "not a payload" - which would have let the tidy-up report a unit clean
+    # with root still armed on it.
+    for shape in control.SHAPE_ORDER:
+        p = control.payload("10.0.0.1", 8399, shape=shape)
+        check("the %s shape is recognised as a payload" % shape,
+              control.looks_like_payload(p), True)
+        check("the %s shape fits what the hub keeps" % shape,
+              len(p) <= control.SWITCH_LIMIT, True)
+        if shape != "renderer":
+            check("the %s shape never names the subprocess path" % shape,
+                  "--browser-subprocess-path" in p, False)
+            check("the %s shape passes the child's own arguments on" % shape,
+                  'exec "$@"' in p, True)
+    check("the renderer shape is still what a run tries first",
+          control.SHAPE_ORDER[0], "renderer")
+
     check("the limit is below what the hub keeps", control.SWITCH_LIMIT < 256, True)
     print("  payload is %d characters, limit %d" % (len(pay), control.SWITCH_LIMIT))
     check("the payload is inside it", len(pay) <= control.SWITCH_LIMIT, True)

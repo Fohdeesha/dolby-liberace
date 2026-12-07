@@ -54,6 +54,10 @@ class Options:
         self.password = []
         self.password_file = None
         self.serial = None
+        # Where this unit keeps the browser's switch file. None means the
+        # usual place; a firmware that moved it needs telling, because naming
+        # a path that is not there looks exactly like a payload that never ran.
+        self.flag_path = None
         self.refresh = False
         self.fresh_payload = False
         self.keep_payload = False
@@ -237,9 +241,23 @@ class Job:
         way; a hub that refuses the power user key is answered, not rebooted.
         """
         last = None
+        shapes = list(control.SHAPE_ORDER)
+        shape = shapes.pop(0)
         for attempt in range(1, attempts + 1):
             try:
-                return self._root_once(ctl)
+                return self._root_once(ctl, shape=shape)
+            except JobError:
+                # The payload was stored and nothing came back. That is the
+                # shape of a unit whose browser will not run it - WAE 67 is
+                # one - so try a shape that gets into the browser a different
+                # way before giving up on the unit.
+                if not shapes:
+                    raise
+                shape = shapes.pop(0)
+                log.warn("no agent came back with that way into the browser; "
+                         "trying the %s one, which some firmware needs" % shape)
+                self.st.set(payload_set=False)
+                continue
             except cli.CliError as e:
                 last = e
                 log.warn("the CLI would not cooperate: %s" % str(e)[:140])
@@ -488,7 +506,7 @@ class Job:
             log.info("turning developer mode on")
             sess.run("system poweruser devtools enable", total=40, require=False)
 
-    def _cli_set_payload(self, ctl, pay):
+    def _cli_set_payload(self, ctl, pay, shape="renderer"):
         """Set the one thing only the CLI can set, then wait for root."""
         since = time.time()
         self._wait_out_last_session()
@@ -637,11 +655,11 @@ class Job:
                 self.fail("clearing the payload took the agent with it; run again with "
                           "keep_payload")
         self.st.set(facts=facts, agent_pid=facts.get("pid"),
-                    agent_starts=facts.get("starts"))
+                    agent_starts=facts.get("starts"), payload_shape=shape)
         self.st.done("root")
         return facts
 
-    def _root_once(self, ctl, rounds=3):
+    def _root_once(self, ctl, rounds=3, shape="renderer"):
         """Get root, treating a GUI restart as the normal course of events.
 
         The order is fixed - the key buys developer mode, developer mode allows
@@ -650,7 +668,10 @@ class Job:
         that dies after doing its job costs one reconnect instead of the run.
         """
         self.step("CLI: developer mode and the root payload")
-        pay = ctl.payload(cdp_port=0 if self.opt.no_cdp else CDP_PORT, gui=GUI_BINARY)
+        pay = ctl.payload(cdp_port=0 if self.opt.no_cdp else CDP_PORT,
+                          gui=GUI_BINARY, shape=shape, flag_path=self.flag_path)
+        if shape != control.SHAPE_ORDER[0]:
+            log.info("trying the %s way into the browser this time" % shape)
         log.debug("payload: %s" % pay)
         # The step before this one may well have rebooted the unit, and
         # dropbear answers long before epsh will serve a session. Asking the
@@ -675,14 +696,14 @@ class Job:
             if on is True:
                 log.ok("developer mode is on")
                 self.st.done("cli")
-                return self._cli_set_payload(ctl, pay)
+                return self._cli_set_payload(ctl, pay, shape)
             if on is None:
                 # nothing can tell us, so do it the old way and find out from
                 # the CLI itself
                 log.debug("no control channel, so developer mode is taken on trust")
                 self._cli_grant_devtools()
                 self.st.done("cli")
-                return self._cli_set_payload(ctl, pay)
+                return self._cli_set_payload(ctl, pay, shape)
             log.info("developer mode is off%s"
                      % ("" if round_no == 1 else ", still (round %d)" % round_no))
             self._cli_grant_devtools()
@@ -737,7 +758,7 @@ class Job:
         if self.opt.keep_payload:
             return False
         try:
-            armed = ctl.sh("test -f %s && echo yes || echo no" % control.FLAG_PATH,
+            armed = ctl.sh("test -f %s && echo yes || echo no" % self.flag_path,
                            check=False).strip() == "yes"
         except Exception as e:
             log.debug("could not tell whether the payload is armed: %s" % e)
@@ -753,6 +774,17 @@ class Job:
         log.ok("the agent is on its own now and can survive a long job")
         return True
 
+    @property
+    def flag_path(self):
+        """Where this unit keeps the switch file.
+
+        A setting rather than a constant because WAE 72's path is not
+        necessarily every firmware's, and naming a path that is not there is
+        indistinguishable - from off the unit - from the payload simply not
+        running.
+        """
+        return getattr(self.opt, "flag_path", None) or control.FLAG_PATH
+
     def _arm_payload(self, ctl):
         """Put the root payload back, through the agent rather than the CLI.
 
@@ -761,18 +793,21 @@ class Job:
         cost a shell session. The payload has no single quotes in it, which is
         what makes the quoting here safe.
         """
-        pay = ctl.payload(cdp_port=0 if self.opt.no_cdp else CDP_PORT, gui=GUI_BINARY)
-        if "'" in pay:
-            self.fail("the payload has a quote in it and cannot be written this way")
-        ctl.sh("printf '%%s' '%s' > %s" % (pay, control.FLAG_PATH), check=False)
-        back = ctl.sh("cat %s 2>/dev/null" % control.FLAG_PATH, check=False).strip()
+        shape = self.st.get("payload_shape") or control.SHAPE_ORDER[0]
+        pay = ctl.payload(cdp_port=0 if self.opt.no_cdp else CDP_PORT,
+                          gui=GUI_BINARY, shape=shape, flag_path=self.flag_path)
+        # A heredoc, because two of the three shapes are quoted and nothing in
+        # a payload may be read as shell on its way to the file.
+        ctl.sh("cat > %s <<'DVHPAYLOAD'\n%s\nDVHPAYLOAD"
+               % (self.flag_path, pay), check=False)
+        back = ctl.sh("cat %s 2>/dev/null" % self.flag_path, check=False).strip()
         if back != pay.strip():
             if control.looks_like_payload(back):
                 log.warn("the flag file holds a payload but not the one just "
                          "written (%d characters back, %d written)"
                          % (len(back), len(pay)))
             self.fail("the payload did not stay in %s: %d characters went in "
-                      "and %d came back" % (control.FLAG_PATH, len(pay), len(back)))
+                      "and %d came back" % (self.flag_path, len(pay), len(back)))
         self.st.set(payload_set=True)
         log.ok("payload put back so the agent returns after the reboot")
         return True
@@ -1350,7 +1385,7 @@ class Job:
         the running browser drops the command line it was started with - which
         is also what closes the remote debugging port.
         """
-        flag = control.FLAG_PATH
+        flag = self.flag_path
         existed = ctl.sh("test -f %s && echo yes || echo no" % flag,
                          check=False).strip() == "yes"
         if self.opt.keep_cdp:

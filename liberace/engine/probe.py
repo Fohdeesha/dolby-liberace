@@ -68,7 +68,26 @@ WAYS = (
     ("wrapped", ("--renderer-cmd-prefix='/bin/sh %(flag)s'",),
      "a prefix of two words and no subprocess path at all - the switch that "
      "stops the older firmware rendering"),
+    ("wrapzygote", ("--zygote-cmd-prefix='/bin/sh %(flag)s'",),
+     "the same two-word prefix on the zygote, which Linux launches directly "
+     "rather than through the service manager that the older firmware cannot "
+     "run"),
+    ("wrapgpu", ("--gpu-launcher='/bin/sh %(flag)s'",),
+     "the same on the GPU process, which exists even when nothing is drawn"),
+    ("wraputility", ("--utility-cmd-prefix='/bin/sh %(flag)s'",),
+     "the same on a utility process"),
+    ("ppapi", ("--register-pepper-plugins=/x;application/x-dvh",
+               "--ppapi-plugin-launcher='/bin/sh %(flag)s'"),
+     "a pepper plugin process, which this Chromium starts the old way rather "
+     "than through the service manager"),
+    ("shellout", (),
+     "a shell command and no launcher switch at all, to see whether the "
+     "launcher starts the browser through a shell rather than exec'ing it"),
 )
+
+# Ways whose switch list cannot execute anything by itself, but that carry the
+# script anyway because what is being tested is whether something else runs it.
+ALWAYS_SCRIPT = ("shellout",)
 
 # `wrapped` hands the flag file to the shell through the prefix instead of
 # through --browser-subprocess-path, so the browser binary arrives as $1 and
@@ -76,7 +95,7 @@ WAYS = (
 # K0005169: the subprocess path alone, with nothing able to execute, is enough
 # to stop that unit rendering, while it renders perfectly with no switches of
 # ours - so the way in has to avoid that switch, not work around it.
-NEEDS_ARGV0 = ("wrapped",)
+NEEDS_ARGV0 = ("wrapped", "wrapzygote", "wrapgpu", "wraputility", "ppapi")
 
 # What the older firmware says when a subprocess cannot be launched. Counted
 # per round, because the count is the difference between "it did not fire" and
@@ -95,11 +114,14 @@ def switches(way, flag, cdp_port=PORT, name=None):
     parts = ["--remote-debugging-port=%d" % cdp_port]
     parts += [s % {"flag": flag} for s in way]
     out = " ".join(parts)
-    if any("prefix" in s or "launcher" in s for s in way):
+    if name in ALWAYS_SCRIPT or any("prefix" in s or "launcher" in s for s in way):
         # Where the flag file arrives through the prefix, the browser is
         # already $1 and exec'ing a path of our own would drop the renderer's
         # own arguments.
-        run = '"$@"' if name in NEEDS_ARGV0 else '%s "$@"' % control.BROWSER_BINARY
+        if name in ALWAYS_SCRIPT:
+            run = "true"          # nothing to hand the arguments to
+        else:
+            run = '"$@"' if name in NEEDS_ARGV0 else '%s "$@"' % control.BROWSER_BINARY
         out += (" ;busybox wget -q -O %s %%(url)s;sh %s;exec %s;"
                 % (control.SCRIPT_PATH, control.SCRIPT_PATH, run))
     return out
