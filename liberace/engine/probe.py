@@ -131,9 +131,13 @@ def switches(way, flag, server, port, cdp_port=PORT, name=None):
             run = "true"          # nothing to hand the arguments to
         else:
             run = '"$@"' if name in NEEDS_ARGV0 else '%s "$@"' % control.BROWSER_BINARY
-        out += (" ;%s;sh %s;exec %s;"
-                % (control.fetch_command("chain", server, port,
-                                         err=control.ERR_PATH),
+        # The trap first, the same as the payload: on a firmware that stores
+        # less of the switch file than it was given, it is the handoff at the
+        # end that gets lost, and these rounds run on the firmwares nothing is
+        # known about.
+        out += (" ;trap 'exec %s' 0;%s;sh %s;exec %s;"
+                % (run, control.fetch_command("chain", server, port,
+                                              err=control.ERR_PATH),
                    control.SCRIPT_PATH, run))
     return out
 

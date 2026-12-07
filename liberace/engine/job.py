@@ -139,6 +139,8 @@ class Job:
         self.hint = None
         # the exact switch string this run last put on the unit
         self.last_payload = None
+        # a download the walk has fallen back to, over the option
+        self.fetch_override = None
 
     # ---- small helpers --------------------------------------------------
     def step(self, name):
@@ -285,10 +287,17 @@ class Job:
         last = None
         shapes = list(control.SHAPE_ORDER)
         shape = shapes.pop(0)
-        # The CLI retries and the shape changes are separate budgets: a unit
-        # with a sulking shell and a firmware that needs another shape should
-        # get both, not one at the cost of the other.
-        for attempt in range(1, attempts + len(control.SHAPE_ORDER)):
+        # The ways of downloading the default chain does not already contain.
+        # Walked only when the unit itself has said its shell ran and the
+        # download failed, which is the one failure another program can mend.
+        fetches = [f for f in control.FETCH_ORDER
+                   if f != "chain" and f not in control.CHAIN]
+        # The CLI retries, the shape changes and the download changes are
+        # separate budgets: a unit with a sulking shell, a firmware that needs
+        # another shape and one that needs another program should get all
+        # three, not one at the cost of the others.
+        for attempt in range(1, attempts + len(control.SHAPE_ORDER)
+                             + len(fetches)):
             try:
                 return self._root_once(ctl, shape=shape)
             except JobError as e:
@@ -298,13 +307,24 @@ class Job:
                 # user, a refused key - means something a different way into
                 # the browser will not mend, and retrying it costs three times
                 # the run for the same answer.
-                if not shapes or not NO_AGENT.search(str(e)):
+                if not NO_AGENT.search(str(e)):
                     raise
-                # The unit may have said which of the silences this was. A
-                # shell that ran and could not download, or an agent that was
-                # downloaded and died, are both the same on every shape, and
-                # each further shape costs four minutes for the same answer.
-                if self.hint in ("fetch", "agent"):
+                # The unit may have said which of the silences this was, and
+                # the two it can name need opposite things. A shell that ran
+                # and could not download wants another program, not another
+                # shape - every shape runs the same script.
+                if self.hint == "fetch" and fetches:
+                    self.fetch_override = fetches.pop(0)
+                    log.warn("its shell ran and could not download, so the way "
+                             "into the browser is right; trying the %s way of "
+                             "downloading instead"
+                             % self.fetch_override)
+                    self.st.set(payload_set=False)
+                    continue
+                # An agent that was downloaded and died is the same on every
+                # shape and with every download, and each further attempt costs
+                # four minutes for the same answer.
+                if self.hint in ("fetch", "agent") or not shapes:
                     raise
                 shape = shapes.pop(0)
                 log.warn("nothing came back from the hub with that way into "
@@ -850,8 +870,13 @@ class Job:
 
     @property
     def fetch(self):
-        """Which download the payload uses. All of them unless told otherwise."""
-        return getattr(self.opt, "fetch", None) or control.FETCH_ORDER[0]
+        """Which download the payload uses. All of them unless told otherwise.
+
+        `fetch_override` is what the walk in `phase_root` sets after the unit
+        has said its shell ran and nothing could be downloaded.
+        """
+        return (getattr(self, "fetch_override", None)
+                or getattr(self.opt, "fetch", None) or control.FETCH_ORDER[0])
 
     def _arm_payload(self, ctl):
         """Put the root payload back, through the agent rather than the CLI.
