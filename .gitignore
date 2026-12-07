@@ -11,3 +11,7 @@ dolby-liber*-diagnosis-*.txt
 
 # build output
 dist/
+
+# pages and files a run serves to a unit, if one is ever started from here
+/index.html
+/splash.jpg

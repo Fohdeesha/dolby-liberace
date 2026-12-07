@@ -43,6 +43,8 @@ Nothing here writes to the flash. It changes the switch file and three settings
 and puts all of them back, whatever happens.
 """
 import os
+import shutil
+import tempfile
 import time
 
 from . import cli, control, dapi, discover, identify, log, syslog
@@ -174,7 +176,11 @@ def run(host, passwords, seconds=75, out=None, only=None):
     rounds = []
     lines = []
     with syslog.Capture(host, on_line=lines.append, loud=True) as cap:
-        with control.Control(host, port=8399) as ctl:
+        # A serve directory of its own: `Control` falls back to the working
+        # directory, which once left the page it serves sitting in the repo.
+        servedir = tempfile.mkdtemp(prefix="liberace-probe-")
+        with control.Control(host, port=8399, servedir=servedir,
+                             uploaddir=servedir) as ctl:
             url = "http://%s:%d/oob" % (ctl.advertise, ctl.port)
             script = "http://%s:%d/s" % (ctl.advertise, ctl.port)
             was = _settings_now(host)
@@ -198,6 +204,7 @@ def run(host, passwords, seconds=75, out=None, only=None):
             finally:
                 log.step("putting this unit back")
                 _restore(host, passwords, was)
+    shutil.rmtree(servedir, ignore_errors=True)
     _report(rounds, host, out)
     return rounds
 
