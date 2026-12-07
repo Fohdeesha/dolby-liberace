@@ -62,7 +62,13 @@ AWAKE = ("Device.Sleeping", "Device.Idle", "Displays.MonitorCount",
          "Device.Status.ProvisionSuccessful", "Dvms.ServiceName",
          "Device.WAEVersion", "Device.Status.SystemWarning",
          "Features.OperationMode", "Device.Status.ServiceCode",
-         "Device.Status.ConfigurationErrors")
+         "Device.Status.ConfigurationErrors",
+         # every version the unit will name without a shell, because two units
+         # that look alike can be different builds and the Dolby OS version is
+         # not published on all firmware
+         "Device.BoardRevision", "Device.CECControllerVersion",
+         "Device.AppVersion", "Phone.VppVersion",
+         "Provisioning.SoftwareAppVersion", "Device.UserAgent")
 
 # Ports found on these units, plus the ones a hub might answer on that nothing
 # has looked for yet. A sweep of all 65535 would be better and takes minutes;
@@ -462,6 +468,11 @@ TELLING = (
      "the browser process would not start at all."),
     ("No apps to load",
      "the unit has no app to run, which is the out-of-box state."),
+    ("klogd started",
+     "the busybox build date in this line dates the whole userland, which is "
+     "the one thing a unit will tell you about its age without a shell. The "
+     "firmware this tool was built against says BusyBox v1.24.1 "
+     "(2020-01-22)."),
 )
 
 
