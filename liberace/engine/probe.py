@@ -42,6 +42,7 @@ three things that cannot be confused with one another -
 Nothing here writes to the flash. It changes the switch file and three settings
 and puts all of them back, whatever happens.
 """
+import os
 import time
 
 from . import cli, control, dapi, discover, identify, log, syslog
@@ -62,7 +63,18 @@ WAYS = (
      "the GPU process, which exists even when nothing is drawn"),
     ("zygote", ("--zygote-cmd-prefix=/bin/sh", "--browser-subprocess-path=%(flag)s"),
      "the zygote, launched directly rather than through the service manager"),
+    ("wrapped", ("--renderer-cmd-prefix='/bin/sh %(flag)s'",),
+     "a prefix of two words and no subprocess path at all - the switch that "
+     "stops the older firmware rendering"),
 )
+
+# `wrapped` hands the flag file to the shell through the prefix instead of
+# through --browser-subprocess-path, so the browser binary arrives as $1 and
+# the script ends by exec'ing that rather than a path of our own. Measured on
+# K0005169: the subprocess path alone, with nothing able to execute, is enough
+# to stop that unit rendering, while it renders perfectly with no switches of
+# ours - so the way in has to avoid that switch, not work around it.
+NEEDS_ARGV0 = ("wrapped",)
 
 # What the older firmware says when a subprocess cannot be launched. Counted
 # per round, because the count is the difference between "it did not fire" and
@@ -76,15 +88,18 @@ TELLS = (
 )
 
 
-def switches(way, flag, cdp_port=PORT):
+def switches(way, flag, cdp_port=PORT, name=None):
     """The switch string for one way in, script and all."""
     parts = ["--remote-debugging-port=%d" % cdp_port]
     parts += [s % {"flag": flag} for s in way]
     out = " ".join(parts)
     if any("prefix" in s or "launcher" in s for s in way):
-        out += (" ;busybox wget -q -O %s %%(url)s;sh %s;exec %s \"$@\";"
-                % (control.SCRIPT_PATH, control.SCRIPT_PATH,
-                   control.BROWSER_BINARY))
+        # Where the flag file arrives through the prefix, the browser is
+        # already $1 and exec'ing a path of our own would drop the renderer's
+        # own arguments.
+        run = '"$@"' if name in NEEDS_ARGV0 else '%s "$@"' % control.BROWSER_BINARY
+        out += (" ;busybox wget -q -O %s %%(url)s;sh %s;exec %s;"
+                % (control.SCRIPT_PATH, control.SCRIPT_PATH, run))
     return out
 
 
@@ -168,7 +183,8 @@ def run(host, passwords, seconds=75, out=None, only=None):
                 for name, way, why in WAYS:
                     if wanted and name not in wanted:
                         continue
-                    sent = switches(way, control.FLAG_PATH) % {"url": script}
+                    sent = switches(way, control.FLAG_PATH,
+                                    name=name) % {"url": script}
                     r = Round(name, why, sent,
                               can_exec=any("prefix" in w or "launcher" in w
                                            for w in way))
@@ -324,60 +340,66 @@ def _restore(host, passwords, was):
         log.debug("could not put the app settings back: %s" % e)
 
 
+def _conclusion(rounds):
+    """What this run is entitled to say, as (how loud, what).
+
+    Worked out before anything is written, and never with a `return` in the
+    middle of writing the report: an early one skipped the file this whole
+    exercise exists to produce.
+    """
+    if not any(r.tested for r in rounds):
+        return ("fail", "not one way in was actually tried, so this run says "
+                        "nothing about the unit. Do not read the lines above "
+                        "as findings.")
+    winners = [r for r in rounds if r.ran_script]
+    if winners:
+        return ("ok", "this unit can be unlocked through: %s"
+                      % ", ".join(r.name for r in winners))
+    drew = [r for r in rounds if r.rendered]
+    hooks = [r for r in rounds if r.can_exec and r.tested]
+    if drew and not hooks:
+        return ("ok", "this unit's browser renders (%s). No way of executing "
+                      "anything was tried in this run, so nothing here says "
+                      "whether the unlock can get root on it."
+                      % ", ".join(r.name for r in drew))
+    if drew:
+        return ("warn", "this unit's browser renders (%s) but none of the %d "
+                        "ways of executing anything that were tried worked. "
+                        "The unlock cannot get root on this firmware yet."
+                        % (", ".join(r.name for r in drew), len(hooks)))
+    if not any(r.tested for r in rounds if r.name == "plain"):
+        return ("warn", "nothing rendered in any round that ran, but the "
+                        "baseline round - the one that sends no switches of "
+                        "ours - was never actually tried, so this does not "
+                        "say whether the unit renders on its own. Run "
+                        "`probe --only plain` when its control channel is up.")
+    return ("warn", "this unit's browser never rendered anything, not even "
+                    "with no switches of ours at all - which is upstream of "
+                    "this tool")
+
+
 def _report(rounds, host, out):
     log.step("what this unit does with each way in")
     for r in rounds:
         log.info("%-9s %s" % (r.name, r.verdict))
-    if not any(r.tested for r in rounds):
-        log.fail("not one way in was actually tried, so this run says nothing "
-                 "about the unit. Do not read the lines above as findings.")
+    how, what = _conclusion(rounds)
+    {"ok": log.ok, "warn": log.warn, "fail": log.fail}[how](what)
+    if not out:
         return
-    winners = [r for r in rounds if r.ran_script]
-    if winners:
-        log.ok("this unit can be unlocked through: %s"
-               % ", ".join(r.name for r in winners))
-    else:
-        drew = [r for r in rounds if r.rendered]
-        hooks = [r for r in rounds if r.can_exec and r.tested]
-        if drew and not hooks:
-            log.ok("this unit's browser renders (%s). No way of executing "
-                   "anything was tried in this run, so nothing here says "
-                   "whether the unlock can get root on it."
-                   % ", ".join(r.name for r in drew))
-            return
-        if drew:
-            log.warn("this unit's browser renders (%s) but none of the %d ways "
-                     "of executing anything that were tried worked. The unlock "
-                     "cannot get root on this firmware yet."
-                     % (", ".join(r.name for r in drew), len(hooks)))
-            return
-        # "it never rendered anything" is a statement about the unit, and it
-        # can only be made if the round that sends no switches of ours was
-        # really tried. Without that there is nothing to blame our switches
-        # against, and saying it anyway sends somebody after a fault that may
-        # not exist - which is what this run did before.
-        baseline = [r for r in rounds if r.name == "plain"]
-        if not any(r.tested for r in baseline):
-            log.warn("nothing rendered in any round that ran, but the baseline "
-                     "round - the one that sends no switches of ours - was "
-                     "never actually tried, so this does not say whether the "
-                     "unit renders on its own.")
-            log.info("run `probe --only plain` when its control channel is up. "
-                     "That one answer decides whether our switches are the "
-                     "problem or the browser is.")
-            return
-        log.warn("this unit's browser never rendered anything, not even with "
-                 "no switches of ours at all - which is upstream of this tool")
-    if out:
-        with open(out, "w", encoding="utf-8", newline="\n") as f:
-            f.write("probe of %s\n\n" % host)
+    nl = chr(10)
+    try:
+        with open(out, "w", encoding="utf-8", newline=nl) as f:
+            f.write("probe of %s%s%s" % (host, nl, nl))
             for r in rounds:
-                f.write("%-9s %s\n" % (r.name, r.verdict))
-                f.write("          %s\n" % r.why)
-                f.write("          sent: %s\n" % r.sent)
-                f.write("          page fetched %d, rendered %s, script run %d\n"
-                        % (r.fetched_page, r.rendered or "no", r.ran_script))
+                f.write("%-9s %s%s" % (r.name, r.verdict, nl))
+                f.write("          %s%s" % (r.why, nl))
+                f.write("          sent: %s%s" % (r.sent, nl))
+                f.write("          page fetched %d, rendered %s, script run %d%s"
+                        % (r.fetched_page, r.rendered or "no", r.ran_script, nl))
                 for label, n in sorted(r.tells.items()):
-                    f.write("          %-18s %d\n" % (label, n))
-                f.write("\n")
-        log.ok("written to %s" % out)
+                    f.write("          %-18s %d%s" % (label, n, nl))
+                f.write(nl)
+            f.write("%s%s" % (what, nl))
+        log.ok("written to %s" % os.path.abspath(out))
+    except OSError as e:
+        log.warn("could not write the report to %s: %s" % (out, e))
