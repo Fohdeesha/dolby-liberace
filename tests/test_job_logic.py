@@ -66,9 +66,16 @@ class FakeHub:
         self.refuse = set(refuse)
         self.writes = []
         self.calls = []
+        # the hub sends its whole object model - 188 KB, 507 objects - on
+        # every connection, so how many a run opens is worth watching
+        self.opened = 0
 
     def __call__(self, host, timeout=None):
+        self.opened += 1
         return self
+
+    def close(self):
+        pass
 
     def __enter__(self):
         return self
@@ -154,6 +161,7 @@ def draws():
 
     class FakeDapi:
         Dapi = factory
+        Session = factory
     try:
         _job.dapi = FakeDapi
         j = _job.Job.__new__(_job.Job)
@@ -168,6 +176,9 @@ def draws():
         check("and the out-of-box URL too",
               factory.values["Dvms.HubApp.OobUrl"], url)
         check("it restarts the app", "restartWale" in factory.calls, True)
+        # five reads, three writes and five method calls used to be thirteen
+        # connections, each one costing the hub its entire object model
+        check("and it did it all on one connection", factory.opened, 1)
         check("it asks the app manager for the URL too",
               "setUrl" in factory.calls, True)
 
@@ -189,7 +200,7 @@ def draws():
                         "Features.OperationMode": "DUALMODE",
                         "Dvms.HubApp.Url": "http://app.console.dolbyvoice.com/index.html",
                         "Dvms.HubApp.OobUrl": ""})
-        FakeDapi.Dapi = done
+        FakeDapi.Dapi = FakeDapi.Session = done
         j2 = _job.Job.__new__(_job.Job)
         j2.host = "192.0.2.9"
         j2.st = FakeState()
@@ -205,7 +216,7 @@ def draws():
                          "Dvms.HubApp.Url": "http://old/",
                          "Dvms.HubApp.OobUrl": ""},
                         refuse=("Device.SetupCompleted",))
-        FakeDapi.Dapi = stuck
+        FakeDapi.Dapi = FakeDapi.Session = stuck
         j3 = _job.Job.__new__(_job.Job)
         j3.host = "192.0.2.9"
         j3.st = FakeState()

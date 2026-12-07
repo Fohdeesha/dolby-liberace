@@ -26,6 +26,7 @@ What it is really after, in order of how much each would tell us:
 """
 import os
 import platform
+import re
 import sys
 import time
 
@@ -416,6 +417,99 @@ def _watch(r, host, seconds):
                 r.quiet(line)
 
 
+# What a healthy unit says all day, measured on one: there is no point
+# pointing any of it out.
+HARMLESS = (
+    "Unsupported id for remote-debugging-port",   # the children all log it
+    "has no notify signal and is not constant",
+    "CERT_PKIXVerifyCert for localhost failed",
+    "does not have a valid SSL certificate",
+    "Lost connection to database",
+    "audio_context.cc",
+    "ReferenceError: ui is not defined",
+    "Unknown request (getJBLatency)",
+    "No WebRTC media anymore",
+    "AudioProxyClient shutted down",
+    "PeerConnection created",
+    "PeerConnection closed",
+)
+
+# What is worth saying out loud, and what it means.
+TELLING = (
+    ("Cannot start http server for devtools",
+     "the browser came up with NO debugging port - the one going down still "
+     "held it. Everything this tool does through tcp/9222 is then talking to "
+     "a dying process."),
+    ("Address already in use",
+     "a port collision while restarting, which is what costs the browser its "
+     "debugging port."),
+    ("failed to update the watchdog",
+     "the app did not answer gui in time, so the browser is being restarted "
+     "on a loop."),
+    ("Failed to load URL",
+     "the app's page would not load. Expected on any unit still pointed at "
+     "Dolby's cloud, which no longer exists."),
+    ("createBrowser",
+     "the browser was actually created - so a renderer exists, which is what "
+     "the payload needs."),
+    ("X e-event",
+     "an X error. One or two while windows are torn down is ordinary; a "
+     "stream of them means the display side is broken, and a unit whose X is "
+     "broken can never draw a page."),
+    ("start failed to bind TCP server",
+     "another port collision on restart, same cause as the devtools one."),
+    ("Failed to start wal-e",
+     "the browser process would not start at all."),
+    ("No apps to load",
+     "the unit has no app to run, which is the out-of-box state."),
+)
+
+
+def _summarise(r, lines):
+    """What stands out in the unit's log, so nobody has to read all of it.
+
+    A quiet minute on a healthy unit is 484 lines and a full unlock is 1463;
+    about six of them ever matter, and which six is now known.
+    """
+    import collections
+
+    by_part = collections.Counter()
+    for at, peer, text in lines:
+        m = re.search(r"videohub\[\d+\]: ([A-Za-z]+) ", text)
+        by_part[m.group(1) if m else "other"] += 1
+    r.say("", "by part: %s" % ", ".join("%s %d" % (k, v)
+                                        for k, v in by_part.most_common(8)))
+
+    for needle, meaning in TELLING:
+        hits = [t for _, _, t in lines if needle in t]
+        if not hits:
+            continue
+        r.say(needle, "%d time(s)" % len(hits))
+        r.say("", meaning)
+        r.say("", hits[0][:220])
+
+    # The absence of this one is the loudest thing a capture can say.
+    if not any("createBrowser" in t for _, _, t in lines):
+        r.say("createBrowser", "NEVER")
+        r.say("", "the browser was never created while this was running, so "
+                  "there is no page, no renderer, and nothing for the payload "
+                  "to attach to. That is the blocking problem on this unit, "
+                  "and it is upstream of anything this tool does.")
+
+    status = []
+    for _, _, text in lines:
+        m = re.search(r"Device App status: ([A-Z_]+)", text)
+        if m and (not status or status[-1] != m.group(1)):
+            status.append(m.group(1))
+    if status:
+        r.say("app status went", " -> ".join(status[:12]))
+
+    noise = sum(1 for _, _, t in lines if any(h in t for h in HARMLESS))
+    if noise:
+        r.say("", "%d lines are things a healthy unit says all day and are not "
+                  "worth reading" % noise)
+
+
 def _scrub(text, secrets):
     """Nothing the operator holds goes into a file meant to be sent on.
 
@@ -443,6 +537,10 @@ def _hub_log(r, capture, secrets=()):
                   "inbound on this machine or this firmware ignores the setting.")
         return
     r.say("lines", len(lines))
+    try:
+        _summarise(r, lines)
+    except Exception as e:
+        r.say("could not summarise it", "%s: %s" % (e.__class__.__name__, e))
     r.quiet("")
     for at, peer, text in lines:
         r.quiet("%7.1fs %s" % (at, _scrub(text, secrets)))

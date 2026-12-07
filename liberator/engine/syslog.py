@@ -115,6 +115,7 @@ class Capture:
         self.listener = None
         self.was = {}
         self.target = None
+        self.chan = None
 
     @staticmethod
     def _to_log(text):
@@ -126,8 +127,9 @@ class Capture:
 
     def _put(self, name, value):
         try:
-            with dapi.Dapi(self.host, timeout=20.0) as d:
-                d.set_value(name, value)
+            if self.chan is None:
+                self.chan = dapi.Session(self.host, timeout=20.0)
+            self.chan.set_value(name, value)
             return True
         except Exception as e:
             log.debug("%s = %r: %s" % (name, value, e))
@@ -141,10 +143,10 @@ class Capture:
             return self
         self.target = "%s:%d" % (control.local_ip(self.host), self.listener.port)
         try:
-            with dapi.Dapi(self.host, timeout=25.0) as d:
-                for name in (ADDRESS, ENABLE) + NOISY:
-                    if d.real_name(name) is not None:
-                        self.was[name] = d.value(name)
+            self.chan = dapi.Session(self.host, timeout=25.0)
+            for name in (ADDRESS, ENABLE) + NOISY:
+                if self.chan.real_name(name) is not None:
+                    self.was[name] = self.chan.value(name)
         except Exception as e:
             log.warn("could not read the unit's logging settings: %s" % e)
         if ADDRESS not in self.was:
@@ -180,6 +182,9 @@ class Capture:
         for name, value in self.was.items():
             self._put(name, "" if value is None else value)
         self.was = {}
+        if self.chan is not None:
+            self.chan.close()
+            self.chan = None
 
     def __exit__(self, *exc):
         got = len(self.lines)

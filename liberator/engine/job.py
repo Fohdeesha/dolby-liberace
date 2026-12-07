@@ -552,6 +552,18 @@ class Job:
                 self._make_it_draw(ctl)
 
             live = identify.tcp_open(self.host, CDP_PORT, 2.0)
+            if live:
+                which = control.browser_answers(self.host, CDP_PORT)
+                if which:
+                    log.debug("the browser on tcp/%d is %s" % (CDP_PORT, which))
+                else:
+                    # measured on hardware: a wal-e on its way out holds the
+                    # port while the one coming up fails to bind it
+                    log.warn("tcp/%d is open but nothing answers on it, which "
+                             "means a browser that is going down still holds "
+                             "the socket and the live one has no debugging "
+                             "port" % CDP_PORT)
+                    live = False
             first = min(self.opt.wait, self.CDP_PATIENCE if live
                         else self.PAYLOAD_WAIT)
             if live:
@@ -1220,13 +1232,16 @@ class Job:
         log.ok("the hub's browser has no page open, so it has nothing to draw "
                "and nothing to run the payload")
         seen = {}
+        # One connection for the lot: the hub sends its whole object model on
+        # every new one, and this used to make eight.
+        chan = dapi.Session(self.host, timeout=20.0)
         try:
-            with dapi.Dapi(self.host, timeout=20.0) as d:
-                for name in (self.SETUP_DONE, "Device.App.Status", "Device.WAEVersion",
-                             "Features.OperationMode", self.APP_URL):
-                    seen[name] = d.value(name)
+            for name in (self.SETUP_DONE, "Device.App.Status", "Device.WAEVersion",
+                         "Features.OperationMode", self.APP_URL):
+                seen[name] = chan.value(name)
         except Exception as e:
             log.warn("could not read the hub's app settings: %s" % e)
+            chan.close()
             return
         log.info("setup completed %r, app status %r, web engine %r"
                  % (seen.get(self.SETUP_DONE), seen.get("Device.App.Status"),
@@ -1243,9 +1258,8 @@ class Job:
         was = dict(self.st.get("drew_was") or {})
         for name, value in changes:
             try:
-                with dapi.Dapi(self.host, timeout=20.0) as d:
-                    before = was.get(name, d.value(name))
-                    d.set_value(name, value)
+                before = was.get(name, chan.value(name))
+                chan.set_value(name, value)
                 # recorded only now: a setting the hub refused was never
                 # changed, and putting back what was never taken is a write
                 # that can only do harm
@@ -1261,11 +1275,11 @@ class Job:
                              ("startWale", None), ("restartWale", None),
                              ("restart", None)):
             try:
-                with dapi.Dapi(self.host, timeout=15.0) as d:
-                    d.call("appManager", method, args)
+                chan.call("appManager", method, args)
                 log.debug("called appManager.%s" % method)
             except Exception as e:
                 log.debug("appManager.%s: %s" % (method, e))
+        chan.close()
         log.ok("pointed its app at %s and restarted it; the page reports back "
                "what loaded it, so we see whether anything is really rendering "
                "it" % url)
@@ -1281,14 +1295,15 @@ class Job:
         if not self.st.get("drew") or not was:
             return
         left = {}
+        chan = dapi.Session(self.host, timeout=20.0)
         for name, value in was.items():
             try:
-                with dapi.Dapi(self.host, timeout=20.0) as d:
-                    d.set_value(name, "" if value is None else value)
+                chan.set_value(name, "" if value is None else value)
             except Exception as e:
                 left[name] = value
                 log.debug("left %s as this tool set it (%s); harmless on a unit "
                           "that is about to boot something else" % (name, e))
+        chan.close()
         self.st.set(drew=bool(left), drew_was=left)
         if not left:
             log.info("put the hub's app settings back to what they were")

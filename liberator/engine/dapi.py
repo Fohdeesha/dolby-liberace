@@ -448,6 +448,76 @@ class Dapi:
         return True
 
 
+class Session:
+    """One connection, reused across a run of calls and reopened if dropped.
+
+    The hub charges 188 KB of object model for every connection, so a function
+    making eight calls should not make eight of them. Each call is still safe
+    on its own: if the channel has gone - core_services closes it on some
+    requests - the call is tried once more on a fresh one, which is what the
+    old connect-per-call did implicitly.
+    """
+
+    def __init__(self, host, timeout=25.0):
+        self.host = host
+        self.timeout = timeout
+        self._d = None
+
+    def _live(self):
+        d = self._d
+        if d is None or d.ws is None or d._dead:
+            self.close()
+            self._d = Dapi(self.host, timeout=self.timeout).open()
+        return self._d
+
+    def _try(self, name, *a, **kw):
+        try:
+            return getattr(self._live(), name)(*a, **kw)
+        except DapiError:
+            # the hub dropped the channel; one fresh attempt, then it is real
+            self.close()
+            return getattr(self._live(), name)(*a, **kw)
+
+    def value(self, name):
+        return self._try("value", name)
+
+    def real_name(self, name):
+        return self._try("real_name", name)
+
+    def parameter(self, name):
+        return self._try("parameter", name)
+
+    def changeable(self, name):
+        return self._try("changeable", name)
+
+    def set_value(self, name, value, must=True):
+        return self._try("set_value", name, value, must=must)
+
+    def call(self, obj, method, args=None):
+        return self._try("call", obj, method, args)
+
+    def objects(self, refresh=False):
+        return self._try("objects", refresh)
+
+    def info(self):
+        return self._try("info")
+
+    def close(self):
+        if self._d is not None:
+            try:
+                self._d.close()
+            except Exception:
+                pass
+            self._d = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
 RC = {0: "OK", -1: "no such parameter", -2: "not writable", -3: "invalid value"}
 
 

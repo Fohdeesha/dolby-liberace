@@ -274,6 +274,27 @@ def browser_command_line(host, cdp_port=9222, timeout=8.0):
             pass
 
 
+def browser_answers(host, cdp_port=9222, timeout=5.0):
+    """Is there a live browser behind the debugging port, or just a socket?
+
+    When wal-e restarts, the outgoing process keeps tcp/9222 until it exits
+    and the incoming one logs "Cannot start http server for devtools" - so the
+    port is open, the browser that owns it is dying, and the live browser has
+    no debugging port at all. A TCP connect cannot tell those apart; asking
+    for /json/version can.
+    """
+    import json as _json
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("http://%s:%d/json/version" % (host, cdp_port),
+                                    timeout=timeout) as f:
+            got = _json.loads(f.read().decode("utf-8", "replace"))
+        return got.get("Browser") or "a browser that would not name itself"
+    except Exception:
+        return None
+
+
 def has_page(host, cdp_port=9222, timeout=5.0):
     """Does the hub's browser have any page open?
 
