@@ -196,10 +196,22 @@ class Capture:
 
 
 def kick_app(host):
-    """Restart the unit's app, so whatever goes wrong goes wrong while we watch."""
-    for method in ("restartWale", "startWale"):
-        try:
-            with dapi.Dapi(host, timeout=15.0) as d:
-                d.call("appManager", method)
-        except Exception as e:
-            log.debug("appManager.%s: %s" % (method, e))
+    """Restart the unit's app, so whatever goes wrong goes wrong while we watch.
+
+    One restart, not two. Measured on a healthy unit: a second restart on the
+    heels of the first finds the outgoing browser still holding tcp/9222 and
+    logs `bind() returned an error ... Address already in use` then `Cannot
+    start http server for devtools` - so the browser that comes up has no
+    debugging port at all, which is the one thing this tool cannot do without.
+
+    And nothing is restarted if the browser already has a page: there is
+    nothing to learn from breaking a working one.
+    """
+    if control.has_page(host):
+        log.debug("the browser already has a page; not restarting it")
+        return
+    try:
+        with dapi.Dapi(host, timeout=15.0) as d:
+            d.call("appManager", "restartWale")
+    except Exception as e:
+        log.debug("appManager.restartWale: %s" % e)

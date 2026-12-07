@@ -416,7 +416,20 @@ def _watch(r, host, seconds):
                 r.quiet(line)
 
 
-def _hub_log(r, capture):
+def _scrub(text, secrets):
+    """Nothing the operator holds goes into a file meant to be sent on.
+
+    The unit does not log its own CLI password or power user key - checked
+    against a real one - and it masks its proxy password itself. This is so
+    that stays true whatever a firmware decides to print.
+    """
+    for secret in secrets:
+        if secret and len(str(secret)) >= 4:
+            text = text.replace(str(secret), "****")
+    return text
+
+
+def _hub_log(r, capture, secrets=()):
     """Everything the unit said about itself while this was running."""
     r.head("the unit's own log, while this was running")
     lines = capture.lines if capture else []
@@ -432,7 +445,7 @@ def _hub_log(r, capture):
     r.say("lines", len(lines))
     r.quiet("")
     for at, peer, text in lines:
-        r.quiet("%7.1fs %s" % (at, text))
+        r.quiet("%7.1fs %s" % (at, _scrub(text, secrets)))
 
 
 def run(host, passwords, watch=WATCH_DEFAULT, dest=None, hub_log=False):
@@ -471,7 +484,7 @@ def run(host, passwords, watch=WATCH_DEFAULT, dest=None, hub_log=False):
             step(_watch, host, watch)
         if capture is not None:
             capture.listener and time.sleep(2.0)
-        step(_hub_log, capture)
+        step(_hub_log, capture, passwords)
     finally:
         if capture is not None:
             capture.__exit__(None, None, None)

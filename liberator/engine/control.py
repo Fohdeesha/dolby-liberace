@@ -745,6 +745,14 @@ class Control:
             is the state found on a unit where the payload never ran. `wake`
             is what happens when somebody walks into the room.
         """
+        if has_page(host, cdp_port):
+            # Nothing to do. Waking and restarting a unit that is already
+            # drawing is a method call on somebody's appliance for no reason -
+            # the hub logs it as WAKE SYSTEM - and a restart it does not need
+            # can cost it its debugging port.
+            util.debug("the browser already has a page, so nothing needs "
+                       "starting")
+            return True
         if spawn_renderer(host, cdp_port):
             return True
         # The browser's own websocket, before anything that depends on the
