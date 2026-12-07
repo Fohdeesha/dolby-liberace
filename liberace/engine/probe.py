@@ -95,7 +95,12 @@ def _fits(text):
 class Round:
     """What one way in did, in the three terms that cannot be confused."""
 
-    def __init__(self, name, why, sent):
+    def __init__(self, name, why, sent, can_exec=False):
+        # Whether this way could execute anything at all. `plain` and `subpath`
+        # cannot, by design - they are there to show what the unit does without
+        # a hook - so "nothing executed" is the expected result for them and
+        # never evidence that the unlock is impossible.
+        self.can_exec = can_exec
         self.name = name
         self.why = why
         self.sent = sent
@@ -105,11 +110,20 @@ class Round:
         self.tells = {}
         self.skipped = None
         self.set_ok = False
+        self.drew_ok = False
 
     @property
     def tested(self):
-        """Did this round actually happen? A round that did not proves nothing."""
-        return self.set_ok and not self.skipped
+        """Did this round actually happen? A round that did not proves nothing.
+
+        Both halves have to have worked: the switches have to reach the hub,
+        and the hub has to have been given a page to draw. Measured on
+        K0005169, whose `core_services` was down for two of the five rounds -
+        the app URL was never set, nothing was ever fetched, and the round
+        reported "nothing happened", which reads as a finding about the unit
+        and is not one.
+        """
+        return self.set_ok and self.drew_ok and not self.skipped
 
     @property
     def verdict(self):
@@ -117,6 +131,9 @@ class Round:
             return self.skipped
         if not self.set_ok:
             return "NOT TESTED - the hub never took the switches"
+        if not self.drew_ok:
+            return ("NOT TESTED - the unit's control channel was down, so it "
+                    "was never given a page to draw")
         if self.ran_script:
             return "THE WAY IN - the switch file executed"
         if self.rendered:
@@ -152,7 +169,9 @@ def run(host, passwords, seconds=75, out=None, only=None):
                     if wanted and name not in wanted:
                         continue
                     sent = switches(way, control.FLAG_PATH) % {"url": script}
-                    r = Round(name, why, sent)
+                    r = Round(name, why, sent,
+                              can_exec=any("prefix" in w or "launcher" in w
+                                           for w in way))
                     rounds.append(r)
                     if not _fits(sent):
                         r.skipped = ("too long for this hub (%d of %d characters)"
@@ -207,7 +226,10 @@ def _one(host, ctl, passwords, r, url, lines, seconds):
         # best result as "not tested".
         log.warn("the hub would not confirm the switches, so this round is "
                  "not evidence about the unit either way")
-    _draw(host, url)
+    r.drew_ok = _draw(host, url)
+    if not r.drew_ok:
+        log.warn("this unit was never given a page to draw, so this round is "
+                 "not evidence about it either way")
     waited = 0
     while waited < seconds:
         time.sleep(5)
@@ -227,19 +249,34 @@ def _one(host, ctl, passwords, r, url, lines, seconds):
         log.info("    %-18s %d" % (label, n))
 
 
-def _draw(host, url):
-    """Point the app at the page we are lending, and restart the browser once."""
-    try:
-        chan = dapi.Session(host, timeout=25.0)
-    except Exception as e:
-        log.debug("no control channel to point the app with: %s" % e)
-        return
+def _draw(host, url, tries=4, gap=15.0):
+    """Point the app at the page we are lending. True once it has taken it.
+
+    Retried: on the unit this was written for, `core_services` goes away and
+    comes back during a run, and a single refusal there silently turned two
+    rounds into no test at all.
+    """
+    chan = None
+    for n in range(tries):
+        try:
+            chan = dapi.Session(host, timeout=25.0)
+            break
+        except Exception as e:
+            log.debug("no control channel to point the app with (%d of %d): %s"
+                      % (n + 1, tries, e))
+            if n + 1 < tries:
+                time.sleep(gap)
+    if chan is None:
+        return False
+    ok = False
     try:
         for name, value in (("Device.SetupCompleted", True),
                             ("Dvms.HubApp.Url", url),
                             ("Dvms.HubApp.OobUrl", url)):
             try:
                 chan.set_value(name, value)
+                if name == "Dvms.HubApp.Url":
+                    ok = True       # the one that decides what is drawn
             except Exception as e:
                 log.debug("%s: %s" % (name, e))
         # One restart, never a start as well: on WAE 67 they are not the same
@@ -249,6 +286,7 @@ def _draw(host, url):
             chan.call("appManager", "restartWale")
         except Exception as e:
             log.debug("appManager.restartWale: %s" % e)
+        return ok
     finally:
         chan.close()
 
@@ -300,16 +338,36 @@ def _report(rounds, host, out):
                % ", ".join(r.name for r in winners))
     else:
         drew = [r for r in rounds if r.rendered]
-        if not any(r.tested for r in rounds if r.name == "plain"):
-            log.warn("the baseline round did not run, so there is nothing to "
-                     "compare the rest against")
+        hooks = [r for r in rounds if r.can_exec and r.tested]
+        if drew and not hooks:
+            log.ok("this unit's browser renders (%s). No way of executing "
+                   "anything was tried in this run, so nothing here says "
+                   "whether the unlock can get root on it."
+                   % ", ".join(r.name for r in drew))
+            return
         if drew:
-            log.warn("this unit's browser renders (%s) but no way of executing "
-                     "anything worked. The unlock cannot get root on this "
-                     "firmware yet." % ", ".join(r.name for r in drew))
-        else:
-            log.warn("this unit's browser never rendered anything, with or "
-                     "without our switches - which is upstream of this tool")
+            log.warn("this unit's browser renders (%s) but none of the %d ways "
+                     "of executing anything that were tried worked. The unlock "
+                     "cannot get root on this firmware yet."
+                     % (", ".join(r.name for r in drew), len(hooks)))
+            return
+        # "it never rendered anything" is a statement about the unit, and it
+        # can only be made if the round that sends no switches of ours was
+        # really tried. Without that there is nothing to blame our switches
+        # against, and saying it anyway sends somebody after a fault that may
+        # not exist - which is what this run did before.
+        baseline = [r for r in rounds if r.name == "plain"]
+        if not any(r.tested for r in baseline):
+            log.warn("nothing rendered in any round that ran, but the baseline "
+                     "round - the one that sends no switches of ours - was "
+                     "never actually tried, so this does not say whether the "
+                     "unit renders on its own.")
+            log.info("run `probe --only plain` when its control channel is up. "
+                     "That one answer decides whether our switches are the "
+                     "problem or the browser is.")
+            return
+        log.warn("this unit's browser never rendered anything, not even with "
+                 "no switches of ours at all - which is upstream of this tool")
     if out:
         with open(out, "w", encoding="utf-8", newline="\n") as f:
             f.write("probe of %s\n\n" % host)
