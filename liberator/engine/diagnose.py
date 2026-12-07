@@ -43,13 +43,14 @@ CLI_PROBES = [
                                                "session is really answering"),
     ("show", "what can be read"),
     ("auth", "the authentication commands"),
-    ("cli-config", "the CLI's own configuration menu"),
-    ("help devtools", "the devtools subcommands spelled out, since "
-                      "'Incomplete command' is not an answer"),
-    ("help system", "the system subcommands spelled out"),
-    ("help show", "what this firmware will show"),
-    ("help upload", "what the upload command wants"),
+    ("devtools ?", "the devtools subcommands, if this CLI takes ? for help"),
+    ("system ?", "the system subcommands the same way"),
+    ("show ?", "what this firmware will show"),
     ("pwm", "which menu the session is in"),
+    # Last on purpose: it opens the cli-config submenu, and anything after it
+    # would be answered by that menu instead. The loop steps back out, but
+    # there is no reason to lean on that.
+    ("cli-config", "the CLI's own configuration menu"),
 ]
 
 # URLs the hub loads by itself. If one of these can be pointed at us, it tests
@@ -486,6 +487,15 @@ def _shell(r, host, passwords):
                 # the file and makes it tiring to read
                 for line in (out or "<no output>").replace("\r", "").splitlines():
                     r.quiet("    " + line)
+                # A probe that opens a submenu leaves the session inside it,
+                # and every probe after it would be answered by the wrong
+                # shell - which is exactly what happened on 2026-12-07.
+                if sess.prompt != cli.PROMPT:
+                    try:
+                        sess.raw("exit", settle=2.0)
+                        r.quiet("    (stepped back out of %s)" % sess.prompt)
+                    except Exception as e:
+                        log.debug("could not leave %r: %s" % (sess.prompt, e))
     except Exception as e:
         r.say("the session failed", "%s: %s" % (e.__class__.__name__, e))
 

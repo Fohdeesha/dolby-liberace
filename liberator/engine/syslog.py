@@ -116,6 +116,9 @@ class Capture:
         self.was = {}
         self.target = None
         self.chan = None
+        self._armed = False
+        self._stop = False
+        self._thread = None
 
     @staticmethod
     def _to_log(text):
@@ -135,27 +138,23 @@ class Capture:
             log.debug("%s = %r: %s" % (name, value, e))
             return False
 
-    def __enter__(self):
-        try:
-            self.listener = _bind(self.port, on_line=self.on_line)
-        except OSError as e:
-            log.warn("could not listen for the unit's log: %s" % e)
-            return self
-        self.target = "%s:%d" % (control.local_ip(self.host), self.listener.port)
+    def _arm(self):
+        """Tell the unit where to send its log. True once it has taken it."""
         try:
             self.chan = dapi.Session(self.host, timeout=25.0)
+            was = {}
             for name in (ADDRESS, ENABLE) + NOISY:
                 if self.chan.real_name(name) is not None:
-                    self.was[name] = self.chan.value(name)
+                    was[name] = self.chan.value(name)
         except Exception as e:
-            log.warn("could not read the unit's logging settings: %s" % e)
-        if ADDRESS not in self.was:
+            log.debug("the unit's logging settings are not readable yet: %s" % e)
+            return False
+        if ADDRESS not in was:
             log.warn("this firmware does not publish %s, so its log cannot be "
                      "pointed here" % ADDRESS)
-            self.listener.close()
-            self.listener = None
-            return self
-        self.listener.start()
+            self._stop = True
+            return False
+        self.was = was
         for name in NOISY:
             if name not in self.was:
                 continue
@@ -165,17 +164,53 @@ class Capture:
                               % (name, level, self.was[name]))
                     break
         if not self._put(ADDRESS, self.target):
-            log.warn("the unit would not take %s as its log address" % self.target)
-            self.close()
-            return self
+            log.debug("the unit would not take %s as its log address yet"
+                      % self.target)
+            return False
         self._put(ENABLE, True)
+        self._armed = True
         if self.loud:
             log.ok("the unit's own log is coming to %s and goes into this run's "
                    "log; UDP %d has to be open here, the same way tcp/8399 is"
                    % (self.target, self.listener.port))
+        return True
+
+    def _keep_trying(self):
+        """core_services comes up late; ask again until it is there.
+
+        Measured on a unit 15 minutes after a factory reset: tcp/22 and the
+        CLI answering, tcp/12345 still refusing. Asking once, at the start of
+        a run, is asking at the worst possible moment.
+        """
+        said = False
+        while not self._stop and not self._armed:
+            if self._arm():
+                return
+            if not said and self.loud:
+                said = True
+                log.info("the unit's control channel is not up yet, so its log "
+                         "cannot be redirected - still trying, and the log "
+                         "will start as soon as it answers")
+            for _ in range(20):
+                if self._stop:
+                    return
+                time.sleep(1.0)
+
+    def __enter__(self):
+        try:
+            self.listener = _bind(self.port, on_line=self.on_line)
+        except OSError as e:
+            log.warn("could not listen for the unit's log: %s" % e)
+            return self
+        self.target = "%s:%d" % (control.local_ip(self.host), self.listener.port)
+        self.listener.start()
+        if not self._arm():
+            self._thread = threading.Thread(target=self._keep_trying, daemon=True)
+            self._thread.start()
         return self
 
     def close(self):
+        self._stop = True
         if self.listener is not None:
             self.listener.close()
             self.listener = None
@@ -188,9 +223,14 @@ class Capture:
 
     def __exit__(self, *exc):
         got = len(self.lines)
+        armed = self._armed
         self.close()
         if self.loud:
-            if got:
+            if not armed:
+                log.warn("the unit's control channel never came up, so its log "
+                         "was never redirected here and none of it is in this "
+                         "file")
+            elif got:
                 log.ok("the unit sent %d lines of its own log, all of them in "
                        "this run's log" % got)
             elif self.target:

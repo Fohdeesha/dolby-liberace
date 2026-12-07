@@ -114,6 +114,23 @@ def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY):
     ])
 
 
+# What the flag file must contain for the payload to be in it. These are the
+# two halves of the trick - the shell injection and the switch that makes CEF
+# run the file through /bin/sh - so neither can be absent from a live payload,
+# and a check against them cannot rot the way a check against a path did.
+PAYLOAD_MARKS = (SCRIPT_PATH, "--renderer-cmd-prefix=")
+
+
+def looks_like_payload(text):
+    """Is this flag-file content one of ours?
+
+    Used both ways round: to confirm a payload was stored, and to confirm one
+    was removed. Testing for something the payload no longer contains made the
+    first fail on every stock unit and the second pass on every unit.
+    """
+    return bool(text) and all(m in text for m in PAYLOAD_MARKS)
+
+
 def plain_switches(cdp_port=9222):
     """What to leave behind instead of the payload. Empty string means none."""
     return "--remote-debugging-port=%d" % cdp_port if cdp_port else ""

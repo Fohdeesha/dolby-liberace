@@ -309,6 +309,11 @@ class Job:
     # readable over the control channel for nothing, which beats guessing.
     READY_UPTIME = 120
 
+    # How long a control channel that is actively refusing gets before the
+    # run stops waiting for it. Long enough to cover core_services coming up
+    # after a reboot of our own, short enough not to cost a run five minutes.
+    REFUSED_GRACE = 45
+
     def _wait_until_ready(self, limit=300):
         """Wait until the unit has been up long enough to serve a shell.
 
@@ -318,13 +323,29 @@ class Job:
         """
         start = time.time()
         said = False
+        refused = 0
         while time.time() - start < limit:
             up = None
             try:
                 with dapi.Dapi(self.host, timeout=6.0) as d:
                     up = int(d.value("Device.SystemResource.SystemUptime"))
-            except Exception:
+            except Exception as e:
                 up = None
+                # "refused" is the host saying it is up and this service is
+                # not running - a different thing from a unit that has not
+                # finished booting, which does not answer at all.
+                if "refused" in str(e).lower() or "10061" in str(e):
+                    refused += 1
+                else:
+                    refused = 0
+            if (refused >= 3 and time.time() - start >= self.REFUSED_GRACE
+                    and identify.tcp_open(self.host, 22, 2.0)):
+                log.info("the control channel is refusing rather than timing "
+                         "out, and tcp/22 is open - so this unit is up and "
+                         "core_services is simply not serving it. Going "
+                         "straight to the shell instead of waiting %ds."
+                         % limit)
+                return False
             if up is not None and up >= self.READY_UPTIME:
                 log.info("the hub has been up %ds, which is long enough to take a "
                          "shell session" % up)
@@ -745,8 +766,13 @@ class Job:
             self.fail("the payload has a quote in it and cannot be written this way")
         ctl.sh("printf '%%s' '%s' > %s" % (pay, control.FLAG_PATH), check=False)
         back = ctl.sh("cat %s 2>/dev/null" % control.FLAG_PATH, check=False).strip()
-        if control.AGENT_PATH not in back:
-            self.fail("the payload did not stay in %s" % control.FLAG_PATH)
+        if back != pay.strip():
+            if control.looks_like_payload(back):
+                log.warn("the flag file holds a payload but not the one just "
+                         "written (%d characters back, %d written)"
+                         % (len(back), len(pay)))
+            self.fail("the payload did not stay in %s: %d characters went in "
+                      "and %d came back" % (control.FLAG_PATH, len(pay), len(back)))
         self.st.set(payload_set=True)
         log.ok("payload put back so the agent returns after the reboot")
         return True
@@ -1328,7 +1354,7 @@ class Job:
         elif existed:
             ctl.sh("rm -f %s" % flag)
         left = ctl.sh("cat %s 2>/dev/null" % flag, check=False).strip()
-        if control.AGENT_PATH in left:
+        if control.looks_like_payload(left):
             log.warn("the payload is still in %s" % flag)
             return False
         log.ok("payload removed from %s" % flag if existed else "no payload file to remove")

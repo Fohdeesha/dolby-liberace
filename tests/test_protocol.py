@@ -108,6 +108,19 @@ def main(dumps):
     # script and exit. It went unnoticed for five releases because the only
     # check for it is a read-back that was failing on the affected unit.
     print("\nthe length the hub silently enforces")
+    # The flag file is checked twice in a run - to confirm the payload was
+    # stored, and that it was removed - and both checks used to look for a
+    # path the payload stopped containing in 0.1.15. One then failed on every
+    # stock unit; the other would have called an armed unit clean.
+    check("a payload is recognised as one", control.looks_like_payload(pay), True)
+    check("an empty flag file is not", control.looks_like_payload(""), False)
+    check("nor is what the tool leaves behind instead",
+          control.looks_like_payload(control.plain_switches()), False)
+    check("nor half of one",
+          control.looks_like_payload(pay[:len(pay) // 2]), False)
+    check("the check does not depend on the agent's path",
+          control.AGENT_PATH in pay, False)
+
     check("the limit is below what the hub keeps", control.SWITCH_LIMIT < 256, True)
     print("  payload is %d characters, limit %d" % (len(pay), control.SWITCH_LIMIT))
     check("the payload is inside it", len(pay) <= control.SWITCH_LIMIT, True)

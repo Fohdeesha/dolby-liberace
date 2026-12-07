@@ -42,7 +42,9 @@ def resolve_host(a):
     log.step("no address given, looking for a hub")
     hubs = discover.scan()
     if not hubs:
-        log.die("no hub found on this subnet; give an address")
+        log.warn("no hub found on this subnet")
+        _nothing_found()
+        log.die("give an address once you have one")
     if len(hubs) > 1:
         for h in hubs:
             log.info(identify.describe(h))
@@ -50,10 +52,31 @@ def resolve_host(a):
     return hubs[0]["host"]
 
 
+def _nothing_found():
+    """Why a sweep finds nothing, which is almost never "there is no hub"."""
+    log.info("a unit bought second hand keeps the address its last owner gave "
+             "it, so it can be plugged in, powered up and answering - on "
+             "somebody else's subnet. It will not show up in a sweep of yours.")
+    log.info("the unit's MAC starts 00:d0:46. If your switch has learned it, "
+             "the unit is alive and the address is the only thing missing:")
+    log.info("  show mac-address ethernet <port>      is it there at all")
+    log.info("  show lldp neighbors detail ports <port>   these hubs speak "
+             "LLDP-MED, whose management address TLV is the address itself")
+    log.info("  show arp ethernet <port>              what it has ARPed for")
+    log.info("your DHCP server's leases are worth a look too, though a unit "
+             "with a static address will not have one.")
+    log.info("with the address, every command here takes it: "
+             "`dolby-liberator diagnose <address>`")
+    log.info("failing all that, hold R while powering it on. That factory "
+             "resets it, which puts it back on DHCP and the CLI password back "
+             "to 1739.")
+
+
 def cmd_scan(a):
     hubs = discover.scan(subnet=a.subnet, all_interfaces=a.all_interfaces)
     if not hubs:
-        log.warn("no hubs found")
+        log.warn("no hubs found on this subnet")
+        _nothing_found()
         return 1
     log.ok("%d hub%s" % (len(hubs), "" if len(hubs) == 1 else "s"))
     return 0
