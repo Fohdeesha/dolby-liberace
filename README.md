@@ -1,58 +1,51 @@
 # Dolby Liberator
 
-Unlocks a Dolby Voice Hub over the network so you can boot whatever you like on
-it. Nothing to open up, no display, no keyboard. Works on units that turn up
-with BIOS Lock on, which is all of them.
+Unlocks a Dolby Voice Hub over the network so you can run whatever you like on
+it. No longer required to open it up and chip clip flash the bios. Just plug in the network port to the same local network as the desktop you run this tool from, and apply power, that's it. No keyboard/monitor/etc needed
 
 ## Run it
 
-**Double-click it and press Unlock.** The only option is whether to write a
+**Just double-click it and press Unlock.** The only option is whether to write a
 debug log.
 
-From a terminal instead:
+Also works from a terminal if you have no desktop:
 
     dolby-liberator.exe --yes                        find a unit and unlock it
-    dolby-liberator.exe unlock 192.168.1.220 --yes   name it yourself
     dolby-liberator.exe --yes --debug                same, plus a log worth sending
+    dolby-liberator.exe unlock 192.168.1.220 --yes   name it yourself if you don't want a scan
 
-On Linux it's `chmod +x dolby-liberator-*-linux-x86_64` and then the same
-commands. No root needed on your end.
+On Linux, `chmod +x dolby-liberator-*-linux-x86_64` and then the same
+commands. No root needed  
 
-**Open inbound tcp/8399 on your machine first** - the unit calls back on it, and
-a closed port is the one thing that actually goes wrong:
+Process should take a little less than 10 minutes. Next to the exe/binary you ran, you'll get a backup of your stock bios and a log of the run
+
+**!!! Inbound tcp/8399 on your machine must be open** - the dolby box calls back on it. If you have windows firewall enabled or any fw on linux:
 
     Windows, admin  New-NetFirewallRule -DisplayName dolby-liberator -Direction Inbound -Protocol TCP -LocalPort 8399 -Action Allow
     Linux           sudo ufw allow 8399/tcp
 
-About ten minutes, most of it reading the 16 MB chip back to check every byte.
-Press it again on a unit that's already done and it writes nothing.
 
 ## What it does
 
-- clears the setup password
+- clears the BIOS password
 - Secure Boot off, BIOS Lock off
-- rebuilds two firmware modules so neither comes back when the coin cell dies
-- CPU microcode 0xC2 (2017) to 0xF0 (2021)
-- one-shot USB-first boot, so the next boot is your installer
+- rebuilds two BIOS modules so neither comes back if the CMOS battery dies
+- Updates CPU microcode 0xC2 (2017) to 0xF0 (2021)
+- Sets a one-shot USB-first boot preference, so the next boot is your desired USB drive (OS installer etc)
 
 It saves the unit's own 16 MB BIOS beside the program before writing anything
 and reads every byte back off the chip afterwards. It never touches the ME, the
-flash descriptor, the GbE region, the eMMC or the TPM. If it doesn't know the
-unit's CLI password it sets one itself over the hub's control channel, which
-asks for no credentials, and tells you - the old one can't be read back. Use
-`--password` if you know it.
+flash descriptor, the GbE region, the eMMC or the TPM
 
 ## Where things land
 
-Beside the program, because that's where people look:
+Beside the program:
 
     dolby-liberator-backups/K0002213-original.bin   the unit's own flash, never overwritten
     dolby-liberator-20261206-0917.log               only if you asked for one
 
 That backup is the first read ever taken off the unit and it's what `restore`
-writes back. **The log has the unit's CLI password and power user key in it** -
-on purpose, so it's worth sending to someone. Read it before you do. `where`
-prints every folder it uses.
+writes back
 
 ## The other commands
 
