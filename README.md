@@ -1,18 +1,18 @@
 # Dolby Liberator
 
 Unlocks a Dolby Voice Hub over the network so you can run whatever you like on
-it. No longer required to open it up and chip clip flash the bios. Just plug in the network port to the same local network as the desktop you run this tool from, and apply power, that's it. No keyboard/monitor/etc needed
+it. No more disassembly and BIOS SPI flashing required
 
-## Run it
+## Using it
+A couple prereqs:
+ - the Dolby box needs its network port (*not* the one with the round symbol, that's for the conf phone) plugged into the same local network as the machine you run this tool from
+ - the machine you run this from has inbound port 8399 (tcp) open. That might mean opening it in windows firewall, or ufw/iptables/etc in *nix
+ - If the tool fails, the hub probably needs factory reset first. Just spam the r key on a keyboard while it powers up, should land in a "factory reset" menu
 
-**Just double-click it and press Unlock.** The only option is whether to write a
-debug log.
-
-Also works from a terminal if you have no desktop:
-
-    dolby-liberator.exe --yes                        find a unit and unlock it
-    dolby-liberator.exe --yes --debug                same, plus a log worth sending
-    dolby-liberator.exe unlock 192.168.1.220 --yes   name it yourself if you don't want a scan
+**Then just double click the tool's exe or *nix binary on a desktop environment, and hit unlock in the GUI! Works from the CLI as well if you have no desktop environment:
+```
+dolby-liberator.exe --yes                        find a unit and unlock it
+```
 
 On Linux, `chmod +x dolby-liberator-*-linux-x86_64` and then the same
 commands. No root needed  
@@ -31,30 +31,20 @@ Process should take a little less than 10 minutes. Next to the exe/binary you ra
 
 - clears the BIOS password
 - Secure Boot off, BIOS Lock off
-- rebuilds two BIOS modules so neither comes back if the CMOS battery dies
+- rebuilds two BIOS modules so neither comes back if the CMOS battery dies or BIOS is reset
 - Updates CPU microcode 0xC2 (2017) to 0xF0 (2021)
 - Sets a one-shot USB-first boot preference, so the next boot is your desired USB drive (OS installer etc)
 
 It saves the unit's own 16 MB BIOS beside the program before writing anything
-and reads every byte back off the chip afterwards. It never touches the ME, the
+and reads every byte back off the chip afterwards to verify the run. It never touches the ME, the
 flash descriptor, the GbE region, the eMMC or the TPM
-
-## Where things land
-
-Beside the program:
-
-    dolby-liberator-backups/K0002213-original.bin   the unit's own flash, never overwritten
-    dolby-liberator-20261206-0917.log               only if you asked for one
-
-That backup is the first read ever taken off the unit and it's what `restore`
-writes back
 
 ## If it fails
 
-run it with the debug flag, and then again with the diagnose flag, then open an issue and attach the resulting debug log and diagnose log files:
+It probably just needs a factory reset first, see the start of this readme. If it still fails, run it with the debug flag, and then again with the diagnose flag, then open an issue and attach the resulting debug log and diagnose log files:
 ```
-dolby-liberator.exe --yes --debug
-dolby-liberator.exe diagnose
+dolby-liberator.exe --yes --debug --syslog
+dolby-liberator.exe diagnose --syslog
 ```
 
 ## The other commands
@@ -76,11 +66,6 @@ These should typically never be needed:
 
 Leave the address off any of them and it sweeps the subnet
 
-Add `--syslog` to `unlock` or `diagnose` and the unit streams its own log into
-the file for the length of the run - the fastest way to see what it thinks is
-wrong. That needs inbound UDP 5514 too, and the logging settings go back
-afterwards
-
 ## Building
 
     build\build-windows.ps1
@@ -90,7 +75,7 @@ PyInstaller, one file each, output in `C:\work` or `/tmp`. Both platforms do
 exactly the same thing and produce byte-identical firmware, which the tests
 check. LongSoft ship no Linux UEFIReplace, so `build/build-uefitool-linux.sh`
 builds one from their `old_engine` source - already in the tree, only needed if
-you want to check it yourself.
+you want to check it yourself
 
 ## Tests
 
@@ -102,4 +87,4 @@ Ten suites, no hardware or network. One that needs a unit:
 
 It restores, unlocks, checks it really is unlocked, and repeats. Set
 `LIBERATOR_EXE` to point it at the built binary instead of the source - the only
-way to know the thing people download works.
+way to know the thing people download works
