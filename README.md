@@ -128,3 +128,6 @@ Ten suites, no hardware or network. One that needs a unit:
 It restores, unlocks, checks it really is unlocked, and repeats. Set
 `LIBERACE_EXE` to point it at the built binary instead of the source - the only
 way to know the thing people download works
+
+clanked up by J.Sands / Fohdeesha
+thank u Liberace for ur service
