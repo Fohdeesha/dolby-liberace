@@ -30,8 +30,14 @@ PORT = 9222
 # answers the question fastest.
 DEFAULT = (
     # First, because it names the switch file's path outright and so answers
-    # in one read what a search of the filesystem takes minutes to.
+    # in one read what a search of the filesystem takes minutes to. Note it
+    # only tests the file for existence - to decide whether X starts with a
+    # cursor - and the Qt launcher reads the contents; the path is what is
+    # wanted here either way.
     "/etc/init.d/vh-gui",
+    # The script that actually starts the browser, and the one most likely to
+    # differ between firmware generations.
+    "/usr/bin/vh-x-session",
     control.FLAG_PATH.rsplit("/", 1)[0] + "/",   # does the switch file exist?
     "/usr/dolby/data/",
     "/proc/version",
@@ -294,12 +300,17 @@ def run(host, passwords, paths=None, cmdline=True, find=True):
                     continue
                 got[p] = text
                 log.step(p)
-                for line in (text or "(nothing)").splitlines()[:40]:
+                lines = (text or "(nothing)").splitlines()
+                # Scripts are the point of this; a listing rarely is.
+                cap = 200 if p.endswith(("-session", "vh-gui", ".sh")) else 40
+                for line in lines[:cap]:
                     log.info("    %s" % line[:200])
+                if len(lines) > cap:
+                    log.info("    ... %d more lines" % (len(lines) - cap))
             named = switch_file_from_script(got.get("/etc/init.d/vh-gui") or "")
             if named:
                 got["switch_file"] = named
-                log.ok("this unit's launcher reads its switch file from %s" % named)
+                log.ok("this unit's switch file is %s" % named)
                 if named != control.FLAG_PATH:
                     log.warn("that is NOT where this tool puts it (%s), which is "
                              "why nothing it writes there is ever read"
