@@ -51,6 +51,8 @@ writes back
 
 ## The other commands
 
+These should typically never be needed:
+
 | | |
 |---|---|
 | `scan` | find units on this subnet |
@@ -64,26 +66,15 @@ writes back
 | `diagnose` | everything about a unit in one file to send on. Writes nothing |
 | `where` | the folders it uses |
 
-Leave the address off any of them and it sweeps the subnet. Worth knowing on
-`unlock`: `--no-microcode`, `--no-boot-order`, `--no-reboot`, `--mode nvram`,
-and `--no-write` to work the patch out and stop. The window does several units
-at once, one copy at a time per unit.
+Leave the address off any of them and it sweeps the subnet
 
 ## If it goes wrong
 
-- **Nothing happens after the payload line** - the firewall above. The tool says
-  so after 25 seconds and keeps waiting, so open the port and let it carry on.
-  Nothing's been written to the unit yet.
-- **The shell being awkward** - normal. The hub has a handful of shell slots and
-  holds each for three minutes; the tool retries, reboots the unit over its
-  control channel and starts again. Still nothing written.
-- **"N of M byte changes did not take"** - nothing's corrupted. Run it again and
-  it carries on from where it stopped.
-- **Properly stuck** - `dolby-liberator reboot <address>` needs no credentials
-  and no shell. Failing that, hold R at power-on to factory reset it, which puts
-  the CLI password back to 1739.
-- **Anything else** - `dolby-liberator diagnose <address>` writes one file with
-  everything worth knowing and changes nothing on the unit. Send that.
+run it with the debug flag, and then again with the diagnose flag, then open an issue or otherwise send me the resulting dbug log and diagnose log files:
+```
+dolby-liberator.exe --yes --debug
+dolby-liberator.exe diagnose
+```
 
 ## Building
 
