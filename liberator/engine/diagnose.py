@@ -44,6 +44,12 @@ CLI_PROBES = [
     ("show", "what can be read"),
     ("auth", "the authentication commands"),
     ("cli-config", "the CLI's own configuration menu"),
+    ("help devtools", "the devtools subcommands spelled out, since "
+                      "'Incomplete command' is not an answer"),
+    ("help system", "the system subcommands spelled out"),
+    ("help show", "what this firmware will show"),
+    ("help upload", "what the upload command wants"),
+    ("pwm", "which menu the session is in"),
 ]
 
 # URLs the hub loads by itself. If one of these can be pointed at us, it tests
@@ -181,10 +187,7 @@ def _channel(r, host):
             except Exception as e:
                 r.say("info()", "failed: %s" % e)
 
-            r.quiet("")
-            r.quiet("--- every object name ---")
-            for name in sorted(objs):
-                r.quiet("  " + name)
+            _every_parameter(r, objs)
 
             r.quiet("")
             r.quiet("--- methods, per object ---")
@@ -197,6 +200,139 @@ def _channel(r, host):
     except Exception as e:
         r.say("reading it failed", "%s: %s" % (e.__class__.__name__, e))
         return None
+
+
+def _every_parameter(r, objs):
+    """Every setting and what it is set to, straight out of the object model.
+
+    This costs nothing: the hub sends all of it on every connection, and the
+    tool was printing the names and dropping the values. It is the difference
+    between "here are the parameters this firmware has" and "here is how this
+    unit is configured", which is the question somebody debugging it is
+    actually asking.
+    """
+    rows = []
+    for name in sorted(objs):
+        props = {}
+        for p in objs[name].get("properties") or []:
+            if isinstance(p, list) and len(p) >= 4:
+                props[p[1]] = p[3]
+        real = props.get("name")
+        if not real:
+            continue          # an object, not a setting
+        value = props.get("value")
+        if props.get("secure"):
+            value = "(secure, not shown)" if value else ""
+        flags = []
+        if props.get("provisioned"):
+            flags.append("provisioned")
+        if props.get("changeable") is False:
+            flags.append("read-only")
+        if props.get("rebootOnChange"):
+            flags.append("needs a reboot")
+        rows.append((real, value, flags))
+
+    r.say("settings published", len(rows))
+    r.quiet("")
+    r.quiet("--- every setting and its value ---")
+    for real, value, flags in rows:
+        shown = "" if value is None else str(value)
+        if len(shown) > 300:
+            shown = shown[:300] + "... (%d chars)" % len(str(value))
+        r.quiet("  %-52s %s%s" % (real, shown,
+                                  ("   [%s]" % ", ".join(flags)) if flags else ""))
+
+    provisioned = [n for n, _, f in rows if "provisioned" in f]
+    if provisioned:
+        r.say("set by a provisioning server", ", ".join(provisioned[:12]))
+
+
+def _web(r, host):
+    """What the unit's own web servers say, with nothing offered to them."""
+    import re as _re
+    import ssl as _ssl
+    import urllib.request as _u
+
+    r.head("the unit's web servers")
+    r.say("", "read only - no credentials are sent")
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = _ssl.CERT_NONE
+    try:
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+    except Exception:
+        pass
+    for url in ("http://%s/" % host, "https://%s/" % host,
+                "https://%s:22333/" % host, "http://%s/cgi-bin/" % host):
+        try:
+            req = _u.Request(url, headers={"User-Agent": "dolby-liberator"})
+            with _u.urlopen(req, timeout=8, context=ctx) as f:
+                body = f.read(4000).decode("utf-8", "replace")
+                server = f.headers.get("Server") or ""
+                title = _re.search(r"<title[^>]*>([^<]{0,80})", body, _re.I)
+                r.say(url, "%s %s%s" % (f.status, server,
+                                        ("  title: " + title.group(1)) if title else ""))
+        except Exception as e:
+            msg = str(e)
+            m = _re.search(r"(\d{3})", msg)
+            r.say(url, ("HTTP %s" % m.group(1)) if "HTTP Error" in msg else msg[:90])
+
+
+def _aps(r, host, seconds=6.0):
+    """The APS bus, which answers anybody and starts talking first.
+
+    A second unauthenticated channel beside the WebChannel: connect and it
+    pushes configuration events. Framing is [4B rest length][4B type][4B
+    payload length][JSON], big-endian.
+    """
+    import json as _json
+    import socket as _s
+    import struct as _st
+
+    r.head("the APS bus (tcp/4000)")
+    r.say("", "read only - this only listens, it asks for nothing")
+    try:
+        sock = _s.create_connection((host, 4000), timeout=5)
+    except OSError as e:
+        r.say("open", "no (%s)" % e.__class__.__name__)
+        return
+    r.say("open", "YES - it answers with no credentials at all")
+    got = b""
+    sock.settimeout(seconds)
+    try:
+        end = time.time() + seconds
+        while time.time() < end and len(got) < 200000:
+            try:
+                chunk = sock.recv(65536)
+            except Exception:
+                break
+            if not chunk:
+                break
+            got += chunk
+    finally:
+        sock.close()
+    msgs, i = [], 0
+    while i + 12 <= len(got):
+        total, kind, n = _st.unpack(">III", got[i:i + 12])
+        if n > len(got) - i - 12:
+            break
+        msgs.append(got[i + 12:i + 12 + n])
+        i += 12 + n
+    r.say("bytes in %ds" % int(seconds), len(got))
+    r.say("messages", len(msgs))
+    if got and not msgs:
+        r.say("", "it sent bytes this tool could not frame, which is worth "
+                  "seeing: %s" % got[:60].hex(" "))
+    if not got:
+        r.say("", "it accepted the connection and said nothing. On the unit "
+                  "this was written against it pushes a configuration event "
+                  "within a second or two, so a silent bus is a difference "
+                  "worth knowing about.")
+    for m in msgs[:12]:
+        try:
+            r.quiet("  " + _json.dumps(_json.loads(m.decode("utf-8", "replace")))[:400])
+        except ValueError:
+            r.quiet("  " + m.decode("utf-8", "replace")[:300])
 
 
 def _cdp(r, host):
@@ -584,6 +720,8 @@ def run(host, passwords, watch=WATCH_DEFAULT, dest=None, hub_log=False):
         step(_ports, host)
         step(_identify, host)
         step(_channel, host)
+        step(_web, host)
+        step(_aps, host)
         pages = step(_cdp, host)
         seen = step(_awake, host) or {}
         step(_verdict, pages, seen)
