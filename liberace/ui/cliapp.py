@@ -486,7 +486,8 @@ def build_parser():
     s = sub.add_parser("probe",
                        help="try each way into a unit's browser and report which "
                             "one works. For firmware the unlock cannot get root "
-                            "on. Writes nothing to the flash")
+                            "on. Folds in the unit's own log by itself. Writes "
+                            "nothing to the flash")
     s.add_argument("host", nargs="?")
     s.add_argument("--seconds", type=int, default=75,
                    help="how long to watch each way in (default 75)")
@@ -495,6 +496,12 @@ def build_parser():
                                   "have a few in them"
                                   % ",".join(n for n, _w, _y in probe.WAYS))
     s.add_argument("--out", help="where to write the report")
+    # Taken and ignored: this command always streams the unit's log, and the
+    # obvious thing to type after reading about `--syslog` on `unlock` is this
+    # with `--syslog` on it, which used to be a usage error.
+    s.add_argument("--syslog", action="store_true",
+                   help="accepted and unnecessary - the unit's log is always "
+                        "folded into this one")
     s.add_argument("--debug", action="store_true")
     s.add_argument("--log", metavar="FILE")
     s.add_argument("--password", action="append", default=[])
