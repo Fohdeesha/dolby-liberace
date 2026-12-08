@@ -331,6 +331,41 @@ def reading_it_back():
           job.readback_verdict(pay, ""), "empty")
 
 
+def reading_the_hubs_log():
+    """The unit's own log, read back when a run gives up.
+
+    A run on K0005169 captured 44 "Attempting to run unsupported native
+    service" lines and 65 renderer terminations and still ended with the
+    generic "the hub never connected to this computer", plus advice to go and
+    look for its switch file. The answer was in the captured file the whole
+    time: that browser cannot start a renderer at all.
+    """
+    print("")
+    print("the unit's own log, read back")
+    lines = ["WALE - Rendering Process has terminated. Reason: Abnormal termination"] * 65
+    lines += ["ERROR:service_manager_context.cc(258)] Attempting to run "
+              "unsupported native service: /usr/bin/content_renderer.service"] * 44
+    told = dict((n, c) for n, c, _ in job.read_hub_log(lines))
+    check("counts the renderer deaths", told.get("Rendering Process has terminated"), 65)
+    check("counts the native service refusals", told.get("unsupported native service"), 44)
+    check("and says nothing about what it did not see",
+          "Address already in use" in told, False)
+    check("a quiet log says nothing at all", job.read_hub_log([]), [])
+
+    j = job.Job.__new__(job.Job)
+    j.host = "192.168.1.220"
+    j.opt = job.Options(no_cdp=True)
+    j.hint = None
+    j.last_payload = None
+    j.hub_lines = lines
+    said = j._why_no_agent(FakeCtl(fetches=0))
+    check("the verdict is the browser, not the payload",
+          "cannot start a renderer at all" in said, True)
+    check("and it is not blamed on the port or the switch file",
+          "firewall" in said.lower() or "flag" in said.lower(), False)
+    check("the hint stops the walk trying another shape for it", j.hint, "browser")
+
+
 def no_agent():
     print("\nwhy no agent turned up")
     j = job.Job.__new__(job.Job)
@@ -340,6 +375,7 @@ def no_agent():
     j.opt = job.Options(no_cdp=True)
     j.hint = None
     j.last_payload = None
+    j.hub_lines = []
 
     never = j._why_no_agent(FakeCtl(fetches=0))
     check("never connected: says nothing of ours ran",
@@ -416,6 +452,7 @@ def main():
     writers()
     no_agent()
     asking_the_unit()
+    reading_the_hubs_log()
     reading_it_back()
     regions()
     draws()

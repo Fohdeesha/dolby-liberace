@@ -99,6 +99,40 @@ class Options:
 # than typed out twice, so the message and the test for it stay together.
 NO_AGENT = re.compile(r"never checked in|never connected to this computer")
 
+# What the unit's own log says when its browser cannot start a child, and what
+# each one means. Counted rather than quoted: one of these lines is a passing
+# complaint and forty of them are the answer.
+HUB_TELLS = (
+    ("unsupported native service",
+     "its browser tried to start the renderer as a native service and its own "
+     "build does not support that. Nothing this tool stores can help with "
+     "that - it is upstream of the payload"),
+    ("Rendering Process has terminated",
+     "its renderer died, over and over, so there was never anything for the "
+     "payload to run in"),
+    ("Failed to launch GPU process",
+     "its GPU process would not start either"),
+    ("Address already in use",
+     "two browsers were fighting over the debugging port"),
+    ("FAIL_INTERNAL",
+     "its app kept failing its own watchdog, which is what makes the launcher "
+     "restart the browser"),
+)
+
+
+def read_hub_log(lines):
+    """What the unit's own log says about why nothing ran, as (label, n, why).
+
+    Only the ones that turned up. A count is the point: `probe` has counted
+    these since 0.1.27 and an unlock run was throwing the same lines away.
+    """
+    out = []
+    for needle, why in HUB_TELLS:
+        n = sum(1 for ln in lines if needle in ln)
+        if n:
+            out.append((needle, n, why))
+    return out
+
 # How much of the switch file `devtools show-cmdline-switch` will show. Beyond
 # this its own output stops, so a read-back this long that matches as far as it
 # goes is a whole payload, not a truncated one. Measured at 256 on WAE 72.
@@ -138,6 +172,8 @@ class Job:
         self.on_step = on_step
         self.st = state.State(self.opt.state_dir, host)
         self.facts = {}
+        # the unit's own log for this run, when --syslog asked for it
+        self.hub_lines = []
         # what the unit itself said about the last silence, from ask_the_unit
         self.hint = None
         # the exact switch string this run last put on the unit
@@ -319,6 +355,10 @@ class Job:
                 # the two it can name need opposite things. A shell that ran
                 # and could not download wants another program, not another
                 # shape - every shape runs the same script.
+                if self.hint == "browser":
+                    # Its browser cannot start a renderer at all, so there is
+                    # nothing for any shape or any download to run in.
+                    raise
                 if self.hint == "fetch" and fetches:
                     self.fetch_override = fetches.pop(0)
                     log.warn("its shell ran and could not download, so the way "
@@ -330,7 +370,7 @@ class Job:
                 # An agent that was downloaded and died is the same on every
                 # shape and with every download, and each further attempt costs
                 # four minutes for the same answer.
-                if self.hint in ("fetch", "agent") or not shapes:
+                if self.hint in ("fetch", "agent", "browser") or not shapes:
                     raise
                 shape = shapes.pop(0)
                 log.warn("nothing came back from the hub with that way into "
@@ -1058,6 +1098,23 @@ class Job:
         # shape being tried is only written to state once it has worked, so a
         # rebuild here would count the characters of a different shape.
         self.hint = self.ask_the_unit(self.last_payload)
+        told = read_hub_log(self.hub_lines)
+        if told:
+            log.warn("the unit's own log says why, %d lines of it:"
+                     % len(self.hub_lines))
+            for needle, n, why in told:
+                log.warn("  %-34s %4d   %s" % (needle, n, why))
+            if any(t[0] == "unsupported native service" for t in told):
+                self.hint = "browser"
+                return ("this unit's browser cannot start a renderer at all - "
+                        "its own log says so %d times - so there was never "
+                        "anything for the payload to run in. That is upstream "
+                        "of this tool. `probe --only plain %s --syslog` says "
+                        "whether it renders with no switches of ours at all, "
+                        "which is the next thing worth knowing."
+                        % (sum(t[1] for t in told
+                               if t[0] == "unsupported native service"),
+                           self.host))
         if self.hint == "fetch":
             return ("the payload ran on the unit and could not download anything from "
                     "this computer, so %s is reachable for the browser and not for the "
@@ -1705,7 +1762,15 @@ class Job:
         """
         if not self.opt.syslog:
             return contextlib.nullcontext()
-        return syslog.Capture(self.host)
+        # Kept as well as logged, so a run that gives up can read back the
+        # lines that say why instead of leaving them in a 200 KB file.
+        self.hub_lines = []
+        return syslog.Capture(self.host, on_line=self._hub_line)
+
+    def _hub_line(self, line):
+        """One line of the unit's own log: into the run's log, and kept."""
+        self.hub_lines.append(line)
+        log.debug("hub: %s" % line)
 
     def unlock(self):
         try:
