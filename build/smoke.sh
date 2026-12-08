@@ -25,7 +25,7 @@ v=$("$exe" --version 2>&1) || { echo "  --version FAILED: $v"; exit 1; }
 say "--version" "$v"
 
 for cmd in scan info unlock stockcheck restore reboot ask sh bootorder board \
-           microcode diagnose where; do
+           microcode diagnose probe peek where; do
     out=$("$exe" "$cmd" --help 2>&1 || true)
     case "$out" in
         *"ImportError"*|*"ModuleNotFoundError"*|*"Traceback"*)
@@ -37,8 +37,11 @@ done
 # --help does not run the command body, so it cannot catch an import that
 # happens inside it. These do: each reaches its import before it reaches the
 # network, and then fails on the network, which is the wanted outcome.
+# `probe` and `peek` are the two commands somebody else's unit gets run
+# against, and neither of them was in this list.
 for cmd in "diagnose $dead --watch 0" "info $dead" "stockcheck $dead --no-agent" \
-           "microcode show $dead" "board $dead"; do
+           "microcode show $dead" "board $dead" \
+           "probe $dead --only plain --seconds 1 --no-fresh" "peek $dead"; do
     out=$(timeout 70 "$exe" $cmd 2>&1 || true)
     case "$out" in
         *"ImportError"*|*"ModuleNotFoundError"*|*"cannot import name"*)

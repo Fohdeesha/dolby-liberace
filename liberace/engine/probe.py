@@ -517,7 +517,7 @@ def _one(host, ctl, passwords, r, url, lines, seconds):
     else:
         log.debug("the browser would not say what it was started with: %s"
                   % r.argv_why)
-    r.children = job.child_report(lines[before[3]:])
+    r.children = job.child_report(lines[before[3]:], rendered=bool(r.rendered))
     for line in r.children:
         log.info("    %s" % line)
     r.fetched_page = ctl.oob_fetches - before[0]

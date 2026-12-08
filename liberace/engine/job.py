@@ -144,8 +144,15 @@ def child_launches(lines):
     return out
 
 
-def child_report(lines):
-    """What the child launches add up to, as lines worth printing."""
+def child_report(lines, rendered=None):
+    """What the child launches add up to, as lines worth printing.
+
+    `rendered` is whether anything was drawn, because a renderer that never
+    announced itself means opposite things either way: a browser that forks
+    its renderers from the zygote never re-execs them, so they never reach the
+    callback that logs a command line - measured on K0008009, which rendered
+    our page perfectly and announced no renderer at all.
+    """
     got = child_launches(lines)
     if not got:
         return []
@@ -155,12 +162,22 @@ def child_report(lines):
         argv0 = sorted({a.split(" ", 1)[0] for a in shots})
         out.append("%-12s %d started, as %s" % (kind, len(shots),
                                                 ", ".join(argv0)))
-    if "renderer" not in got:
-        out.append("no renderer process ever reached the browser's own code, "
-                   "so none was launched or none survived its prefix")
-    elif any("--no-zygote" in a for a in got["renderer"]):
-        out.append("the renderers carry --no-zygote, which this browser only "
-                   "adds when a renderer command prefix was accepted")
+    if "renderer" in got:
+        if any("--no-zygote" in a for a in got["renderer"]):
+            out.append("the renderers carry --no-zygote, which this browser "
+                       "only adds when a renderer command prefix was accepted")
+    elif rendered:
+        out.append("no renderer announced itself although the page was drawn, "
+                   "which is a browser forking them from its zygote - so no "
+                   "renderer command prefix was applied")
+    elif rendered is None:
+        out.append("no renderer announced itself, which is what both a browser "
+                   "that forks them from its zygote and one whose renderers "
+                   "die before they start look like")
+    else:
+        out.append("no renderer announced itself and nothing was drawn, so "
+                   "either none was launched or none got far enough to become "
+                   "one")
     return out
 
 

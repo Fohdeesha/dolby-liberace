@@ -289,13 +289,25 @@ def main(dumps):
     stock = ["WALE (1) - CEF : , args: /usr/bin/wal-e --wae_id=_WALE_",
              "WALE (2) - CEF : zygote, args: /usr/bin/wal-e --type=zygote",
              "WALE (3) - CEF : gpu-process, args: /proc/self/exe --type=gpu-process"]
-    check("a run with no renderer line says no renderer ever reached CEF",
-          any("no renderer process ever reached" in l
-              for l in _j.child_report(stock)), True)
+    # Measured on K0008009: with no switches of ours but the debugging port it
+    # rendered our page and announced no renderer at all, because a browser
+    # that forks them from its zygote never re-execs them. So the same silence
+    # means opposite things depending on whether anything was drawn.
+    check("no renderer line and a drawn page means no prefix was applied",
+          any("no renderer command prefix was applied" in l
+              for l in _j.child_report(stock, rendered=True)), True)
+    check("no renderer line and nothing drawn means none got that far",
+          any("none got far enough" in l
+              for l in _j.child_report(stock, rendered=False)), True)
+    check("and with no telling, it says it either way",
+          any("look like" in l for l in _j.child_report(stock)), True)
     ran = stock + ["WALE (4) - CEF : renderer, args: /usr/bin/wal-e "
                    "--type=renderer --no-zygote --lang=en-US"]
     check("and a renderer with --no-zygote says the prefix was accepted",
           any("--no-zygote" in l for l in _j.child_report(ran)), True)
+    check("which is not said about a renderer that was forked",
+          any("--no-zygote" in l
+              for l in _j.child_report(stock, rendered=True)), False)
     check("the browser itself is counted as the browser",
           sorted(_j.child_launches(ran)),
           ["browser", "gpu-process", "renderer", "zygote"])
