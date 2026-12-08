@@ -41,6 +41,7 @@ DEFAULT = (
     "/usr/bin/vh-x-session",
     control.FLAG_PATH.rsplit("/", 1)[0] + "/",   # does the switch file exist?
     control.FLAG_PATH,                           # and does it hold what we sent?
+    control.CEF_INIT,                            # the other generation of it
     "/usr/dolby/data/",
     # Which of the payload's downloads this unit could even run. The chain
     # names programs; a listing says whether they are there.
@@ -82,9 +83,16 @@ def downloaders_present(read):
                 have.setdefault(name, []).append(d + name)
     return have
 
-# How the launcher's init script names the switch file. Any path it tests for
-# readability or reads is a candidate; on WAE 72 the line is
+# How the launcher's init script names the switch file: it tests exactly one
+# file for readability, to decide whether X starts with a cursor, and that
+# file is the switch file. WAE 72:
 #     if [ -r "/usr/dolby/data/poweruser/flag_devtools" ]; then
+# WAE 67:
+#     if [ -r "/usr/dolby/data/cef_init" ]; then
+# The `stop` branch tests /tmp/wale.pid the same way, so the one wanted is
+# the one under /usr/dolby.
+READABLE_IN_SCRIPT = re.compile(
+    r"\[\s*-r\s+[\"']?((?:/[\w.+-]+)+)[\"']?\s*\]")
 SWITCH_IN_SCRIPT = re.compile(
     r"['\"\s=]((?:/[\w.+-]+)+)" , re.I)
 
@@ -188,16 +196,47 @@ def switch_file_from_script(text):
     where WAE 72 keeps it, and a firmware that keeps it elsewhere is being
     told to run a file that is not there.
 
-    Every absolute path in the script is a candidate; the one wanted is the
-    one whose last part says what it is.
+    Read from the readability test, not from the file's name. The name is
+    no clue at all: WAE 67 calls it `cef_init`, which says nothing about
+    switches, devtools or flags - and a filter on those words is what kept
+    this from being found on the one unit it was written for.
     """
-    wanted = ("flag", "devtools", "cmdline", "switch")
-    for m in SWITCH_IN_SCRIPT.finditer(text or ""):
+    text = text or ""
+    tested = [m.group(1) for m in READABLE_IN_SCRIPT.finditer(text)]
+    for path in tested:
+        if path.startswith("/usr/dolby/"):
+            return path
+    for path in tested:
+        # The other readability test in that script is a pid file, which a
+        # switch file never is.
+        if not path.startswith(("/tmp/", "/var/", "/run/")):
+            return path
+    wanted = ("flag", "devtools", "cmdline", "switch", "cef", "init")
+    for m in SWITCH_IN_SCRIPT.finditer(text):
         path = m.group(1)
         last = path.rsplit("/", 1)[-1].lower()
-        if any(w in last for w in wanted):
+        if path.startswith("/usr/dolby/") and any(w in last for w in wanted):
             return path
     return None
+
+def remember(host, path):
+    """Keep a unit's switch-file path with the rest of what is known of it.
+
+    The same store the unlock reads, so a `peek` or a `probe` that reads
+    the path off a unit saves the unlock from finding it the expensive
+    way: by arming the wrong file, waiting out the silence and arming
+    again. A read-only command is the cheapest place to learn it.
+    """
+    if not path:
+        return
+    try:
+        st = state.State(os.path.join(state.data_root(), "hubs"), host)
+        if st.get("flag_path") != path:
+            st.set(flag_path=path)
+            log.debug("recorded %s as this unit's switch file" % path)
+    except Exception as e:
+        log.debug("could not record the switch file's path: %s" % e)
+
 
 def _only_debug_port(host, passwords, extra=""):
     session, _pw = cli.login(host, passwords)
@@ -622,6 +661,7 @@ def run(host, passwords, paths=None, cmdline=True, find=True):
             named = switch_file_from_script(got.get("/etc/init.d/vh-gui") or "")
             if named:
                 got["switch_file"] = named
+                remember(host, named)
                 log.ok("this unit's switch file is %s" % named)
                 if named != control.FLAG_PATH:
                     log.warn("that is NOT where this tool puts it (%s), which is "
@@ -673,15 +713,18 @@ def say_findings(got):
                    "this tool writes it" % named)
         else:
             log.warn("its own launcher names the switch file %s, NOT the %s "
-                     "this tool writes - so nothing stored there was ever read"
-                     % (named, control.FLAG_PATH))
-            log.info("run it again with --flag-path %s" % named)
-    held = got.get(control.FLAG_PATH)
-    if held is not None:
+                     "this tool writes - so the payload was handing its shell "
+                     "a script that is not there" % (named, control.FLAG_PATH))
+            log.info("that is the whole fix on this unit: it is used from "
+                     "here on, and `--flag-path %s` forces it" % named)
+    for path in control.FLAG_PATHS:
+        held = got.get(path)
+        if held is None:
+            continue
         held = held.strip()
         log.info("%s holds %d characters%s"
-                 % (control.FLAG_PATH, len(held),
-                    "" if held else " - it is empty"))
+                 % (path, len(held),
+                    "" if held else " - it is empty or not there"))
     say_downloaders(got)
     return named
 
@@ -714,6 +757,42 @@ CANDIDATE_DIRS = (
     "/tmp/",
     "/var/volatile/tmp/",
 )
+
+
+LIKELY = ("flag", "switch", "cmdline", "cef", "init", "param", "devtools")
+
+
+def _size_of(text):
+    """The size column of a rendered listing, in bytes. None if it is not one."""
+    m = re.match(r"\s*([\d.]+)\s*([kMG]?)B\s*$", text or "")
+    if not m:
+        return None
+    return float(m.group(1)) * {"": 1, "k": 1e3, "M": 1e6, "G": 1e9}[m.group(2)]
+
+
+def worth_reading(lines, cap=8192):
+    """The files in a rendered directory listing, likeliest first.
+
+    The name is not filtered. WAE 67 calls its switch file `cef_init`, and
+    a filter on the words that describe a switch file is what hid it. A
+    likely name is read first and the rest are still read; a directory and
+    anything too big to be a switch file are skipped.
+    """
+    out = []
+    for line in lines:
+        parts = line.split(chr(9)) if chr(9) in line else line.split()
+        name = (parts[0] if parts else "").strip()
+        if not name or name in (".", "..") or name.endswith("/"):
+            continue
+        if name.startswith(("Name", "Index", "[parent", "$i18n")):
+            continue
+        size = _size_of(parts[1] if len(parts) > 1 else "")
+        if size is not None and size > cap:
+            continue
+        if name not in out:
+            out.append(name)
+    likely = [n for n in out if any(w in n.lower() for w in LIKELY)]
+    return likely + [n for n in out if n not in likely]
 
 
 def find_switch_file(host, passwords, cdp=None):
@@ -759,13 +838,7 @@ def find_switch_file(host, passwords, cdp=None):
                 continue
             names = [n.strip() for n in listing.splitlines() if n.strip()]
             log.debug("%s holds %d entries" % (d, len(names)))
-            for n in names:
-                n = n.split()[0].rstrip("/")
-                if not n or n in (".", ".."):
-                    continue
-                if "flag" not in n.lower() and "switch" not in n.lower() \
-                        and "cmdline" not in n.lower():
-                    continue
+            for n in worth_reading(names):
                 path = d + n
                 body = cdp.read(path, settle=0.7) or ""
                 if mark in body:

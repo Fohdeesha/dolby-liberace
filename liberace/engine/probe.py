@@ -235,7 +235,13 @@ def what_was_left(host):
         return out
     log.step("what the last run left on this unit")
     got = peek.read_now(host, [control.ERR_PATH, control.SCRIPT_PATH,
-                               control.FLAG_PATH], port=PORT) or {}
+                               "/etc/init.d/vh-gui"]
+                        + list(control.FLAG_PATHS), port=PORT) or {}
+    named = peek.switch_file_from_script(got.get("/etc/init.d/vh-gui") or "")
+    if named:
+        out["switch_file"] = named
+        peek.remember(host, named)
+        log.info("this unit keeps its switch file at %s" % named)
     err = (got.get(control.ERR_PATH) or "").strip()
     if err.startswith(control.SHELL_RAN):
         said = err[len(control.SHELL_RAN):].strip()
@@ -318,6 +324,7 @@ def look_around(host, passwords):
     named = peek.say_findings(got)
     if named:
         got["switch_file"] = named
+        peek.remember(host, named)
     return got
 
 
@@ -495,6 +502,8 @@ def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
             was = _settings_now(host)
             try:
                 seen.update(what_was_left(host))
+                if seen.get("switch_file"):
+                    flag = seen["switch_file"]
                 wanted = [w.strip() for w in only.split(",")] if only else None
                 # Before the first round as well, so the baseline is from a
                 # fresh boot whatever an earlier run left armed on the unit.

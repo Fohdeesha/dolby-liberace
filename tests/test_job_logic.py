@@ -494,6 +494,58 @@ def _raises(fn):
         return True
     return False
 
+def reads_the_path_off_the_unit():
+    """A unit that keeps its switch file elsewhere is answered, not guessed at.
+
+    The payload names the file its shell is to run. Point that at a path the
+    firmware does not have and the shell is handed a missing script: no
+    renderer, no trace, no byte - the same silence as a payload that was
+    never read. So the unit own launcher script is asked, and what it says
+    is kept for the next attempt rather than reported for somebody to retype.
+    """
+    print("a unit that keeps its switch file somewhere else")
+
+    class FakeOpt:
+        no_cdp = False
+        flag_path = None
+
+    vh = ("  if [ -r " + chr(34) + "/usr/dolby/data/cef_init" + chr(34)
+          + " ]; then" + chr(10))
+    was = (job.peek.read_now, job.identify.tcp_open, job.control.browser_argv)
+    try:
+        job.peek.read_now = lambda *a, **k: {"/etc/init.d/vh-gui": vh}
+        job.identify.tcp_open = lambda *a, **k: True
+        job.control.browser_argv = lambda *a, **k: (None, "not asked here")
+        j = job.Job.__new__(job.Job)
+        j.host = "192.0.2.9"
+        j.st = FakeState()
+        j.opt = FakeOpt()
+        check("the payload path defaults to where WAE 72 keeps it",
+              j.flag_path, job.control.FLAG_PATH)
+        hint = j.ask_the_unit("--remote-debugging-port=9222")
+        check("a unit naming another path is its own answer", hint, "path")
+        check("which is kept for the next attempt",
+              j.st.get("flag_path"), "/usr/dolby/data/cef_init")
+        check("so the next payload is built for that path",
+              j.flag_path, "/usr/dolby/data/cef_init")
+        # --flag-path is for forcing a path on a unit that will not say where
+        # it keeps the file. Where it does say, it is the authority: nobody
+        # off the unit knows better than the script that reads it.
+        j2 = job.Job.__new__(job.Job)
+        j2.host = "192.0.2.9"
+        j2.st = FakeState()
+        j2.opt = FakeOpt()
+        j2.opt.flag_path = "/usr/dolby/data/nowhere"
+        check("--flag-path is used until the unit says otherwise",
+              j2.flag_path, "/usr/dolby/data/nowhere")
+        j2.ask_the_unit("--remote-debugging-port=9222")
+        check("and then the unit's own script wins over it",
+              j2.flag_path, "/usr/dolby/data/cef_init")
+    finally:
+        (job.peek.read_now, job.identify.tcp_open,
+         job.control.browser_argv) = was
+
+
 def main():
     writers()
     no_agent()
@@ -501,6 +553,7 @@ def main():
     reading_the_hubs_log()
     reading_it_back()
     regions()
+    reads_the_path_off_the_unit()
     draws()
     page_marks()
     # What the front door does with its arguments. Nothing here starts a run:

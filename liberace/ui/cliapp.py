@@ -454,6 +454,10 @@ def build_parser():
     s.add_argument("--password-file")
     s.add_argument("--port", type=int, default=8399)
     s.add_argument("--wait", type=int, default=420)
+    s.add_argument("--flag-path", dest="flag_path",
+                   help="the same as on `unlock`: where this unit keeps the "
+                        "browser's switch file, for a firmware that will not "
+                        "say")
     s.set_defaults(fn=cmd_sh)
 
     s = sub.add_parser("bootorder", help="show or change which device boots first")

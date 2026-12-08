@@ -399,8 +399,12 @@ class Job:
         # separate budgets: a unit with a sulking shell, a firmware that needs
         # another shape and one that needs another program should get all
         # three, not one at the cost of the others.
+        # One attempt more than the shapes and the downloads need, for a unit
+        # that keeps its switch file somewhere else: it cannot say so until a
+        # payload has been written and nothing has come back.
+        paths_left = 1
         for attempt in range(1, attempts + len(control.SHAPE_ORDER)
-                             + len(fetches)):
+                             + len(fetches) + 1):
             try:
                 return self._root_once(ctl, shape=shape)
             except JobError as e:
@@ -416,6 +420,16 @@ class Job:
                 # the two it can name need opposite things. A shell that ran
                 # and could not download wants another program, not another
                 # shape - every shape runs the same script.
+                # A unit that keeps its switch file somewhere else could not
+                # say so until now: the payload named a path that is not
+                # there, so its shell was handed a missing script and
+                # nothing in it ran. Arm again with the path it gave.
+                if self.hint == "path" and paths_left:
+                    paths_left -= 1
+                    log.warn("arming again with %s, which is where this unit "
+                             "says it keeps that file" % self.flag_path)
+                    self.st.set(payload_set=False)
+                    continue
                 if self.hint == "browser":
                     # Its browser cannot start a renderer at all, so there is
                     # nothing for any shape or any download to run in.
@@ -980,10 +994,13 @@ class Job:
         indistinguishable - from off the unit - from the payload simply not
         running.
 
-        What the unit's own launcher script says beats the default, because it
-        is the unit saying it; what the operator passed beats both.
+        What the unit's own launcher script says beats everything, including
+        `--flag-path`: that switch exists for forcing a path when the unit
+        will not say, and nobody off the unit knows better than the script
+        that reads the file. What the operator passed beats the default.
         """
-        return (getattr(self.opt, "flag_path", None)
+        return (getattr(self, "flag_found", None)
+                or getattr(self.opt, "flag_path", None)
                 or self.st.get("flag_path") or control.FLAG_PATH)
 
     @property
@@ -1120,9 +1137,20 @@ class Job:
                 log.debug("could not borrow a browser: %s" % e)
                 got = {}
         self.say_browser_argv(expect)
+        was = self.flag_path
         named = peek.say_findings(got)
-        if named and named != self.flag_path:
+        if named and named != was:
             self.st.set(flag_path=named)
+            self.flag_found = named
+            log.warn("the payload told its shell to run %s, and this unit "
+                     "keeps that file at %s - so the shell was handed a path "
+                     "that is not there, which leaves exactly this silence"
+                     % (was, named))
+            if getattr(self.opt, "flag_path", None):
+                log.info("--flag-path %s is dropped: the unit's own launcher "
+                         "script is the authority on where that file is"
+                         % self.opt.flag_path)
+            return "path"
         err = got.get(control.ERR_PATH)
         script = got.get(control.SCRIPT_PATH)
         # What the hub really stored, which no unit has ever confirmed except
@@ -1249,7 +1277,11 @@ class Job:
                      % len(self.hub_lines))
             for needle, n, why in told:
                 log.warn("  %-34s %4d   %s" % (needle, n, why))
-            if any(t[0] == "unsupported native service" for t in told):
+            # Not over a path that was wrong: a browser handed a missing
+            # subprocess path cannot start a child either, and says so in
+            # the same words. The path is the one of the two that is fixable.
+            if (self.hint != "path"
+                    and any(t[0] == "unsupported native service" for t in told)):
                 self.hint = "browser"
                 return ("this unit's browser cannot start a renderer at all - "
                         "its own log says so %d times - so there was never "
@@ -1260,6 +1292,11 @@ class Job:
                         % (sum(t[1] for t in told
                                if t[0] == "unsupported native service"),
                            self.host))
+        if self.hint == "path":
+            return ("the payload was pointing its shell at a file this unit does "
+                    "not have, so nothing in it ever ran and it never checked in. "
+                    "The unit has named its own switch file and this run arms "
+                    "again with it.")
         if self.hint == "fetch":
             return ("the payload ran on the unit and could not download anything from "
                     "this computer, so %s is reachable for the browser and not for the "

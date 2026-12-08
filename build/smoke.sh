@@ -25,7 +25,7 @@ v=$("$exe" --version 2>&1) || { echo "  --version FAILED: $v"; exit 1; }
 say "--version" "$v"
 
 for cmd in scan info unlock stockcheck restore reboot ask sh bootorder board \
-           microcode diagnose probe peek where; do
+           microcode diagnose probe peek pull where; do
     out=$("$exe" "$cmd" --help 2>&1 || true)
     case "$out" in
         *"ImportError"*|*"ModuleNotFoundError"*|*"Traceback"*)

@@ -26,6 +26,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import blobs, util
 
 FLAG_PATH = "/usr/dolby/data/poweruser/flag_devtools"
+# Where the other firmware generation keeps the same file. Read out of each
+# build's own wal-e, where the path is the string constant immediately before
+# the `remote-debugging-port` the file is gated on: WAE 72 names the first,
+# WAE 67 the second, and neither build contains the other path at all. A
+# payload naming the wrong one hands its shell a script that is not there,
+# which from off the unit looks exactly like a payload that never ran.
+CEF_INIT = "/usr/dolby/data/cef_init"
+FLAG_PATHS = (FLAG_PATH, CEF_INIT)
 AGENT_PATH = "/tmp/.dvh-agent"
 PIDFILE = "/tmp/.dvh-agent.pid"
 WORKDIR = "/tmp/.dvh"

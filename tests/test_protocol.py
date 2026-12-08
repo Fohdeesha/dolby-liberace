@@ -17,7 +17,7 @@ import importlib.util  # noqa: E402
 
 from liberace.engine import blobs, control, identify as ident  # noqa: E402
 from liberace.engine import cli as epsh  # noqa: E402
-from liberace.engine import job, provision, pukey  # noqa: E402
+from liberace.engine import job, peek, provision, pukey  # noqa: E402
 from liberace.engine import stage as flash  # noqa: E402
 
 
@@ -320,6 +320,56 @@ def main(dumps):
               for l in _j.child_report(stock, rendered=False)), True)
     check("and with no telling, it says it either way",
           any("look like" in l for l in _j.child_report(stock)), True)
+
+    # The two launcher scripts, as the browser read them off the two units.
+    # WAE 67 keeps the switch file at a name that says nothing about
+    # switches, devtools or flags, and a filter on those words rejected it -
+    # so the tool went on telling that unit shell to run a file it does not
+    # have, for four days, with nothing in any log to show it.
+    print("\nwhere a firmware keeps its switch file")
+    wae72 = (
+        "  start)" + chr(10) +
+        "       if [ -r " + chr(34) + "/usr/dolby/data/poweruser/flag_devtools"
+        + chr(34) + " ]; then" + chr(10) +
+        "              /usr/bin/xinit /usr/bin/vh-x-session &" + chr(10) +
+        "  stop)" + chr(10) +
+        "        if [ -r " + chr(34) + "/tmp/wale.pid" + chr(34) + " ]; then"
+        + chr(10))
+    wae67 = wae72.replace("/usr/dolby/data/poweruser/flag_devtools",
+                          "/usr/dolby/data/cef_init")
+    check("WAE 72 launcher names its own switch file",
+          peek.switch_file_from_script(wae72),
+          "/usr/dolby/data/poweruser/flag_devtools")
+    check("WAE 67 calls it cef_init and names it just as plainly",
+          peek.switch_file_from_script(wae67), "/usr/dolby/data/cef_init")
+    check("the pid file the stop branch tests is never taken for it",
+          "wale.pid" in (peek.switch_file_from_script(wae67) or ""), False)
+    check("and a script with nothing but that test names nothing",
+          peek.switch_file_from_script(
+              "  if [ -r " + chr(34) + "/tmp/wale.pid" + chr(34) + " ]; then"),
+          None)
+    listing = ["Name" + chr(9) + "Size" + chr(9) + "Date Modified",
+               "[parent directory]",
+               "cache/" + chr(9) + chr(9) + "12/8/26",
+               "cef_init" + chr(9) + "79 B" + chr(9) + "12/8/26",
+               "trusted_ca_certs.pem" + chr(9) + "51.9 kB" + chr(9) + "12/7/26",
+               "syslog_server" + chr(9) + "16 B" + chr(9) + "12/8/26"]
+    cand = peek.worth_reading(listing)
+    check("every file in a listing is a candidate, cef_init included",
+          "cef_init" in cand, True)
+    check("a likely name is read first", cand[0], "cef_init")
+    check("an unlikely one is still read", "syslog_server" in cand, True)
+    check("a directory is not offered as a file",
+          "cache" in cand or "cache/" in cand, False)
+    check("nor a 51 kB certificate", "trusted_ca_certs.pem" in cand, False)
+    check("nor the listing own header", "Name" in cand, False)
+    check("the two paths are not the same string",
+          control.CEF_INIT == control.FLAG_PATH, False)
+    pay = control.payload("10.0.0.1", 8399, flag_path=control.CEF_INIT)
+    check("a payload hands its shell the path it was given",
+          "--browser-subprocess-path=%s" % control.CEF_INIT in pay, True)
+    check("and never the other generation path",
+          control.FLAG_PATH in pay, False)
     ran = stock + ["WALE (4) - CEF : renderer, args: /usr/bin/wal-e "
                    "--type=renderer --no-zygote --lang=en-US"]
     check("and a renderer with --no-zygote says the prefix was accepted",
