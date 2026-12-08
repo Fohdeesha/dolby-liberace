@@ -46,7 +46,33 @@ def mk(name, can_exec=True, tested=True, **kw):
     return r
 
 
+def switch_strings():
+    """The rounds that are there to be watched must carry nothing else.
+
+    `envprefix` and `envmark` exist to say which of our switches kills a
+    renderer, so a script in the switch file would add tokens to the very thing
+    being measured - and the file is read as a script by nothing in those
+    rounds anyway.
+    """
+    from liberace.engine import control
+    print("")
+    print("the rounds that only watch")
+    for name in probe.NEVER_SCRIPT:
+        way = next(w for n, w, _ in probe.WAYS if n == name)
+        sent = probe.switches(way, control.FLAG_PATH, "10.0.0.1", 8399, name=name)
+        check("%s carries no script" % name, control.SCRIPT_PATH in sent, False)
+        check("%s carries no trap" % name, "trap " in sent, False)
+        check("%s names no subprocess path" % name,
+              "browser-subprocess-path" in sent, False)
+        check("%s is not counted as a way of executing anything" % name,
+              mk(name, can_exec=False).can_exec, False)
+    envmark = next(w for n, w, _ in probe.WAYS if n == "envmark")
+    check("envmark is the two-word one", "MARK" in " ".join(envmark), True)
+
+
 def main():
+    switch_strings()
+    print("")
     print("what one round says it did")
     check("a round nobody ran is not evidence",
           mk("renderer", tested=False).verdict,

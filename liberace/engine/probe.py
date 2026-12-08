@@ -59,6 +59,17 @@ WAYS = (
     ("subpath", ("--browser-subprocess-path=%(flag)s",),
      "the subprocess path with no prefix, which can execute nothing - so if "
      "this breaks it, the prefix was never the problem"),
+    ("envprefix", ("--renderer-cmd-prefix=/usr/bin/env",),
+     "a renderer prefix that cannot break anything: `env <browser> "
+     "--type=renderer` is a working renderer. If this renders, the prefix "
+     "switch is applied and harmless and the subprocess path is what kills "
+     "this unit; if it does not, any prefix is fatal here"),
+    ("envmark", ("--renderer-cmd-prefix='/usr/bin/env MARK=1'",),
+     "the same prefix with two words in it. If this renders, this firmware "
+     "takes the quotes off and a two-word prefix survives - which is what "
+     "every way in that avoids the subprocess path needs. If it does not "
+     "while envprefix does, the quotes are kept and no quoted way in can work "
+     "here"),
     ("renderer", ("--renderer-cmd-prefix=/bin/sh", "--browser-subprocess-path=%(flag)s"),
      "what the unlock uses today"),
     ("gpu", ("--gpu-launcher=/bin/sh", "--browser-subprocess-path=%(flag)s"),
@@ -92,6 +103,11 @@ WAYS = (
 # script anyway because what is being tested is whether something else runs it.
 ALWAYS_SCRIPT = ("shellout",)
 
+# Ways that are there to be watched rather than to execute: their prefix runs
+# the browser and nothing of ours, so a script in the switch file would only
+# add tokens to the thing being measured.
+NEVER_SCRIPT = ("envprefix", "envmark")
+
 # `wrapped` hands the flag file to the shell through the prefix instead of
 # through --browser-subprocess-path, so the browser binary arrives as $1 and
 # the script ends by exec'ing that rather than a path of our own. Measured on
@@ -123,6 +139,8 @@ def switches(way, flag, server, port, cdp_port=PORT, name=None):
     parts = ["--remote-debugging-port=%d" % cdp_port]
     parts += [s % {"flag": flag} for s in way]
     out = " ".join(parts)
+    if name in NEVER_SCRIPT:
+        return out
     if name in ALWAYS_SCRIPT or any("prefix" in s or "launcher" in s for s in way):
         # Where the flag file arrives through the prefix, the browser is
         # already $1 and exec'ing a path of our own would drop the renderer's
@@ -238,8 +256,9 @@ def run(host, passwords, seconds=75, out=None, only=None):
                     sent = switches(way, control.FLAG_PATH,
                                     ctl.advertise, ctl.port, name=name)
                     r = Round(name, why, sent,
-                              can_exec=any("prefix" in w or "launcher" in w
-                                           for w in way))
+                              can_exec=name not in NEVER_SCRIPT
+                              and any("prefix" in w or "launcher" in w
+                                      for w in way))
                     rounds.append(r)
                     if not _fits(sent):
                         r.skipped = ("too long for this hub (%d of %d characters)"
