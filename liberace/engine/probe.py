@@ -164,6 +164,47 @@ def _fits(text):
     return len(text) <= control.SWITCH_LIMIT
 
 
+# How long to wait for a unit to come back, and then for its GUI to be worth
+# talking to. dropbear answers long before the launcher does.
+BACK_WAIT = 240
+SETTLE = 60
+
+
+def _restart_and_wait(host):
+    """Restart the unit over its control channel and wait for it to be ready.
+
+    No credentials, no shell: `configuration.rebootDevice`. Returns False if
+    it never came back, which makes the next round not-tested rather than a
+    finding about the unit.
+    """
+    try:
+        chan = dapi.Dapi(host, timeout=25.0)
+    except Exception as e:
+        log.warn("no control channel to restart the unit with: %s" % str(e)[:80])
+        return False
+    try:
+        with chan as d:
+            d.reboot()
+    except Exception as e:
+        log.warn("the restart was refused: %s" % str(e)[:80])
+        return False
+    log.info("restarting the unit, so the next round starts from a browser "
+             "that works")
+    time.sleep(20)
+    waited = 20
+    while waited < BACK_WAIT:
+        time.sleep(10)
+        waited += 10
+        if identify.tcp_open(host, 22, 3.0) and dapi.reachable(host, timeout=3.0):
+            # tcp/22 and the control channel are both up well before the
+            # launcher will take a shell session, so give it that too
+            time.sleep(SETTLE)
+            log.ok("the unit is back after %ds" % (waited + SETTLE))
+            return True
+    log.warn("the unit did not come back in %ds" % BACK_WAIT)
+    return False
+
+
 class Round:
     """What one way in did, in the three terms that cannot be confused."""
 
@@ -183,6 +224,9 @@ class Round:
         self.skipped = None
         self.set_ok = False
         self.drew_ok = False
+        # Did this round start from a browser that works? A round that
+        # followed one which broke the browser is not evidence about the unit.
+        self.started_clean = True
         # What the unit's own trace file said after this round: 'ran' when the
         # shell in the switch file ran, with whatever the download complained
         # about, or None when there was no trace to read.
@@ -200,7 +244,8 @@ class Round:
         reported "nothing happened", which reads as a finding about the unit
         and is not one.
         """
-        return self.set_ok and self.drew_ok and not self.skipped
+        return (self.set_ok and self.drew_ok and self.started_clean
+                and not self.skipped)
 
     @property
     def verdict(self):
@@ -211,6 +256,10 @@ class Round:
         if not self.drew_ok:
             return ("NOT TESTED - the unit's control channel was down, so it "
                     "was never given a page to draw")
+        if not self.started_clean:
+            return ("NOT TESTED - the previous round left this unit's browser "
+                    "broken and it could not be restarted, so this says "
+                    "nothing about this way in")
         if self.ran_script:
             return "THE WAY IN - the switch file executed"
         # The one distinction that cannot be made from off the unit: a shell
@@ -227,7 +276,7 @@ class Round:
         return "nothing happened"
 
 
-def run(host, passwords, seconds=75, out=None, only=None):
+def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
     """Try each way into the browser and say what the unit did with each."""
     log.step("which way into this unit's browser works")
     log.info("this changes the browser's switches and three settings, restores "
@@ -250,6 +299,9 @@ def run(host, passwords, seconds=75, out=None, only=None):
             was = _settings_now(host)
             try:
                 wanted = [w.strip() for w in only.split(",")] if only else None
+                # Before the first round as well, so the baseline is from a
+                # fresh boot whatever an earlier run left armed on the unit.
+                dirty = fresh
                 for name, way, why in WAYS:
                     if wanted and name not in wanted:
                         continue
@@ -265,7 +317,19 @@ def run(host, passwords, seconds=75, out=None, only=None):
                                      % (len(sent), control.SWITCH_LIMIT))
                         log.warn("%s: %s" % (name, r.skipped))
                         continue
+                    if dirty and fresh:
+                        # Clear our switches first, so it comes back up with
+                        # nothing of ours on its command line.
+                        _set_switches(host, passwords, "")
+                        r.started_clean = _restart_and_wait(host)
+                        dirty = False
+                        if not r.started_clean:
+                            log.warn("%s: %s" % (name, r.verdict))
+                            continue
                     _one(host, ctl, passwords, r, url, lines, seconds)
+                    # A round that did not draw leaves the launcher restarting
+                    # the browser, and the next round would inherit that.
+                    dirty = not r.rendered
             finally:
                 log.step("putting this unit back")
                 _restore(host, passwords, was)

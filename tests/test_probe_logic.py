@@ -87,9 +87,25 @@ def main():
         "THE WAY IN, but nothing could be downloaded")
     check("a round that only rendered is not",
           mk("renderer", rendered=["x"]).verdict, "renders, but nothing executed")
+    # One round that kills every child leaves the launcher restarting the
+    # browser, and the next round's restart can land in the middle of that -
+    # measured, as `bind() ... Address already in use` in a real run's log. A
+    # round that inherited that is not evidence about its own way in.
+    dirty = mk("envprefix")
+    dirty.started_clean = False
+    check("a round that inherited a broken browser is not evidence",
+          dirty.tested, False)
+    check("and says so rather than reporting a result",
+          dirty.verdict.startswith("NOT TESTED"), True)
 
     print("")
     print("what a whole run says about the unit")
+    dirty = mk("renderer")
+    dirty.started_clean = False
+    how, what = probe._conclusion([mk("plain", can_exec=False, tested=False), dirty])
+    check("a run of rounds that inherited a broken browser proves nothing",
+          how, "fail")
+
     how, what = probe._conclusion([mk("plain", can_exec=False, tested=False),
                                    mk("renderer", tested=False)])
     check("a run where nothing was tried says so, loudly", how, "fail")

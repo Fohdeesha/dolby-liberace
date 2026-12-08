@@ -286,7 +286,8 @@ def cmd_probe(a):
     host = resolve_host(a)
     try:
         probe.run(host, cli.candidate_passwords(a.password, a.password_file),
-                  seconds=a.seconds, out=a.out, only=a.only)
+                  seconds=a.seconds, out=a.out, only=a.only,
+                  fresh=getattr(a, "fresh", True))
     except Exception as e:
         log.fail("%s: %s" % (e.__class__.__name__, e))
         return 1
@@ -496,6 +497,10 @@ def build_parser():
                                   "have a few in them"
                                   % ",".join(n for n, _w, _y in probe.WAYS))
     s.add_argument("--out", help="where to write the report")
+    s.add_argument("--no-fresh", dest="fresh", action="store_false",
+                   help="do not restart the unit between rounds. Quicker, and "
+                        "a round that follows one which broke the browser then "
+                        "says nothing reliable")
     # Taken and ignored: this command always streams the unit's log, and the
     # obvious thing to type after reading about `--syslog` on `unlock` is this
     # with `--syslog` on it, which used to be a usage error.
