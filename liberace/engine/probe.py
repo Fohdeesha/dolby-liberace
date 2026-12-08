@@ -47,9 +47,14 @@ import shutil
 import tempfile
 import time
 
-from . import cli, control, dapi, discover, identify, log, syslog
+from . import cli, control, dapi, discover, identify, log, state, syslog
 
 PORT = 9222
+
+# What the report is called when nobody says where to put it. Beside the
+# program, like a diagnosis: this command exists to produce a file to send on,
+# and it used to produce one only when asked.
+NAME = "dolby-liberace-probe-%s.txt"
 
 # Every way of asking CEF to launch a subprocess through a shell that is worth
 # trying, with what each one tells us. Ordered so the harmless ones go first.
@@ -553,14 +558,20 @@ def _conclusion(rounds):
                     "this tool")
 
 
+def report_path():
+    """Where the report goes when nobody says. Beside the program if it can."""
+    base = (state.program_dir() if state._writable(state.program_dir())
+            else state.data_root())
+    return os.path.join(base, NAME % time.strftime("%Y%m%d-%H%M%S"))
+
+
 def _report(rounds, host, out):
     log.step("what this unit does with each way in")
     for r in rounds:
         log.info("%-9s %s" % (r.name, r.verdict))
     how, what = _conclusion(rounds)
     {"ok": log.ok, "warn": log.warn, "fail": log.fail}[how](what)
-    if not out:
-        return
+    out = out or report_path()
     nl = chr(10)
     try:
         with open(out, "w", encoding="utf-8", newline=nl) as f:
@@ -579,5 +590,6 @@ def _report(rounds, host, out):
                 f.write(nl)
             f.write("%s%s" % (what, nl))
         log.ok("written to %s" % os.path.abspath(out))
+        log.info("send that file - it names no password")
     except OSError as e:
         log.warn("could not write the report to %s: %s" % (out, e))
