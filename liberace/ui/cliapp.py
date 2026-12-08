@@ -428,6 +428,9 @@ def build_parser():
     s = sub.add_parser("sh", help="run a command as root on the hub")
     s.add_argument("host")
     s.add_argument("command", nargs="+")
+    s.add_argument("--syslog", action="store_true",
+                   help="fold the unit's own log into this run, the same as "
+                        "on `unlock`")
     s.add_argument("--timeout", type=int, default=120)
     s.add_argument("--keep-agent", action="store_true")
     s.add_argument("--debug", action="store_true")
@@ -485,16 +488,21 @@ def build_parser():
     s.set_defaults(fn=cmd_diagnose)
 
     s = sub.add_parser("probe",
-                       help="try each way into a unit's browser and report which "
-                            "one works. For firmware the unlock cannot get root "
-                            "on. Folds in the unit's own log by itself. Writes "
-                            "nothing to the flash")
+                       help="ask a unit everything in one run: every way into "
+                            "its browser, its own log out of its own CLI, its "
+                            "own files, where it keeps the browser's switch "
+                            "file and what it could download with. For "
+                            "firmware the unlock cannot get root on. Writes "
+                            "its report after every round and nothing to the "
+                            "flash")
     s.add_argument("host", nargs="?")
     s.add_argument("--seconds", type=int, default=75,
                    help="how long to watch each way in (default 75)")
-    s.add_argument("--only", help="just these ways in, comma separated: %s. Each "
-                                  "one costs a CLI login, and some units only "
-                                  "have a few in them"
+    s.add_argument("--only", help="just these ways in, comma separated: %s. A "
+                                  "full run restarts the unit between rounds "
+                                  "and takes an hour or more; "
+                                  "`--only plain,renderer,subpath` is the "
+                                  "twenty minutes that settles the most"
                                   % ",".join(n for n, _w, _y in probe.WAYS))
     s.add_argument("--out", help="where to write the report")
     s.add_argument("--no-fresh", dest="fresh", action="store_false",

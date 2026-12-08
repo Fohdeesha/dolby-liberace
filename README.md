@@ -81,7 +81,7 @@ These should typically never be needed:
 | `microcode` | show what the BIOS carries, or update it |
 | `sh` | run something as root on the hub |
 | `diagnose` | everything about a unit in one file to send on. Writes nothing |
-| `probe` | try every way into a unit's browser and report which works. For firmware the unlock can't get root on. Writes nothing |
+| `probe` | ask a unit everything in one run: every way into its browser, its own log and files, where it keeps the browser's switch file, what it could download with. For firmware the unlock can't get root on. Writes a report after every round, and nothing to the flash |
 | `peek` | read a unit's own files through its browser, with no root and nothing run on it. Says where that unit keeps the browser's switch file |
 | `where` | the folders it uses |
 

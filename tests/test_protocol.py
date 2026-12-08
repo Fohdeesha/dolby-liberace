@@ -240,6 +240,68 @@ def main(dumps):
     except ValueError as e:
         check("something absurd is refused, not sent", "this allows" in str(e), True)
 
+    print("\nthe payload says what it is, and can be read back")
+    pay = control.payload("10.0.0.1", 8399)
+    check("the payload carries the switch that opens the browser's argv",
+          control.AUTOMATION in pay, True)
+    check("and so does what is left behind instead of it",
+          control.AUTOMATION in control.plain_switches(), True)
+    check("which is still not mistaken for a payload",
+          control.looks_like_payload(control.plain_switches()), False)
+    # Every child of the browser runs with PATH=/usr/local/bin:/usr/bin:/bin
+    # and busybox is /bin/busybox with no /usr/bin/busybox (measured on
+    # K0008009). A firmware that differs in either made `busybox wget` a
+    # command not found, which looks exactly like a shell that never ran.
+    check("the chain tries busybox by absolute path as well as by name",
+          "/bin/busybox wget" in pay and pay.count("busybox wget"), 2)
+    check("and wget the same way",
+          "/usr/bin/wget -qO" in pay and "= wget -qO" in pay, True)
+    # The socket download needs nothing on the unit, but a connect that is
+    # dropped rather than refused blocks the renderer for as long as the
+    # kernel keeps trying - and a blocked port is the case it would be
+    # reached for.
+    for way in control.EXITS_ON_FAIL:
+        check("%s is kept out of the chain" % way, way in control.CHAIN, False)
+
+    print("\nwhat the launcher did with what we stored")
+    argv = ["--remote-debugging-port=9222", "--enable-automation",
+            "--renderer-cmd-prefix=/bin/sh /f"]
+    check("a switch that arrived whole says so",
+          control.how_it_split("--renderer-cmd-prefix='/bin/sh /f' ;x", argv),
+          [("--renderer-cmd-prefix='/bin/sh /f'", "whole")])
+    check("quotes kept, then split, is the fatal one",
+          control.how_it_split("--renderer-cmd-prefix='/bin/sh /f' ;x",
+                               ["--renderer-cmd-prefix='/bin/sh", "/f'"]),
+          [("--renderer-cmd-prefix='/bin/sh /f'", "quoted")])
+    check("quotes dropped and the tail lost is another",
+          control.how_it_split("--renderer-cmd-prefix='/bin/sh /f' ;x",
+                               ["--renderer-cmd-prefix=/bin/sh", "/f"]),
+          [("--renderer-cmd-prefix='/bin/sh /f'", "split")])
+    check("and a switch this firmware threw away says that",
+          control.how_it_split("--renderer-cmd-prefix='/bin/sh /f' ;x",
+                               ["--remote-debugging-port=9222"]),
+          [("--renderer-cmd-prefix='/bin/sh /f'", "missing")])
+    check("with nothing to compare, nothing is claimed",
+          control.how_it_split("--x=1 ;y", []), [])
+
+    print("\nthe hub's own record of the children it launched")
+    from liberace.engine import job as _j
+    stock = ["WALE (1) - CEF : , args: /usr/bin/wal-e --wae_id=_WALE_",
+             "WALE (2) - CEF : zygote, args: /usr/bin/wal-e --type=zygote",
+             "WALE (3) - CEF : gpu-process, args: /proc/self/exe --type=gpu-process"]
+    check("a run with no renderer line says no renderer ever reached CEF",
+          any("no renderer process ever reached" in l
+              for l in _j.child_report(stock)), True)
+    ran = stock + ["WALE (4) - CEF : renderer, args: /usr/bin/wal-e "
+                   "--type=renderer --no-zygote --lang=en-US"]
+    check("and a renderer with --no-zygote says the prefix was accepted",
+          any("--no-zygote" in l for l in _j.child_report(ran)), True)
+    check("the browser itself is counted as the browser",
+          sorted(_j.child_launches(ran)),
+          ["browser", "gpu-process", "renderer", "zygote"])
+    check("a log with none of those lines claims nothing",
+          _j.child_report(["nothing to see"]), [])
+
     print("\nthe script the switch fetches, where length does not matter")
     sc = control.run_script("10.0.0.1", 8399)
     for piece in ("/m/here", "http://10.0.0.1:8399", "get /tmp/.dvh-agent /a",
@@ -254,7 +316,17 @@ def main(dumps):
         if way not in sc:
             FAILED.append("the script cannot download with %s" % way)
     check("and each attempt has to have produced something",
-          sc.count('[ -s "$1" ]'), len(control.FETCHERS))
+          sc.count('[ -s "$1" ]'),
+          len(control.FETCHERS) - len(control.EXITS_ON_FAIL))
+    # A failed `exec` redirection exits the shell rather than returning, so
+    # inside `get()` it would take the script with it and nothing after it
+    # would run. The subshell form is what belongs in a file.
+    for way in control.EXITS_ON_FAIL:
+        bare = control.FETCHERS[way] % {"out": '"$1"', "path": '"$2"',
+                                        "host": "10.0.0.1", "port": 8399,
+                                        "url": "http://10.0.0.1:8399"}
+        check("the script does not download with %s, which would exit it" % way,
+              bare in sc, False)
     check("the script tries more than one python", sc.count("for p in"), 1)
     check("and says so when it finds none", "/m/nopython" in sc, True)
 

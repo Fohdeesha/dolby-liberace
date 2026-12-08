@@ -47,7 +47,8 @@ import shutil
 import tempfile
 import time
 
-from . import cli, control, dapi, discover, identify, log, state, syslog
+from . import (cli, control, dapi, discover, identify, job, log, peek, state,
+               syslog)
 
 PORT = 9222
 
@@ -60,10 +61,21 @@ NAME = "dolby-liberace-probe-%s.txt"
 # trying, with what each one tells us. Ordered so the harmless ones go first.
 WAYS = (
     ("plain", (),
-     "nothing but the debugging port, to see what this unit does unaided"),
+     "nothing but the debugging port, to see what this unit does unaided. "
+     "Every other round means nothing unless this one renders"),
+    ("renderer", ("--renderer-cmd-prefix=/bin/sh", "--browser-subprocess-path=%(flag)s"),
+     "what the unlock uses today"),
     ("subpath", ("--browser-subprocess-path=%(flag)s",),
-     "the subprocess path with no prefix, which can execute nothing - so if "
-     "this breaks it, the prefix was never the problem"),
+     "the subprocess path on its own. Every child is then exec'd from the "
+     "switch file, which has no execute bit, so this breaks rendering on "
+     "EVERY firmware - including the one the unlock works on. It is here for "
+     "the opposite reading: a unit that still renders with this set is one "
+     "whose browser ignored the switch, and no shape that needs it can ever "
+     "work there"),
+    ("gpu", ("--gpu-launcher=/bin/sh", "--browser-subprocess-path=%(flag)s"),
+     "the GPU process, which exists even when nothing is drawn"),
+    ("zygote", ("--zygote-cmd-prefix=/bin/sh", "--browser-subprocess-path=%(flag)s"),
+     "the zygote, launched directly rather than through the service manager"),
     ("envprefix", ("--renderer-cmd-prefix=/usr/bin/env",),
      "a renderer prefix that cannot break anything: `env <browser> "
      "--type=renderer` is a working renderer. If this renders, the prefix "
@@ -75,12 +87,6 @@ WAYS = (
      "every way in that avoids the subprocess path needs. If it does not "
      "while envprefix does, the quotes are kept and no quoted way in can work "
      "here"),
-    ("renderer", ("--renderer-cmd-prefix=/bin/sh", "--browser-subprocess-path=%(flag)s"),
-     "what the unlock uses today"),
-    ("gpu", ("--gpu-launcher=/bin/sh", "--browser-subprocess-path=%(flag)s"),
-     "the GPU process, which exists even when nothing is drawn"),
-    ("zygote", ("--zygote-cmd-prefix=/bin/sh", "--browser-subprocess-path=%(flag)s"),
-     "the zygote, launched directly rather than through the service manager"),
     ("wrapped", ("--renderer-cmd-prefix='/bin/sh %(flag)s'",),
      "a prefix of two words and no subprocess path at all, so the zygote and "
      "the GPU process go on exec'ing a real binary. Measured on WAE 72: the "
@@ -101,8 +107,8 @@ WAYS = (
      "than through the service manager"),
     ("shellout", (),
      "a shell command and no launcher switch at all, to see whether the "
-     "launcher starts the browser through a shell rather than exec'ing it"),
-)
+     "launcher starts the browser through a shell rather than exec'ing it"),)
+
 
 # Ways whose switch list cannot execute anything by itself, but that carry the
 # script anyway because what is being tested is whether something else runs it.
@@ -141,7 +147,11 @@ def switches(way, flag, server, port, cdp_port=PORT, name=None):
     exactly like a round where nothing ran, and that is the distinction this
     whole command exists to make.
     """
-    parts = ["--remote-debugging-port=%d" % cdp_port]
+    # --enable-automation makes `Browser.getBrowserCommandLine` answer, which
+    # is the only way to see what the launcher did with what we stored - and
+    # it answers on a unit whose renderers are all dying, which is the unit
+    # this command exists for.
+    parts = ["--remote-debugging-port=%d" % cdp_port, control.AUTOMATION]
     parts += [s % {"flag": flag} for s in way]
     out = " ".join(parts)
     if name in NEVER_SCRIPT:
@@ -163,6 +173,80 @@ def switches(way, flag, server, port, cdp_port=PORT, name=None):
                                               err=control.ERR_PATH),
                    control.SCRIPT_PATH, run))
     return out
+
+
+# Read-only CLI commands worth the one login they cost, with why. `system
+# messages` is the one that matters: it is the hub's own log, and it does not
+# need this computer to be reachable on udp/5514 the way the syslog stream
+# does - which is one of the two reasons a run comes back with nothing.
+HARVEST = (
+    ("system messages", "the unit's own log, from the unit itself"),
+    ("system netstat", "what is listening, so two browsers over one "
+                       "debugging port show up as two"),
+    ("system checkcorefiles", "whether anything on it has been dumping core"),
+    ("show version", "the firmware, as the CLI spells it"),
+    ("devtools show-cmdline-switch", "what is stored right now"),
+)
+# How much of the hub's own log to keep. Its own dump can be thousands of
+# lines and the end is the part that is about this run.
+HARVEST_LINES = 400
+
+
+def harvest(host, passwords):
+    """Read what the CLI will give for free. Returns [(command, text)].
+
+    On a session of its own, and closed afterwards whatever happens: one of
+    these commands may page, and a session left in a pager would cost every
+    round after it.
+    """
+    out = []
+    log.step("what the unit's own CLI says, before anything is set")
+    session = None
+    try:
+        session, _pw = cli.login(host, passwords)
+    except Exception as e:
+        log.warn("could not log in to read any of it: %s" % str(e)[:120])
+        return out
+    try:
+        for cmd, why in HARVEST:
+            try:
+                got = session.run(cmd, total=45, require=False) or ""
+            except Exception as e:
+                got = "(failed: %s)" % str(e)[:120]
+            lines = got.splitlines()
+            if len(lines) > HARVEST_LINES:
+                got = "\n".join(["(the first %d of %d lines dropped)"
+                                 % (len(lines) - HARVEST_LINES, len(lines))]
+                                + lines[-HARVEST_LINES:])
+            out.append((cmd, got))
+            log.info("%-28s %d bytes" % (cmd, len(got)))
+            log.debug("%s -> %s" % (cmd, got[:400].replace("\n", " | ")))
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+    return out
+
+
+def look_around(host, passwords):
+    """Read the unit's own files through the browser this round left open.
+
+    Nothing is executed and nothing is changed: the round already set the
+    debugging port, and a `file://` page renders what it is pointed at.
+    Returns {path: text}, with the switch file's real path under
+    "switch_file" when the unit named it.
+    """
+    log.step("what the unit says about itself, through its own browser")
+    got = peek.read_now(host, list(peek.DEFAULT)) or {}
+    if not got:
+        log.info("nothing on its debugging port would read a file, so none of "
+                 "this could be read")
+        return got
+    named = peek.say_findings(got)
+    if named:
+        got["switch_file"] = named
+    return got
 
 
 def _fits(text):
@@ -213,7 +297,10 @@ def _restart_and_wait(host):
 class Round:
     """What one way in did, in the three terms that cannot be confused."""
 
-    def __init__(self, name, why, sent, can_exec=False):
+    def __init__(self, name, why, sent, can_exec=False, passwords=None):
+        # Needed to borrow a working browser when this round's own has no
+        # page, which is exactly when the trace matters.
+        self.passwords = list(passwords or [])
         # Whether this way could execute anything at all. `plain` and `subpath`
         # cannot, by design - they are there to show what the unit does without
         # a hook - so "nothing executed" is the expected result for them and
@@ -237,6 +324,14 @@ class Round:
         # about, or None when there was no trace to read.
         self.shell_ran = None
         self.shell_said = ""
+        # The browser's own command line, and what this firmware did to the
+        # switches we stored - read from the browser, not inferred from
+        # whether a renderer lived.
+        self.argv = None
+        self.argv_why = None
+        self.split = []
+        # The hub's own record of the child processes this round launched.
+        self.children = []
 
     @property
     def tested(self):
@@ -294,6 +389,11 @@ def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
 
     rounds = []
     lines = []
+    told = []
+    seen = {}
+    # The path the payload has to be written to. Taken from the unit itself
+    # the moment it will say, rather than assumed for every round.
+    flag = control.FLAG_PATH
     with syslog.Capture(host, on_line=lines.append, loud=True) as cap:
         # A serve directory of its own: `Control` falls back to the working
         # directory, which once left the page it serves sitting in the repo.
@@ -303,6 +403,7 @@ def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
             url = "http://%s:%d/oob" % (ctl.advertise, ctl.port)
             was = _settings_now(host)
             try:
+                told = harvest(host, passwords)
                 wanted = [w.strip() for w in only.split(",")] if only else None
                 # Before the first round as well, so the baseline is from a
                 # fresh boot whatever an earlier run left armed on the unit.
@@ -310,9 +411,9 @@ def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
                 for name, way, why in WAYS:
                     if wanted and name not in wanted:
                         continue
-                    sent = switches(way, control.FLAG_PATH,
+                    sent = switches(way, flag,
                                     ctl.advertise, ctl.port, name=name)
-                    r = Round(name, why, sent,
+                    r = Round(name, why, sent, passwords=passwords,
                               can_exec=name not in NEVER_SCRIPT
                               and any("prefix" in w or "launcher" in w
                                       for w in way))
@@ -332,6 +433,16 @@ def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
                             log.warn("%s: %s" % (name, r.verdict))
                             continue
                     _one(host, ctl, passwords, r, url, lines, seconds)
+                    if r.rendered and not seen:
+                        # This round left a browser with a page, which is the
+                        # only thing the reads below need.
+                        seen = look_around(host, passwords)
+                        if seen.get("switch_file"):
+                            flag = seen["switch_file"]
+                    # Written after every round: two runs on the unit this
+                    # exists for ended before the end and left nothing to
+                    # send on.
+                    _write(rounds, host, out, told, seen)
                     # A round that did not draw leaves the launcher restarting
                     # the browser, and the next round would inherit that.
                     dirty = not r.rendered
@@ -339,7 +450,7 @@ def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
                 log.step("putting this unit back")
                 _restore(host, passwords, was)
     shutil.rmtree(servedir, ignore_errors=True)
-    _report(rounds, host, out)
+    _report(rounds, host, out, told, seen)
     return rounds
 
 
@@ -394,6 +505,21 @@ def _one(host, ctl, passwords, r, url, lines, seconds):
         if ctl.script_fetches > before[1]:
             log.ok("the switch file executed - this is the way in")
             break
+    r.argv, r.argv_why = control.browser_argv(host, PORT)
+    if r.argv:
+        r.split = control.how_it_split(r.sent, r.argv)
+        log.info("its browser was started with %d arguments" % len(r.argv))
+        for tok, verdict in r.split:
+            if verdict != "whole":
+                log.warn("    %-8s %s" % (verdict, tok[:120]))
+            else:
+                log.debug("    %-8s %s" % (verdict, tok[:120]))
+    else:
+        log.debug("the browser would not say what it was started with: %s"
+                  % r.argv_why)
+    r.children = job.child_report(lines[before[3]:])
+    for line in r.children:
+        log.info("    %s" % line)
     r.fetched_page = ctl.oob_fetches - before[0]
     r.ran_script = ctl.script_fetches - before[1]
     r.rendered = list(ctl.page_marks[before[2]:])
@@ -416,8 +542,20 @@ def _read_trace(host, r):
     byte into its trace file before it tries to download anything, so the
     file's first byte is the answer, and the rest is the download's complaint.
     """
-    from . import peek
     got = peek.read_now(host, [control.ERR_PATH], port=PORT)
+    if not got:
+        # The state the trace exists for: this round's browser has no page,
+        # so nothing on its debugging port will read a file. /tmp outlives a
+        # browser restart, so lend it the debugging port alone for a moment
+        # and read the trace with a browser that works.
+        log.info("nothing on its debugging port would read the trace, so "
+                 "borrowing a browser that works")
+        try:
+            got = peek.run(host, r.passwords or [], paths=[control.ERR_PATH],
+                           cmdline=False, find=False) or {}
+        except Exception as e:
+            log.debug("could not borrow a browser: %s" % e)
+            got = {}
     err = got.get(control.ERR_PATH)
     if err is None:
         log.debug("no trace file to read on %s" % host)
@@ -535,6 +673,17 @@ def _conclusion(rounds):
                         % (", ".join(r.name for r in shells),
                            ": %s" % said.replace(chr(10), " | ")[:200]
                            if said else ", and the unit said nothing about why"))
+    # The subpath round read the right way round: with it set, every child is
+    # exec'd from a file with no execute bit, so a unit that still renders is
+    # one whose browser never looked at the switch - and the shipped shape
+    # needs it.
+    sub = next((r for r in rounds if r.name == "subpath" and r.tested), None)
+    if sub is not None and sub.rendered:
+        return ("warn", "this unit's browser renders with "
+                        "--browser-subprocess-path pointing at a file it "
+                        "cannot execute, so it is ignoring that switch. No way "
+                        "in that needs it can work here, and the quoted shapes "
+                        "are the only ones left.")
     drew = [r for r in rounds if r.rendered]
     hooks = [r for r in rounds if r.can_exec and r.tested]
     if drew and not hooks:
@@ -558,6 +707,16 @@ def _conclusion(rounds):
                     "this tool")
 
 
+_ONCE = {}
+
+
+def _once(host):
+    """One report path per run, so writing it per round overwrites itself."""
+    if host not in _ONCE:
+        _ONCE[host] = report_path()
+    return _ONCE[host]
+
+
 def report_path():
     """Where the report goes when nobody says. Beside the program if it can."""
     base = (state.program_dir() if state._writable(state.program_dir())
@@ -565,13 +724,22 @@ def report_path():
     return os.path.join(base, NAME % time.strftime("%Y%m%d-%H%M%S"))
 
 
-def _report(rounds, host, out):
+def _report(rounds, host, out, told=(), seen=None):
     log.step("what this unit does with each way in")
     for r in rounds:
         log.info("%-9s %s" % (r.name, r.verdict))
     how, what = _conclusion(rounds)
     {"ok": log.ok, "warn": log.warn, "fail": log.fail}[how](what)
-    out = out or report_path()
+    path = _write(rounds, host, out, told, seen)
+    if path:
+        log.ok("written to %s" % path)
+        log.info("send that file - it names no password")
+
+
+def _write(rounds, host, out, told=(), seen=None):
+    """Put everything known so far in the file. Returns where, or None."""
+    _, what = _conclusion(rounds)
+    out = out or _once(host)
     nl = chr(10)
     try:
         with open(out, "w", encoding="utf-8", newline=nl) as f:
@@ -585,11 +753,27 @@ def _report(rounds, host, out):
                 f.write("          sent: %s%s" % (r.sent, nl))
                 f.write("          page fetched %d, rendered %s, script run %d%s"
                         % (r.fetched_page, r.rendered or "no", r.ran_script, nl))
+                if r.argv:
+                    f.write("          the browser was started with: %s%s"
+                            % (" ".join(r.argv), nl))
+                    for tok, verdict in r.split:
+                        f.write("            %-8s %s%s" % (verdict, tok, nl))
+                elif r.argv_why:
+                    f.write("          the browser would not say what it was "
+                            "started with: %s%s" % (r.argv_why, nl))
+                for line in r.children:
+                    f.write("          %s%s" % (line, nl))
                 for label, n in sorted(r.tells.items()):
                     f.write("          %-18s %d%s" % (label, n, nl))
                 f.write(nl)
-            f.write("%s%s" % (what, nl))
-        log.ok("written to %s" % os.path.abspath(out))
-        log.info("send that file - it names no password")
+            f.write("%s%s%s" % (what, nl, nl))
+            for path, text in sorted((seen or {}).items()):
+                f.write("---- %s%s%s%s" % (path, nl, (text or "").rstrip(), nl))
+                f.write(nl)
+            for cmd, text in told or ():
+                f.write("---- %s%s%s%s" % (cmd, nl, (text or "").rstrip(), nl))
+                f.write(nl)
+        return os.path.abspath(out)
     except OSError as e:
         log.warn("could not write the report to %s: %s" % (out, e))
+        return None

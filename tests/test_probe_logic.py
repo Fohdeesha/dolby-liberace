@@ -139,6 +139,32 @@ def main():
     has("a run of harmless rounds only claims what it saw", what,
         "No way of executing anything was tried")
 
+    print("\nthe subpath round, read the right way round")
+    # --browser-subprocess-path with no prefix makes every child exec the
+    # switch file, which has no execute bit: it breaks rendering on every
+    # firmware, the one the unlock works on included. So a unit that still
+    # renders with it set is one whose browser ignored the switch - and three
+    # releases went the other way on exactly this round.
+    how, what = probe._conclusion([mk("plain", can_exec=False, rendered=["x"]),
+                                   mk("subpath", can_exec=False, rendered=["x"]),
+                                   mk("renderer")])
+    has("a unit that renders with it set is ignoring it", what,
+        "ignoring that switch")
+    how, what = probe._conclusion([mk("plain", can_exec=False, rendered=["x"]),
+                                   mk("subpath", can_exec=False, rendered=[]),
+                                   mk("renderer")])
+    check("and one that stops rendering is not accused of that",
+          "ignoring that switch" in what, False)
+
+    print("\nevery round can be read back off the browser")
+    from liberace.engine import control as _c
+    for name, way, _why in probe.WAYS:
+        sent = probe.switches(way, "/f", "10.0.0.1", 8399, name=name)
+        if _c.AUTOMATION not in sent:
+            FAILED.append("%s cannot be read back" % name)
+    print("  %-56s %s" % ("each round carries the switch that opens the argv",
+                          "ok" if not FAILED else "see above"))
+
     print("")
     if FAILED:
         print("%d FAILED: %s" % (len(FAILED), ", ".join(FAILED)))

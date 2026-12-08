@@ -39,9 +39,47 @@ DEFAULT = (
     # differ between firmware generations.
     "/usr/bin/vh-x-session",
     control.FLAG_PATH.rsplit("/", 1)[0] + "/",   # does the switch file exist?
+    control.FLAG_PATH,                           # and does it hold what we sent?
     "/usr/dolby/data/",
-    "/proc/version",
+    # Which of the payload's downloads this unit could even run. The chain
+    # names programs; a listing says whether they are there.
+    "/bin/",
+    "/usr/bin/",
+    # What the payload's own shell last said, if it ran at all.
+    control.ERR_PATH,
 )
+# Not /proc: its files are zero length and this browser renders nothing for
+# them. Measured on K0008009 - /proc/version, /proc/self/cmdline and
+# /proc/self/environ all came back empty through a browser that renders
+# /bin/ perfectly.
+
+# What the payload's download chain needs one of, and the other ways out.
+DOWNLOADERS = ("busybox", "wget", "curl", "python3", "nc", "tftp", "ftpget")
+
+
+def programs_in_listing(text):
+    """The names in a rendered directory listing.
+
+    The browser renders a directory as `Index of /bin/`, a parent link, a
+    header row, then one tab-separated row per entry.
+    """
+    out = set()
+    for line in (text or "").splitlines():
+        name = line.split("\t", 1)[0].strip()
+        if not name or name.startswith(("Index of", "[parent", "Name")):
+            continue
+        out.add(name.rstrip("/"))
+    return out
+
+
+def downloaders_present(read):
+    """Which of the payload's downloads a unit has, out of the listings read."""
+    have = {}
+    for d in ("/bin/", "/usr/bin/"):
+        for name in programs_in_listing(read.get(d)):
+            if name in DOWNLOADERS:
+                have.setdefault(name, []).append(d + name)
+    return have
 
 # How the launcher's init script names the switch file. Any path it tests for
 # readability or reads is a candidate; on WAE 72 the line is
@@ -251,36 +289,6 @@ def _put_back(host, passwords, was):
         log.debug("could not put the app settings back: %s" % e)
 
 
-def browser_command_line(cdp, limit=8):
-    """What the browser was really started with, out of /proc.
-
-    The launcher logs its own command line, but the hub's syslog truncates the
-    line long before our switches appear, so this is the only way to see
-    whether they reached it.
-    """
-    text = cdp.read("/proc/", settle=1.0) or ""
-    pids = sorted({int(n) for n in re.findall(r"\b(\d{1,6})\b", text)})
-    if len(pids) < 5:
-        # Measured on K0008009: this browser renders a listing for an ordinary
-        # directory and nothing at all for /proc, so the walk below would spend
-        # a minute reading empty files. Say so and stop.
-        log.info("this unit's browser will not render /proc, so the browser's "
-                 "own command line cannot be read this way")
-        return {}
-    out = {}
-    for pid in pids:
-        comm = (cdp.read("/proc/%d/comm" % pid, settle=0.4) or "").strip()
-        if comm in ("wal-e", "tal-e", "gui") and comm not in out:
-            raw = cdp.read("/proc/%d/cmdline" % pid, settle=0.9) or ""
-            out[comm] = raw
-            log.info("%s (pid %d) was started with:" % (comm, pid))
-            for part in raw.replace(" --", "\n--").splitlines():
-                log.info("    %s" % part[:200])
-        if len(out) >= 3 or pid > 60000:
-            break
-    return out
-
-
 def run(host, passwords, paths=None, cmdline=True, find=True):
     """Read what a unit says about itself. Returns {path: text}."""
     paths = list(paths or DEFAULT)
@@ -365,12 +373,17 @@ def run(host, passwords, paths=None, cmdline=True, find=True):
                     got["switch_file"] = find_switch_file(host, passwords, cdp=cdp)
                 except Exception as e:
                     log.warn("the search for the switch file stopped: %s" % e)
+            say_downloaders(got)
             if cmdline:
                 log.step("what its browser was started with")
-                try:
-                    got["cmdline"] = browser_command_line(cdp)
-                except Exception as e:
-                    log.warn("could not read the browser's command line: %s" % e)
+                argv, why = control.browser_argv(host, PORT)
+                if argv:
+                    got["cmdline"] = " ".join(argv)
+                    log.info("%d arguments:" % len(argv))
+                    for a in argv:
+                        log.info("    %s" % a[:200])
+                else:
+                    log.warn("the browser would not say: %s" % why)
         finally:
             try:
                 cdp.close()
@@ -379,6 +392,54 @@ def run(host, passwords, paths=None, cmdline=True, find=True):
         return got
     finally:
         _put_back(host, passwords, was)
+
+def say_findings(got):
+    """Say what a read of a unit's own files means. Returns its switch file.
+
+    The two questions that follow a run where nothing came back, both of them
+    answers rather than inferences: a firmware that keeps its switch file
+    somewhere else is being told to run a file that is not there, and a unit
+    with none of the chain's programs cannot download whatever else is right.
+    """
+    if not got:
+        return None
+    named = switch_file_from_script(got.get("/etc/init.d/vh-gui") or "")
+    if named:
+        if named == control.FLAG_PATH:
+            log.ok("its own launcher names the switch file %s, which is where "
+                   "this tool writes it" % named)
+        else:
+            log.warn("its own launcher names the switch file %s, NOT the %s "
+                     "this tool writes - so nothing stored there was ever read"
+                     % (named, control.FLAG_PATH))
+            log.info("run it again with --flag-path %s" % named)
+    held = got.get(control.FLAG_PATH)
+    if held is not None:
+        held = held.strip()
+        log.info("%s holds %d characters%s"
+                 % (control.FLAG_PATH, len(held),
+                    "" if held else " - it is empty"))
+    say_downloaders(got)
+    return named
+
+
+def say_downloaders(got):
+    """Say which of the payload's downloads this unit could run."""
+    if not any(got.get(d) for d in ("/bin/", "/usr/bin/")):
+        return
+    have = downloaders_present(got)
+    log.step("what this unit could download with")
+    for name in DOWNLOADERS:
+        where = have.get(name)
+        log.info("    %-8s %s" % (name, ", ".join(where) if where else "not there"))
+    if "busybox" not in have and "wget" not in have:
+        log.warn("neither busybox nor wget is on this unit, so the payload's "
+                 "chain has nothing to download with. `--fetch devtcp` needs "
+                 "no program at all and is the one to use here")
+    elif "busybox" in have and "/bin/busybox" not in have["busybox"]:
+        log.info("busybox is not in /bin on this unit, which the chain also "
+                 "tries by absolute path")
+
 
 # Where a switch file might live. The first is where WAE 72 keeps it; the rest
 # are the places a build that moved it would plausibly have put it.

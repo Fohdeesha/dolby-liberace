@@ -120,6 +120,50 @@ HUB_TELLS = (
 )
 
 
+# How every CEF process in the hub's log announces its own command line.
+# `wal-e` logs it from the CEF callback that every process gets, so the line
+# appears once per process, under that process's own pid.
+CEF_ARGS = re.compile(r"CEF : ([a-z-]*), args: (.*)$")
+
+
+def child_launches(lines):
+    """Which of the browser's children reached CEF code, and how.
+
+    Returns {type: [argv0, ...]} with the browser itself under "browser".
+    The syslog truncates these lines well before our own switches appear, so
+    what is read here is the beginning: the process type and the program.
+    """
+    out = {}
+    for ln in lines:
+        m = CEF_ARGS.search(ln.rstrip())
+        if not m:
+            continue
+        kind = m.group(1) or "browser"
+        args = m.group(2).strip()
+        out.setdefault(kind, []).append(args)
+    return out
+
+
+def child_report(lines):
+    """What the child launches add up to, as lines worth printing."""
+    got = child_launches(lines)
+    if not got:
+        return []
+    out = []
+    for kind in sorted(got):
+        shots = got[kind]
+        argv0 = sorted({a.split(" ", 1)[0] for a in shots})
+        out.append("%-12s %d started, as %s" % (kind, len(shots),
+                                                ", ".join(argv0)))
+    if "renderer" not in got:
+        out.append("no renderer process ever reached the browser's own code, "
+                   "so none was launched or none survived its prefix")
+    elif any("--no-zygote" in a for a in got["renderer"]):
+        out.append("the renderers carry --no-zygote, which this browser only "
+                   "adds when a renderer command prefix was accepted")
+    return out
+
+
 def read_hub_log(lines):
     """What the unit's own log says about why nothing ran, as (label, n, why).
 
@@ -918,8 +962,12 @@ class Job:
         necessarily every firmware's, and naming a path that is not there is
         indistinguishable - from off the unit - from the payload simply not
         running.
+
+        What the unit's own launcher script says beats the default, because it
+        is the unit saying it; what the operator passed beats both.
         """
-        return getattr(self.opt, "flag_path", None) or control.FLAG_PATH
+        return (getattr(self.opt, "flag_path", None)
+                or self.st.get("flag_path") or control.FLAG_PATH)
 
     @property
     def fetch(self):
@@ -1025,8 +1073,13 @@ class Job:
             log.info("its debugging port is closed as well, so the browser never "
                      "picked up the command line we stored for it")
             return "shape"
-        paths = [control.ERR_PATH, control.SCRIPT_PATH]
-        if expect:
+        # The trace first, then everything a silent run needs explaining:
+        # where this firmware keeps its switch file and what it could have
+        # downloaded with. Reading them here costs ten seconds of a run that
+        # has already failed.
+        paths = [control.ERR_PATH, control.SCRIPT_PATH] + [
+            p for p in peek.DEFAULT if p != control.ERR_PATH]
+        if expect and self.flag_path not in paths:
             paths.append(self.flag_path)
         got = peek.read_now(self.host, paths)
         if not got:
@@ -1046,6 +1099,10 @@ class Job:
             except Exception as e:
                 log.debug("could not borrow a browser: %s" % e)
                 got = {}
+        self.say_browser_argv(expect)
+        named = peek.say_findings(got)
+        if named and named != self.flag_path:
+            self.st.set(flag_path=named)
         err = got.get(control.ERR_PATH)
         script = got.get(control.SCRIPT_PATH)
         # What the hub really stored, which no unit has ever confirmed except
@@ -1095,6 +1152,55 @@ class Job:
             log.warn("and it said nothing about why")
         return "fetch"
 
+    def say_browser_argv(self, expect=None):
+        """Print the browser's own command line, and what it did to ours.
+
+        The only reading of this that is not an inference. Our switches are
+        not on `/proc/<pid>/cmdline` - wal-e appends them to its own command
+        line inside the process - the hub's syslog truncates its line before
+        they appear, and /proc cannot be read through the browser. This asks
+        the browser, over the websocket it serves whether or not any renderer
+        is alive.
+        """
+        argv, why = control.browser_argv(self.host, CDP_PORT)
+        if not argv:
+            log.info("the browser would not say what it was started with: %s"
+                     % why)
+            if why and "automation" in why.lower():
+                log.info("that is the switch this tool stores anyway, so a "
+                         "unit that says this is running an older command "
+                         "line than the one we just set")
+            return None
+        ours = [a for a in argv if a in (expect or "")] if expect else []
+        log.info("the browser was started with %d arguments, %d of them ours"
+                 % (len(argv), len(ours)))
+        log.debug("browser argv: %s" % " ".join(argv))
+        if not expect:
+            return argv
+        verdicts = control.how_it_split(expect, argv)
+        bad = [(t, v) for t, v in verdicts if v != "whole"]
+        for tok, verdict in verdicts:
+            log.debug("    %-10s %s" % (verdict, tok[:120]))
+        if not bad:
+            log.ok("every switch we stored reached the browser whole, so the "
+                   "launcher splits the file the way a shell would")
+            return argv
+        for tok, verdict in bad:
+            if verdict == "quoted":
+                log.warn("this firmware does NOT take the quotes off: the "
+                         "browser got %s, so the program named inside it does "
+                         "not exist and every child through it dies"
+                         % tok[:120])
+            elif verdict == "split":
+                log.warn("%s arrived without its second word, so this "
+                         "firmware drops the quotes and splits the value"
+                         % tok.split(" ", 1)[0])
+            else:
+                log.warn("%s never reached the browser at all, so this "
+                         "firmware keeps only the switches it knows"
+                         % tok.split("=", 1)[0])
+        return argv
+
     def _why_no_agent(self, ctl):
         """Say which of the two things went wrong, because the cures differ.
 
@@ -1115,6 +1221,8 @@ class Job:
         # shape being tried is only written to state once it has worked, so a
         # rebuild here would count the characters of a different shape.
         self.hint = self.ask_the_unit(self.last_payload)
+        for line in child_report(self.hub_lines):
+            log.info(line)
         told = read_hub_log(self.hub_lines)
         if told:
             log.warn("the unit's own log says why, %d lines of it:"
@@ -1625,20 +1733,34 @@ class Job:
             except Exception as e:
                 log.warn("could not set %s: %s" % (name, e))
 
-        # Each of these only exists on some firmware, so ask for them by name
-        # and let the ones this build does not have fail quietly.
-        for method, args in (("setUrl", [url]), ("setOobUrl", [url]),
-                             ("startWale", None), ("restartWale", None),
-                             ("restart", None)):
+        # Setting the URL is enough on its own: the launcher's own retry loop
+        # picks it up, and it restarts the browser by itself about five
+        # seconds after the switch file changes (measured on both firmware
+        # generations in their own logs).
+        #
+        # `startWale` and `restartWale` are NOT the same call on WAE 67, and
+        # asking for both gave K0005169 two browsers in the same second, a
+        # debugging port one of them could not bind, and a reload loop that
+        # went round 29 times. So: at most one restart, and only when there is
+        # no browser to take the URL.
+        for method, args in (("setUrl", [url]), ("setOobUrl", [url])):
             try:
                 chan.call("appManager", method, args)
                 log.debug("called appManager.%s" % method)
             except Exception as e:
                 log.debug("appManager.%s: %s" % (method, e))
+        if control.browser_answers(self.host, CDP_PORT):
+            log.info("its browser is already running, so it is left alone to "
+                     "take the URL - two of them fight over the debugging port")
+        else:
+            try:
+                chan.call("appManager", "restartWale", None)
+                log.debug("called appManager.restartWale")
+            except Exception as e:
+                log.debug("appManager.restartWale: %s" % e)
         chan.close()
-        log.ok("pointed its app at %s and restarted it; the page reports back "
-               "what loaded it, so we see whether anything is really rendering "
-               "it" % url)
+        log.ok("pointed its app at %s; the page reports back what loaded it, "
+               "so we see whether anything is really rendering it" % url)
 
     def _put_settings_back(self):
         """Undo what `_make_it_draw` changed, because it is free to.

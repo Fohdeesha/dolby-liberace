@@ -153,6 +153,10 @@ def draws():
 
     print("\na hub whose browser has no page")
     real = _job.dapi
+    real_answers = _job.control.browser_answers
+    # Nothing in this test may touch the network: the host is a documentation
+    # address and every probe of it costs the suite a timeout.
+    _job.control.browser_answers = lambda *a, **k: None
     factory = FakeHub({"Device.SetupCompleted": False,
                        "Device.App.Status": "NOT_APPLICABLE",
                        "Device.WAEVersion": "67-3396.14",
@@ -177,6 +181,14 @@ def draws():
         check("and the out-of-box URL too",
               factory.values["Dvms.HubApp.OobUrl"], url)
         check("it restarts the app", "restartWale" in factory.calls, True)
+        # `startWale` and `restartWale` are not the same call on WAE 67, and
+        # asking for both gave K0005169 two browsers in the same second, a
+        # debugging port one of them could not bind, and a reload loop that
+        # went round 29 times.
+        check("but never asks for a start as well",
+              "startWale" in factory.calls, False)
+        check("nor for the whole app manager to restart",
+              "restart" in factory.calls, False)
         # five reads, three writes and five method calls used to be thirteen
         # connections, each one costing the hub its entire object model
         check("and it did it all on one connection", factory.opened, 1)
@@ -227,8 +239,27 @@ def draws():
         j3._put_settings_back()
         check("and they are still put back",
               stuck.values["Dvms.HubApp.Url"], "http://old/")
+        # A browser that is already running takes the URL by itself. Restarting
+        # it is what leaves two of them fighting over the debugging port.
+        up = FakeHub({"Device.SetupCompleted": True,
+                      "Device.App.Status": "NOT_APPLICABLE",
+                      "Device.WAEVersion": "67-3396.14",
+                      "Features.OperationMode": "DUALMODE",
+                      "Dvms.HubApp.Url": "http://old/",
+                      "Dvms.HubApp.OobUrl": ""})
+        FakeDapi.Dapi = FakeDapi.Session = up
+        _job.control.browser_answers = lambda *a, **k: "Chrome/67.0.3396.79"
+        j4 = _job.Job.__new__(_job.Job)
+        j4.host = "192.0.2.9"
+        j4.st = FakeState()
+        j4._make_it_draw(FakeCtl(advertise="192.0.2.1", port=8399))
+        check("a running browser is given the URL and left alone",
+              up.values["Dvms.HubApp.Url"], "http://192.0.2.1:8399/oob")
+        check("and nothing of ours restarts it",
+              [c for c in up.calls if "Wale" in c or c == "restart"], [])
     finally:
         _job.dapi = real
+        _job.control.browser_answers = real_answers
 
 
 def writers():
@@ -271,6 +302,7 @@ def asking_the_unit():
         j.host = "192.168.1.220"
         j.opt = job.Options()
         j.hint = None
+        j.st = FakeState()
         got = {}
         if err is not None:
             got[control.ERR_PATH] = err
@@ -281,6 +313,10 @@ def asking_the_unit():
         return j
 
     real_read, real_open = peek.read_now, job.identify.tcp_open
+    real_argv = job.control.browser_argv
+    # Nothing here may reach the network: the browser's own command line is a
+    # real read against a real unit, and the host here is somebody's printer.
+    job.control.browser_argv = lambda *a, **k: (None, "not in a test")
     try:
         check("a shell that ran and could not download says so",
               fake(err=control.SHELL_RAN).ask_the_unit(), "fetch")
@@ -303,6 +339,7 @@ def asking_the_unit():
               j.ask_the_unit(), None)
     finally:
         peek.read_now, job.identify.tcp_open = real_read, real_open
+        job.control.browser_argv = real_argv
 
 
 def reading_it_back():
