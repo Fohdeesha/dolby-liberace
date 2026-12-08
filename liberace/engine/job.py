@@ -1056,7 +1056,10 @@ class Job:
         """
         try:
             with self._session() as sess:
-                sess.run("devtools set-cmdline-switch %s" % cli.quote_arg(""),
+                # A space, not an empty argument: epsh answers an empty one
+                # by writing the word `<string>` into the file (measured).
+                sess.run("devtools set-cmdline-switch %s"
+                         % cli.quote_arg(control.CLEAR),
                          total=40, require=False)
             self.st.set(payload_set=False)
             log.ok("the switch file is empty again, so the unit is as it was")

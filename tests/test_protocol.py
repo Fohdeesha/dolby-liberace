@@ -99,8 +99,16 @@ def main(dumps):
     check("and says so if it is not",
           "/m/nobrowser" in control.run_script("10.0.0.1", 8399), True)
     check("payload has no newline", "\n" in pay, False)
-    check("no cdp port when asked", "--remote-debugging-port" in
-          control.payload("10.0.0.1", 8399, cdp_port=0), False)
+    # Asking for no debugging port used to be a feature. wal-e reads the
+    # switch file only if "remote-debugging-port" is somewhere in it -
+    # measured in the binary - so a payload without it is one the hub never
+    # looks at, and building one is refused rather than sent.
+    try:
+        control.payload("10.0.0.1", 8399, cdp_port=0)
+        check("a payload with no debugging port is refused", "it was built", True)
+    except ValueError as e:
+        check("a payload with no debugging port is refused",
+              control.CDP_SWITCH in str(e), True)
 
     # There is no length the hub silently enforces. It looked like there was
     # one because `show-cmdline-switch` truncates its own output at about 255
@@ -255,13 +263,24 @@ def main(dumps):
     check("the chain tries busybox by absolute path as well as by name",
           "/bin/busybox wget" in pay and pay.count("busybox wget"), 2)
     check("and wget the same way",
-          "/usr/bin/wget -qO" in pay and "= wget -qO" in pay, True)
+          "/usr/bin/wget -T3 -qO" in pay and "= wget -T3 -qO" in pay, True)
     # The socket download needs nothing on the unit, but a connect that is
     # dropped rather than refused blocks the renderer for as long as the
     # kernel keeps trying - and a blocked port is the case it would be
     # reached for.
     for way in control.EXITS_ON_FAIL:
         check("%s is kept out of the chain" % way, way in control.CHAIN, False)
+    # A download in the switch file runs inside a renderer the browser is
+    # waiting for, and the launcher gives up on an app that has not loaded in
+    # about fifteen seconds. busybox wget's own timeout is 900.
+    check("every download in the chain is given a short timeout",
+          all("-T3" in control.FETCHERS[w] for w in control.CHAIN), True)
+    # An empty argument is not an empty file: epsh writes the word <string>
+    # into it, so the switch file was never actually cleared.
+    check("clearing the switch file writes something, not nothing",
+          bool(control.CLEAR.strip()) is False and len(control.CLEAR) > 0, True)
+    check("and what it writes is not read as a payload",
+          control.looks_like_payload(control.CLEAR), False)
 
     print("\nwhat the launcher did with what we stored")
     argv = ["--remote-debugging-port=9222", "--enable-automation",
@@ -314,6 +333,36 @@ def main(dumps):
     check("a log with none of those lines claims nothing",
           _j.child_report(["nothing to see"]), [])
 
+    print("\nreading a file off a unit through its browser")
+    from liberace.engine import peek as _pk
+    js = _pk.READ_JS % {"path": "/usr/bin/wal-e", "name": "wal-e",
+                        "server": "10.0.0.1", "port": 8399}
+    check("the page is told which file to read",
+          "file:///usr/bin/wal-e" in js, True)
+    check("and where to post it", "http://10.0.0.1:8399/upload/wal-e" in js, True)
+    # A cross-origin POST from a file:// page is refused unless it asks for no
+    # cors at all - measured: XHR fires onerror and a plain fetch throws
+    # TypeError: Failed to fetch, and nothing reaches the server.
+    check("the post asks for no cors, which is the only form that is sent",
+          "mode:'no-cors'" in js, True)
+    check("the bytes are kept on the page for the protocol to carry back",
+          "window.__c" in js and "btoa" in js, True)
+    check("the switch that lets a page read the unit is not in the payload",
+          control.FILE_ACCESS in control.payload("10.0.0.1", 8399), False)
+    # It IS in every probe round, because the binaries have to come back in
+    # the same run: a second command against the same unit waits three
+    # minutes for the hub to release the session the first one used.
+    from liberace.engine import probe as _pb
+    check("but it is in the probe's rounds, so one run gets the binaries too",
+          control.FILE_ACCESS in _pb.switches((), "/f", "10.0.0.1", 8399,
+                                              name="plain"), True)
+    # Git Bash rewrites an argument that starts with a slash, so the unit is
+    # asked for C:/Program Files/Git/usr/bin/wal-e and says nothing useful.
+    check("a path a Windows shell has rewritten is caught here",
+          _pk.mangled("C:/Program Files/Git/usr/bin/wal-e"), True)
+    check("and a real one is not", _pk.mangled("/usr/bin/wal-e"), False)
+    check("nor is a relative one let through", _pk.mangled("usr/bin/wal-e"), True)
+
     print("\nthe script the switch fetches, where length does not matter")
     sc = control.run_script("10.0.0.1", 8399)
     for piece in ("/m/here", "http://10.0.0.1:8399", "get /tmp/.dvh-agent /a",
@@ -324,7 +373,8 @@ def main(dumps):
     # Every download in the script went through `busybox wget` as well,
     # including the first marker, so a unit without it could not even say it
     # had got there.
-    for way in ("busybox wget", "wget -qO", "/dev/tcp", "curl", "python3 -c"):
+    for way in ("busybox wget", "wget -T3 -qO", "/dev/tcp", "curl",
+                "python3 -c"):
         if way not in sc:
             FAILED.append("the script cannot download with %s" % way)
     check("and each attempt has to have produced something",

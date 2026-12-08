@@ -380,11 +380,12 @@ def _cdp(r, host):
                 r.say("", "NONE - so no renderer exists, and the payload has "
                           "nothing to attach to. This is the blocking problem.")
         if path == "/json/version":
-            # The port being open proves `--remote-debugging-port` was applied
-            # and nothing else. wal-e parses the custom switches itself and
-            # has a whitelist, so a firmware that keeps that one and drops
-            # `--renderer-cmd-prefix` looks identical from out here - and the
-            # prefix is the whole payload.
+            # The port being open proves wal-e read the switch file - it
+            # looks for that switch name before it parses anything - and
+            # nothing else. Read out of the binary: there is no whitelist,
+            # every switch in the file is applied. So a firmware that keeps
+            # the port and drops the prefix still looks identical from out
+            # here, and the prefix is the whole payload.
             cmd = control.browser_command_line(host, CDP_PORT)
             if cmd:
                 r.say("started with", cmd[:300])

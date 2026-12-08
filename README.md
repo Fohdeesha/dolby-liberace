@@ -83,6 +83,7 @@ These should typically never be needed:
 | `diagnose` | everything about a unit in one file to send on. Writes nothing |
 | `probe` | ask a unit everything in one run: every way into its browser, its own log and files, where it keeps the browser's switch file, what it could download with. For firmware the unlock can't get root on. Writes a report after every round, and nothing to the flash |
 | `peek` | read a unit's own files through its browser, with no root and nothing run on it. Says where that unit keeps the browser's switch file |
+| `pull` | copy whole files off a unit the same way, binaries included - its `wal-e` is what decides what the switch file does, so a firmware nobody has becomes an offline question |
 | `where` | the folders it uses |
 
 Leave the address off and it sweeps the subnet. `bootorder` and `microcode` want a

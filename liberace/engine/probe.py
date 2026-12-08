@@ -151,7 +151,12 @@ def switches(way, flag, server, port, cdp_port=PORT, name=None):
     # is the only way to see what the launcher did with what we stored - and
     # it answers on a unit whose renderers are all dying, which is the unit
     # this command exists for.
-    parts = ["--remote-debugging-port=%d" % cdp_port, control.AUTOMATION]
+    # FILE_ACCESS does nothing unless a file:// page is loaded, which only
+    # this tool does, and it is what lets the unit's own binaries come back
+    # in the same run - every separate run costs three minutes of waiting for
+    # the hub to release the session the last one used.
+    parts = ["--remote-debugging-port=%d" % cdp_port, control.AUTOMATION,
+             control.FILE_ACCESS]
     parts += [s % {"flag": flag} for s in way]
     out = " ".join(parts)
     if name in NEVER_SCRIPT:
@@ -192,38 +197,105 @@ HARVEST = (
 HARVEST_LINES = 400
 
 
-def harvest(host, passwords):
-    """Read what the CLI will give for free. Returns [(command, text)].
+def harvest(session, out):
+    """Read what the CLI gives for free, on a session already open.
 
-    On a session of its own, and closed afterwards whatever happens: one of
-    these commands may page, and a session left in a pager would cost every
-    round after it.
+    Never on a session of its own: epsh holds one for about three minutes
+    after use, so a login for these reads is three minutes the first round
+    then spends waiting for our own hold to expire.
     """
-    out = []
-    log.step("what the unit's own CLI says, before anything is set")
-    session = None
-    try:
-        session, _pw = cli.login(host, passwords)
-    except Exception as e:
-        log.warn("could not log in to read any of it: %s" % str(e)[:120])
+    log.step("what the unit's own CLI says")
+    for cmd, why in HARVEST:
+        try:
+            got = session.run(cmd, total=45, require=False) or ""
+        except Exception as e:
+            got = "(failed: %s)" % str(e)[:120]
+        lines = got.splitlines()
+        if len(lines) > HARVEST_LINES:
+            got = "\n".join(["(the first %d of %d lines dropped)"
+                             % (len(lines) - HARVEST_LINES, len(lines))]
+                            + lines[-HARVEST_LINES:])
+        out.append((cmd, got))
+        log.info("%-28s %d bytes" % (cmd, len(got)))
+        log.debug("%s -> %s" % (cmd, got[:400].replace("\n", " | ")))
+    return out
+
+
+def what_was_left(host):
+    """What an earlier run left on the unit, read before this one clears it.
+
+    The trace file is the only thing that separates "the shell ran and could
+    not download" from "nothing ran at all", and the restart before the first
+    round takes /tmp with it. Nothing is set and nothing is executed: this
+    only reads, and only if a browser is already answering.
+    """
+    out = {}
+    if not control.browser_answers(host, PORT):
+        log.debug("no browser on tcp/%d yet, so nothing to read first" % PORT)
         return out
+    log.step("what the last run left on this unit")
+    got = peek.read_now(host, [control.ERR_PATH, control.SCRIPT_PATH,
+                               control.FLAG_PATH], port=PORT) or {}
+    err = (got.get(control.ERR_PATH) or "").strip()
+    if err.startswith(control.SHELL_RAN):
+        said = err[len(control.SHELL_RAN):].strip()
+        log.ok("a shell in this unit's switch file HAS run: %s holds the mark "
+               "an earlier run wrote" % control.ERR_PATH)
+        if said:
+            log.warn("and its download said: %s"
+                     % said.replace(chr(10), " | ")[:300])
+        else:
+            log.info("and it said nothing about the download, so that is as "
+                     "far as it got")
+    elif err:
+        log.info("%s holds something that is not ours: %s"
+                 % (control.ERR_PATH, err[:120]))
+    else:
+        log.info("no trace of an earlier payload's shell on this unit")
+    for path, text in got.items():
+        if text:
+            out["before this run, %s" % path] = text
+    argv, why = control.browser_argv(host, PORT)
+    if argv:
+        out["before this run, the browser's argv"] = " ".join(argv)
+        log.info("its browser is running with %d arguments" % len(argv))
+    else:
+        log.debug("the browser would not say its command line: %s" % why)
+    return out
+
+
+def fetch_binaries(host, ctl, outdir, paths=None):
+    """Copy the unit's own browser and busybox here, on the page this round
+    left open. Returns {path: local file}.
+
+    Off the unit, those two answer what no round can: what its wal-e does
+    with the quotes in the switch file, where it keeps that file, and whether
+    its busybox has a `wget` applet - which every download in the payload
+    goes through.
+    """
+    out = {}
     try:
-        for cmd, why in HARVEST:
+        pages = [t for t in peek.targets(host, port=PORT)
+                 if t.get("webSocketDebuggerUrl")]
+    except Exception as e:
+        log.debug("no page to copy anything with: %s" % e)
+        return out
+    if not pages:
+        return out
+    log.step("copying this unit's own binaries here, to read offline")
+    cdp = peek.Cdp(pages[0]["webSocketDebuggerUrl"], timeout=90.0)
+    try:
+        for path in (paths or peek.WORTH_PULLING):
             try:
-                got = session.run(cmd, total=45, require=False) or ""
+                local = peek.pull_one(cdp, ctl, path, outdir)
             except Exception as e:
-                got = "(failed: %s)" % str(e)[:120]
-            lines = got.splitlines()
-            if len(lines) > HARVEST_LINES:
-                got = "\n".join(["(the first %d of %d lines dropped)"
-                                 % (len(lines) - HARVEST_LINES, len(lines))]
-                                + lines[-HARVEST_LINES:])
-            out.append((cmd, got))
-            log.info("%-28s %d bytes" % (cmd, len(got)))
-            log.debug("%s -> %s" % (cmd, got[:400].replace("\n", " | ")))
+                log.warn("%s did not come off: %s" % (path, str(e)[:120]))
+                continue
+            if local:
+                out[path] = local
     finally:
         try:
-            session.close()
+            cdp.close()
         except Exception:
             pass
     return out
@@ -247,6 +319,20 @@ def look_around(host, passwords):
     if named:
         got["switch_file"] = named
     return got
+
+
+def _scratch():
+    """Where a run's own temporary files go: never the user's temp folder.
+
+    A run that is interrupted leaves its directory behind, and on at least one
+    machine every file left in temp costs seconds of the next sign-in.
+    """
+    where = os.path.join(state.data_root(), "run")
+    try:
+        os.makedirs(where, exist_ok=True)
+        return where
+    except OSError:
+        return None       # tempfile's own default, which is better than dying
 
 
 def _fits(text):
@@ -390,20 +476,25 @@ def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
     rounds = []
     lines = []
     told = []
+    # The free CLI reads go on the first session this run opens, whichever it
+    # is: the one that clears the switches before the restart, or the first
+    # round's own.
+    harvested = False
     seen = {}
+    looked = False
     # The path the payload has to be written to. Taken from the unit itself
     # the moment it will say, rather than assumed for every round.
     flag = control.FLAG_PATH
     with syslog.Capture(host, on_line=lines.append, loud=True) as cap:
         # A serve directory of its own: `Control` falls back to the working
         # directory, which once left the page it serves sitting in the repo.
-        servedir = tempfile.mkdtemp(prefix="liberace-probe-")
+        servedir = tempfile.mkdtemp(prefix="probe-", dir=_scratch())
         with control.Control(host, port=8399, servedir=servedir,
                              uploaddir=servedir) as ctl:
             url = "http://%s:%d/oob" % (ctl.advertise, ctl.port)
             was = _settings_now(host)
             try:
-                told = harvest(host, passwords)
+                seen.update(what_was_left(host))
                 wanted = [w.strip() for w in only.split(",")] if only else None
                 # Before the first round as well, so the baseline is from a
                 # fresh boot whatever an earlier run left armed on the unit.
@@ -425,20 +516,36 @@ def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
                         continue
                     if dirty and fresh:
                         # Clear our switches first, so it comes back up with
-                        # nothing of ours on its command line.
-                        _set_switches(host, passwords, "")
+                        # nothing of ours on its command line. The free reads
+                        # ride on this session, and before the restart, which
+                        # is what takes the unit's own log with it.
+                        _set_switches(host, passwords, control.CLEAR,
+                                      also=None if harvested else told)
+                        harvested = harvested or bool(told)
                         r.started_clean = _restart_and_wait(host)
                         dirty = False
                         if not r.started_clean:
                             log.warn("%s: %s" % (name, r.verdict))
                             continue
-                    _one(host, ctl, passwords, r, url, lines, seconds)
-                    if r.rendered and not seen:
+                    _one(host, ctl, passwords, r, url, lines, seconds,
+                         also=None if harvested else told)
+                    harvested = harvested or bool(told)
+                    if r.rendered and not looked:
                         # This round left a browser with a page, which is the
-                        # only thing the reads below need.
-                        seen = look_around(host, passwords)
-                        if seen.get("switch_file"):
-                            flag = seen["switch_file"]
+                        # only thing the reads below need. Merged rather than
+                        # assigned: what the last run left on the unit was read
+                        # before this one started and must not be dropped.
+                        looked = True
+                        found = look_around(host, passwords)
+                        seen.update(found)
+                        if found.get("switch_file"):
+                            flag = found["switch_file"]
+                        # And the binaries, which answer offline what no
+                        # round can answer at all.
+                        where = os.path.dirname(os.path.abspath(
+                            out or _once(host))) or "."
+                        for p, local in fetch_binaries(host, ctl, where).items():
+                            seen["copied, %s" % p] = local
                     # Written after every round: two runs on the unit this
                     # exists for ended before the end and left nothing to
                     # send on.
@@ -455,7 +562,7 @@ def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
 
 
 
-def _set_switches(host, passwords, text, tries=2):
+def _set_switches(host, passwords, text, tries=2, also=None):
     """Set the browser's switches, on a session of this round's own.
 
     One session for the whole probe does not last: after two or three commands
@@ -469,6 +576,11 @@ def _set_switches(host, passwords, text, tries=2):
             session, _pw = cli.login(host, passwords)
             session.run("devtools set-cmdline-switch %s" % cli.quote_arg(text),
                         total=30, require=False)
+            if also is not None:
+                # After the switch, never before: a session here stops reading
+                # after two or three commands, and losing a read costs a line
+                # of the report while losing the switch costs the round.
+                harvest(session, also)
             return True
         except Exception as e:
             log.debug("setting the switches (%d of %d): %s" % (n + 1, tries, e))
@@ -483,11 +595,11 @@ def _set_switches(host, passwords, text, tries=2):
     return False
 
 
-def _one(host, ctl, passwords, r, url, lines, seconds):
+def _one(host, ctl, passwords, r, url, lines, seconds, also=None):
     log.step("%s - %s" % (r.name, r.why))
     log.debug("switches: %s" % r.sent)
     before = (ctl.oob_fetches, ctl.script_fetches, len(ctl.page_marks), len(lines))
-    r.set_ok = _set_switches(host, passwords, r.sent)
+    r.set_ok = _set_switches(host, passwords, r.sent, also=also)
     if not r.set_ok:
         # Watch anyway: the command may have reached the hub and only the
         # read-back failed, which is how an earlier run threw away its own
@@ -505,6 +617,11 @@ def _one(host, ctl, passwords, r, url, lines, seconds):
         if ctl.script_fetches > before[1]:
             log.ok("the switch file executed - this is the way in")
             break
+    # Counted before anything is read off it: what the round did is what the
+    # readings below are interpreted against.
+    r.fetched_page = ctl.oob_fetches - before[0]
+    r.ran_script = ctl.script_fetches - before[1]
+    r.rendered = list(ctl.page_marks[before[2]:])
     r.argv, r.argv_why = control.browser_argv(host, PORT)
     if r.argv:
         r.split = control.how_it_split(r.sent, r.argv)
@@ -520,9 +637,6 @@ def _one(host, ctl, passwords, r, url, lines, seconds):
     r.children = job.child_report(lines[before[3]:], rendered=bool(r.rendered))
     for line in r.children:
         log.info("    %s" % line)
-    r.fetched_page = ctl.oob_fetches - before[0]
-    r.ran_script = ctl.script_fetches - before[1]
-    r.rendered = list(ctl.page_marks[before[2]:])
     if r.can_exec and not r.ran_script:
         _read_trace(host, r)
     for label, needle in TELLS:
@@ -626,7 +740,7 @@ def _settings_now(host):
 
 
 def _restore(host, passwords, was):
-    if _set_switches(host, passwords, ""):
+    if _set_switches(host, passwords, control.CLEAR):
         log.info("the browser's switches are cleared")
     else:
         log.warn("could not clear the browser's switches; any later run of any "

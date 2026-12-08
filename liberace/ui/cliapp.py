@@ -188,6 +188,21 @@ def cmd_sh(a):
     return 0
 
 
+def cmd_pull(a):
+    """Copy files off a unit through its browser, with no root."""
+    from ..engine import peek, state
+    host = resolve_host(a)
+    out = a.outdir or (state.program_dir() if state._writable(state.program_dir())
+                       else state.data_root())
+    got = peek.pull(host, cli.candidate_passwords(a.password, a.password_file),
+                    a.path, out, port=a.port)
+    if not got:
+        log.fail("nothing came off that unit")
+        return 1
+    log.ok("%d of %d files are here, in %s" % (len(got), len(a.path), out))
+    return 0
+
+
 def cmd_bootorder(a):
     """Show the unit's boot order, or make removable media first, or put it back."""
     from ..engine import bootorder
@@ -539,6 +554,22 @@ def build_parser():
     s.add_argument("--password-file")
     s.add_argument("--port", type=int, default=8399)
     s.set_defaults(fn=cmd_peek)
+
+    s = sub.add_parser("pull", help="copy a file off a unit through its "
+                                    "browser, binary and all, with no root "
+                                    "and nothing run on it")
+    s.add_argument("host", nargs="?")
+    s.add_argument("path", nargs="+",
+                   help="absolute paths on the unit, for example "
+                        "/usr/bin/wal-e")
+    s.add_argument("--outdir", help="where to put them (default: beside this "
+                                    "program)")
+    s.add_argument("--debug", action="store_true")
+    s.add_argument("--log", metavar="FILE")
+    s.add_argument("--password", action="append", default=[])
+    s.add_argument("--password-file")
+    s.add_argument("--port", type=int, default=8399)
+    s.set_defaults(fn=cmd_pull)
 
     s = sub.add_parser("where", help="print the folders this tool uses")
     s.set_defaults(fn=cmd_where)

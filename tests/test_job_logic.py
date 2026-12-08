@@ -128,15 +128,24 @@ def page_marks():
 
     drew_only = says(drew=5)
     check("a page fetched but nothing rendering it says so",
-          "nothing is actually rendering it" in drew_only, True)
+          "nothing ever parsed it" in drew_only, True)
     check("and does not claim the payload ran",
           "payload did run" in drew_only, False)
 
     ran_js = says(drew=5, rendered=["page", "js"])
-    check("javascript running names the dropped switch",
-          "renderer-cmd-prefix" in ran_js, True)
-    check("and says the open port does not prove it",
-          "debugging port" in ran_js, True)
+    # This used to be reported as one thing: "this firmware is dropping
+    # --renderer-cmd-prefix", and then "nothing more can be done on this
+    # unit". With the prefix applied, a renderer can only exist because our
+    # shell ran and handed the process back - so the same evidence reads both
+    # ways, and only the trace file tells them apart.
+    check("javascript running offers both readings", "1." in ran_js, True)
+    check("the one where our shell ran and could not download",
+          "handed the process back" in ran_js, True)
+    check("the one where the prefix was never applied",
+          "never applied the prefix" in ran_js, True)
+    check("and names what separates them", "trace file" in ran_js, True)
+    check("it no longer declares the unit a dead end",
+          "nothing more can be done" in ran_js, False)
 
     with_cmd = says(drew=5, rendered=["js"], cmdline="--remote-debugging-port=9222")
     check("the browser's own command line is quoted when known",
