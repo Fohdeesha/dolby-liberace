@@ -1029,6 +1029,23 @@ class Job:
         if expect:
             paths.append(self.flag_path)
         got = peek.read_now(self.host, paths)
+        if not got:
+            # Its own browser has no page, which is the state the trace exists
+            # for: a unit whose renderers die leaves the trace on disk with
+            # nothing able to read it. The debugging port alone renders on
+            # that firmware, and /tmp survives a browser restart, so borrow a
+            # working browser rather than give up here.
+            log.info("nothing on its debugging port would read a file, so "
+                     "borrowing a browser that works: the switch file goes to "
+                     "the debugging port alone for a moment, which leaves "
+                     "what is on disk alone")
+            try:
+                got = peek.run(self.host, self.passwords(), paths=list(paths),
+                               cmdline=False, find=False) or {}
+                self.st.set(payload_set=False)
+            except Exception as e:
+                log.debug("could not borrow a browser: %s" % e)
+                got = {}
         err = got.get(control.ERR_PATH)
         script = got.get(control.SCRIPT_PATH)
         # What the hub really stored, which no unit has ever confirmed except

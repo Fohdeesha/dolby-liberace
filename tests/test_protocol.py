@@ -141,8 +141,16 @@ def main(dumps):
         if shape != "renderer":
             check("the %s shape never names the subprocess path" % shape,
                   "--browser-subprocess-path" in p, False)
-            check("the %s shape passes the child's own arguments on" % shape,
-                  'exec "$@"' in p, True)
+            # `wrapshift` is the one that does NOT trust the path it was
+            # handed: a firmware whose service manager hands the child
+            # `/usr/bin/content_renderer.service` would have it exec a path
+            # that is not there.
+            if control.SHAPES[shape].get("shift"):
+                check("the %s shape drops the path it was handed" % shape,
+                      'shift;exec %s "$@"' % control.BROWSER_BINARY in p, True)
+            else:
+                check("the %s shape passes the child's own arguments on" % shape,
+                      'exec "$@"' in p, True)
     check("the renderer shape is still what a run tries first",
           control.SHAPE_ORDER[0], "renderer")
     # A quoted shape kills every child on a firmware that does not strip the
@@ -208,8 +216,12 @@ def main(dumps):
           pay.index("trap ") < pay.index("busybox"), True)
     for shape in control.EVERY_SHAPE:
         p = control.payload("10.0.0.1", 8399, shape=shape)
-        hand = 'exec "$@"' if control.SHAPES[shape]["argv0"] \
-            else 'exec %s "$@"' % control.BROWSER_BINARY
+        if control.SHAPES[shape].get("shift"):
+            hand = 'shift;exec %s "$@"' % control.BROWSER_BINARY
+        elif control.SHAPES[shape]["argv0"]:
+            hand = 'exec "$@"'
+        else:
+            hand = 'exec %s "$@"' % control.BROWSER_BINARY
         check("the %s shape hands back the same way twice" % shape,
               p.count(hand), 2)
 
