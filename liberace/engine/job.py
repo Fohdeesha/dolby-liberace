@@ -4156,24 +4156,40 @@ class Job:
                                            label="after-restore-boot")
                 left = _restore.block_diff(data, ref, *_restore.BIOS_REGION)
                 facts = _restore.stock_facts(data)
-                _restore.print_stock_facts(facts)
+                cntl = (self.facts or {}).get("bios_cntl")
+                ble = None if cntl is None else (cntl >> 1) & 1
+                _restore.print_stock_facts(facts, bios_cntl=cntl)
                 self.phase_finish(ctl, leave_splash=False)
         except Exception as e:
             log.warn("could not read the chip back after the restart (%s), so "
                      "nothing here can confirm the unit is still stock" % e)
             return True
-        if not left:
-            log.ok("the BIOS region still matches the reference after the "
-                   "restart, so nothing put an older copy of NVRAM back")
+        if left:
+            # Expected, and not a verdict: the firmware writes its own
+            # variables on every boot. One or two blocks is what that looks
+            # like. What B14 looks like is 36 blocks and a unit that is no
+            # longer stock.
+            log.info("%d block%s of the BIOS region differ from the reference, "
+                     "which is the firmware writing its own variables on the "
+                     "boot it has just done" % (len(left),
+                                                "" if len(left) == 1 else "s"))
+        if facts.get("stock") and (ble is None or ble):
+            log.ok("this unit is stock after the restart: every setting the fix "
+                   "turns off is on again%s"
+                   % ("" if ble is None else ", and BIOS Lock is latched in "
+                      "hardware (BIOS_CNTL %#04x)" % cntl))
             return True
-        log.fail("%d blocks of the BIOS region no longer match the reference, "
-                 "after they did before the restart. The firmware has put its "
-                 "own copy of NVRAM back over the restored one." % len(left))
+        log.fail("this unit is NOT stock after the restart, although the whole "
+                 "BIOS region matched the reference before it.")
+        if ble is not None and not ble:
+            log.fail("BIOS Lock is off in hardware (BIOS_CNTL %#04x), which a "
+                     "stock unit never is." % cntl)
         self.fail(
-            "this unit is NOT back to stock. Nothing is damaged - run the same "
-            "command again. If it happens twice, send the debug log: something "
-            "wrote a boot variable between the flash write and the restart, "
-            "which is the one thing that does this.")
+            "the firmware has put its own copy of NVRAM back over the restored "
+            "one. Nothing is damaged - run the same command again. If it "
+            "happens twice, send the debug log: something wrote a boot "
+            "variable between the flash write and the restart, which is the "
+            "one thing that does this.")
 
 
 def ctl_progress(ctl):

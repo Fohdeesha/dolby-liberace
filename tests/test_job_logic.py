@@ -1464,6 +1464,17 @@ def no_variable_is_written_over_a_rewritten_chip():
     vr = _i.getsource(job.Job.verify_restored)
     check("a restore reads the chip back after its own restart",
           "block_diff" in vr, True)
+    # And judges on the settings, not on byte equality: the firmware writes
+    # its own variables on every boot, so one or two blocks always differ.
+    # Measured on K0008009 - BIOS_CNTL 0xaa, every record locked, 64 bytes for
+    # the fix, and one block different from the reference. What B14 looks like
+    # is a unit that is no longer stock at all.
+    check("the verdict is the settings, not a byte comparison",
+          'facts.get("stock")' in vr, True)
+    check("and the register has to agree", "ble is None or ble" in vr, True)
+    check("a drifted block is information, not a failure",
+          vr.index("which is the firmware writing its own variables")
+          < vr.index('if facts.get("stock")'), True)
     check("and does not print BACK TO STOCK when it does not match",
           rs.index("self.verify_restored(ref)") < rs.index("BACK TO STOCK"), True)
 
