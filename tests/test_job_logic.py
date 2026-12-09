@@ -27,6 +27,18 @@ from liberace.engine import job, restore  # noqa: E402
 
 FAILED = []
 
+BIG = None
+for _p in (os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "dolby-liberace-backups", "K0008009-original.bin"),):
+    if os.path.exists(_p):
+        BIG = _p
+
+
+def _mc_blob():
+    from liberace.engine import blobs
+    return blobs.path("ucode-06-4e-03.bin")
+
+
 
 def check(name, got, want):
     ok = got == want
@@ -1588,6 +1600,89 @@ def the_splash_is_proved_not_claimed():
 
 
 
+def a_half_written_chip_is_remembered_and_finished():
+    """Three places stop with the chip unbootable and say "run it again".
+
+    None of them wrote that down, so the next run had no idea - and the first
+    thing every run does is get root, which restarts the unit as its cure for
+    a sulking shell. The re-run itself did not rewrite anything either: it
+    read the chip, could not parse a FIT whose block it had erased or an LZMA
+    volume that was torn, warned, and printed PROCESS DONE.
+    """
+    print("")
+    print("a half written chip is remembered, and finished before anything else")
+    import inspect as _i
+    import tempfile as _tf
+
+    for name in ("phase_full", "phase_microcode", "_restore_stock"):
+        src = _i.getsource(getattr(job.Job, name))
+        check("%s marks the unit before the erase" % name,
+              "self.mark_unsafe(" in src, True)
+    check("the DXE write clears it only after the verify",
+          _i.getsource(job.Job.phase_full).index("self.mark_unsafe(")
+          < _i.getsource(job.Job.phase_full).index("self.mark_safe()"), True)
+
+    fin = _i.getsource(job.Job.finish_pending_write)
+    check("the resume writes from the file, not from the chip",
+          "pending_block" in fin and "pending_dxe" in fin, True)
+    check("and never rebuilds anything",
+          "compute_full_patch" in fin or "mc.apply" in fin, False)
+    un = _i.getsource(job.Job._unlock)
+    check("every unlock finishes it before it reads anything",
+          un.index("self.finish_pending_write(ctl)") < un.index("self.phase_backup("),
+          True)
+    rs = _i.getsource(job.Job._restore_stock)
+    check("and so does a restore", "self.finish_pending_write(ctl)" in rs, True)
+
+    pm = _i.getsource(job.Job.phase_microcode)
+    check("the 4 KB block is kept before the erase, under a name prune keeps",
+          'self.st.file("ucode-fit.blk")' in pm, True)
+    check("and the message names that file",
+          "are kept at %s" in pm, True)
+    pf = _i.getsource(job.Job.phase_full)
+    check("the DXE message says the next run writes from the image",
+          "writes it from that file" in pf, True)
+
+    # Behaviour: nothing restarts a unit while the mark is set.
+    with _tf.TemporaryDirectory() as d:
+        j = job.Job.__new__(job.Job)
+        j.host = "192.0.2.9"
+        j.st = job.state.State(d, "192.0.2.9")
+        check("an ordinary unit is restartable", j.refuse_restart(), False)
+        j.mark_unsafe("the DXE volume is half written")
+        check("a half written one is not", j.refuse_restart(), True)
+        check("and _restart will not ask", j._restart(None), False)
+        check("nor will the reboot command",
+              "self.refuse_restart()" in _i.getsource(job.Job.reboot), True)
+        pr = _i.getsource(job.Job.phase_root)
+        check("nor the shell's restart cure", "if self.unsafe:" in pr, True)
+        j.mark_safe()
+        check("and it clears when the write verifies", j.refuse_restart(), False)
+        check("with the pending files forgotten too",
+              j.st.get("pending_block"), None)
+
+    # The two places that told the operator nothing was half done.
+    from liberace.ui import cliapp as _c, gui as _g
+    check("the catch-all reads the state file",
+          "_half_written(a)" in _i.getsource(_c.main), True)
+    check("and the window's close box does too",
+          "self._half_written(h)" in _i.getsource(_g.App._close), True)
+
+    # And the microcode no longer fills the volume with copies.
+    from liberace.engine import microcode as _mc
+    img = bytearray(open(BIG, "rb").read()) if BIG else None
+    if img is not None:
+        blob, info = _mc.read_blob(_mc_blob())
+        spot = _mc.place(bytes(img), len(blob))
+        img[spot:spot + len(blob)] = blob
+        again = _mc._already_there(bytes(img), blob, info)
+        check("a copy already on the chip is found", again, spot)
+        p2 = _mc.plan(bytes(img), blob, info)
+        check("and reused rather than placed again", p2["blob_at"], spot)
+        check("which is said in the plan", p2.get("reused"), True)
+
+
+
 def main():
     writers()
     no_agent()
@@ -1616,6 +1711,7 @@ def main():
     no_variable_is_written_over_a_rewritten_chip()
     stock_means_on_everywhere()
     the_splash_is_proved_not_claimed()
+    a_half_written_chip_is_remembered_and_finished()
     # What the front door does with its arguments. Nothing here starts a run:
     # it checks only which command the arguments resolve to.
     print("\nthe front door")

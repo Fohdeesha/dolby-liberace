@@ -271,12 +271,32 @@ class App(tk.Tk):
             messagebox.showerror(TITLE, "Could not save it: %s" % e)
 
     def _close(self):
-        if self.workers and not messagebox.askyesno(
-                TITLE, "A unit is still being worked on. Closing now could leave it part "
-                       "way through - nothing is damaged by that, but it will have to be "
-                       "run again.\n\nClose anyway?"):
-            return
+        if self.workers:
+            half = [h for h in self.workers if self._half_written(h)]
+            if half:
+                text = ("A unit is in the middle of a flash write that has to "
+                        "finish:\n\n    %s\n\nClosing now leaves it that way. "
+                        "Do NOT unplug or restart it - run this again and it "
+                        "writes what is missing first.\n\nClose anyway?"
+                        % ("\n    ".join(half)))
+            else:
+                text = ("A unit is still being worked on. Closing now could "
+                        "leave it part way through - nothing is damaged by "
+                        "that, but it will have to be run again.\n\nClose "
+                        "anyway?")
+            if not messagebox.askyesno(TITLE, text):
+                return
         self.destroy()
+
+    @staticmethod
+    def _half_written(host):
+        """What that unit is in the middle of, out of its own state file."""
+        try:
+            st = state.State(os.path.join(state.data_root(), "hubs"), host)
+            what = st.get("unsafe_to_restart")
+            return "%s - %s" % (host, what) if what else None
+        except Exception:
+            return None
 
 
 def main(argv=None):

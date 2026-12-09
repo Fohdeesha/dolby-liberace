@@ -676,6 +676,12 @@ class Job:
                                  "so there is nothing half-done to undo.")
                         break
                     log.ok("the control channel is up now")
+                if self.unsafe:
+                    log.warn("this unit has a write half done, so it must not "
+                             "be restarted to clear its shell - sitting out "
+                             "epsh's own hold instead")
+                    self.restart_works = False
+                    continue
                 log.step("restarting the unit over its control channel to clear its "
                          "shell, then trying again (attempt %d of %d)"
                          % (attempt + 1, attempts))
@@ -1678,6 +1684,131 @@ class Job:
         log.ok("payload put back so the agent returns after the reboot")
         return True
 
+    # ---- a write that is half done --------------------------------------
+    def finish_pending_write(self, ctl):
+        """Write back what an earlier run left half written, from the file.
+
+        The first thing a run does after root, and the only thing it does
+        until it is done. Both of these used to be told to the operator as
+        "run the same command again", and both times the next run read the
+        chip, could not make sense of what it found there - a FIT whose block
+        is erased, an LZMA volume that is torn - and carried on past it to
+        print PROCESS DONE on a unit that would not survive a restart.
+
+        Nothing here parses the chip. The bytes that belong there were written
+        to the unit's state folder before the erase.
+        """
+        if not self.unsafe:
+            return True
+        log.warn("an earlier run left this unit with a write half done: %s"
+                 % self.unsafe)
+        self.step("finishing the write an earlier run left")
+        blk = self.st.get("pending_block")
+        dxe = self.st.get("pending_dxe")
+        done = True
+        if blk and os.path.exists(blk.get("file", "")):
+            done = self._rewrite_region_from(
+                ctl, blk["file"], blk["offset"], "ucode_fit") and done
+        if dxe and os.path.exists(dxe.get("image", "")):
+            with open(dxe["image"], "rb") as f:
+                img = f.read()
+            done = self._rewrite_span(ctl, img, dxe["lo"], dxe["hi"], "dxe") and done
+        if not blk and not dxe:
+            log.warn("but nothing was kept that says what belongs there, so "
+                     "this run cannot finish it by itself")
+            log.info("the unit's own untouched flash is at %s - "
+                     "`dolby-liberace restore %s` writes the BIOS region back "
+                     "from it, which is what mends this"
+                     % (self.st.get("backup"), self.host))
+            return False
+        if done:
+            self.mark_safe()
+        return done
+
+    def _rewrite_region_from(self, ctl, path, offset, name):
+        """Put one kept block back on the chip and check it is there."""
+        with open(path, "rb") as f:
+            blob = f.read()
+        data, _ = stage.read_flash(ctl, self.st.file("before-resume.bin"),
+                                   label="before-resume")
+        if bytes(data[offset:offset + len(blob)]) == blob:
+            log.ok("%#x already holds the %d bytes that belong there"
+                   % (offset, len(blob)))
+            return True
+        img = bytearray(data)
+        img[offset:offset + len(blob)] = blob
+        out = stage.write_region(ctl, bytes(img), name, offset,
+                                 offset + len(blob) - 1)
+        for line in out.strip().splitlines()[-8:]:
+            log.info(line)
+        back, _ = stage.read_flash(ctl, self.st.file("after-resume.bin"),
+                                   label="after-resume")
+        if bytes(back[offset:offset + len(blob)]) == blob:
+            log.ok("%#x is written back and verified" % offset)
+            return True
+        log.fail("%#x still does not hold what belongs there" % offset)
+        return False
+
+    def _rewrite_span(self, ctl, img, lo, hi, name):
+        """Put a kept span of a known-good image back, and verify it."""
+        data, _ = stage.read_flash(ctl, self.st.file("before-resume.bin"),
+                                   label="before-resume")
+        if bytes(data[lo:hi]) == bytes(img[lo:hi]):
+            log.ok("%#x-%#x already matches the image that belongs there"
+                   % (lo, hi - 1))
+            return True
+        out = stage.write_region(ctl, img, name, lo, hi - 1)
+        for line in out.strip().splitlines()[-10:]:
+            log.info(line)
+        back, _ = stage.read_flash(ctl, self.st.file("after-resume.bin"),
+                                   label="after-resume")
+        if bytes(back[lo:hi]) == bytes(img[lo:hi]):
+            log.ok("%#x-%#x is written back and verified" % (lo, hi - 1))
+            return True
+        log.fail("%#x-%#x still does not match" % (lo, hi - 1))
+        return False
+
+    def mark_unsafe(self, what, **extra):
+        """Record that this unit must not be restarted until a write finishes.
+
+        Three places stop a run with the chip in a state that will not survive
+        a reboot - the DXE volume, the block holding the firmware's startup
+        table, and the BIOS region part way back - and each tells the operator
+        to run the command again. None of them used to write that down, so the
+        next run had no idea, and the first thing every run does is get root,
+        which restarts the unit as its cure for a sulking shell. The window's
+        close box, the catch-all message and `dolby-liberace reboot` all said
+        nothing was half done.
+        """
+        self.st.set(unsafe_to_restart=what, **extra)
+        log.warn("DO NOT RESTART THIS UNIT: %s" % what)
+        log.info("that is written down, so the next run finishes it before "
+                 "anything else and nothing here will restart the unit until "
+                 "it has")
+
+    def mark_safe(self):
+        """The write verified; the unit is ordinary again."""
+        if self.st.get("unsafe_to_restart"):
+            self.st.set(unsafe_to_restart=None, pending_block=None)
+            log.ok("that write is verified, so this unit is safe to restart "
+                   "again")
+
+    @property
+    def unsafe(self):
+        st = getattr(self, "st", None)
+        return st.get("unsafe_to_restart") if st is not None else None
+
+    def refuse_restart(self, why="restart"):
+        """True when the unit must not be restarted, with a line saying why."""
+        what = self.unsafe
+        if not what:
+            return False
+        log.fail("not asking this unit to %s: %s" % (why, what))
+        log.warn("restarting it now is the one thing that would turn a write "
+                 "this tool can finish into one it cannot. Run the same "
+                 "command again and it writes what is missing first.")
+        return True
+
     def pin_this_boot(self, ctl):
         """Make the next restart come back to what the unit is running now.
 
@@ -1753,6 +1884,8 @@ class Job:
         So the restart is checked rather than announced, and every route is
         tried until one of them actually takes the unit down.
         """
+        if self.refuse_restart():
+            return False
         self.asked_for_an_agent = False
         asked = False
         self.restart_works = None
@@ -2492,6 +2625,11 @@ class Job:
             return self._no_full("nothing said yes to erasing the DXE volume.")
 
         self.step("writing the DXE volume")
+        self.mark_unsafe(
+            "the DXE volume of this unit's BIOS is being erased and rewritten "
+            "(%#x-%#x). Until it verifies, this unit has no DXE core and will "
+            "not survive a restart." % (vol_lo, vol_end - 1),
+            pending_dxe={"image": path, "lo": vol_lo, "hi": vol_end})
         out = stage.write_region(ctl, img, "dxe", vol_lo, vol_end - 1)
         for line in out.strip().splitlines()[-14:]:
             log.info(line)
@@ -2507,10 +2645,16 @@ class Job:
         if back[vol_lo:vol_end] != img[vol_lo:vol_end]:
             bad = sum(1 for i in range(vol_lo, vol_end) if back[i] != img[i])
             log.fail("%d bytes in the DXE volume do not match what was written" % bad)
-            self.fail("the DXE volume did not verify, so this unit is NOT being rebooted. "
-                      "Run the same command again to write it once more; it only becomes "
-                      "a problem if it is restarted while it is like this.")
+            self.fail(
+                "the DXE volume did not verify, so this unit is NOT being "
+                "rebooted. The image that should be on it is kept at %s and "
+                "running the same command again writes it from that file - it "
+                "does not try to rebuild it from a chip that is now torn, "
+                "which cannot be done. Do not restart the unit in between."
+                % path)
         log.ok("the whole DXE volume matches, so it is safe to reboot")
+        self.st.set(pending_dxe=None)
+        self.mark_safe()
         self.st.done("full")
         return True
 
@@ -2701,6 +2845,21 @@ class Job:
             self.st.done("microcode")
             return True
         except mc.MicrocodeError as e:
+            # A chip this tool cannot read a startup table on, when this
+            # unit's own backup has one, is a damaged chip - almost always
+            # a block this tool erased and did not finish writing. That used
+            # to print one warning and carry on to PROCESS DONE.
+            if "FIT" in str(e) and self._backup_has_fit():
+                self.mark_unsafe(
+                    "this unit's firmware startup table cannot be read off "
+                    "the chip, and its own backup has one - so the block that "
+                    "holds it is erased or half written (%s)" % e)
+                self.fail(
+                    "the firmware startup table is not on this chip and this "
+                    "unit's backup has one, so that block is half written. DO "
+                    "NOT RESTART THIS UNIT. `dolby-liberace restore %s` writes "
+                    "the BIOS region back from its own backup, which mends it."
+                    % self.host)
             log.warn("not updating the microcode: %s" % e)
             return True
 
@@ -2741,6 +2900,21 @@ class Job:
         # ---- step 2: the 8 bytes that make the CPU use it ------------------
         self.step("pointing the firmware's table at it")
         entry_lo = plan["entry_at"] // mc.BLOCK * mc.BLOCK
+        # Kept before the erase, under a name `prune_images` does not touch.
+        # That block is not only the firmware's startup table: it holds the
+        # microcode volume's own header and the first 3 KB of the old blob,
+        # and a later run used to try to find the table by parsing a chip
+        # whose copy of it had just been erased - which cannot work, so it
+        # warned, skipped the microcode and said PROCESS DONE.
+        blockfile = self.st.file("ucode-fit.blk")
+        with open(blockfile, "wb") as f:
+            f.write(img[entry_lo:entry_lo + mc.BLOCK])
+        self.mark_unsafe(
+            "the 4 KB block holding this unit's firmware startup table "
+            "(%#x) is being erased and rewritten. Until it verifies, that "
+            "block holds no startup table and no microcode volume header."
+            % entry_lo,
+            pending_block={"file": blockfile, "offset": entry_lo})
         for attempt in range(1, 4):
             out = stage.write_region(ctl, img, "ucode_fit", entry_lo,
                                      entry_lo + mc.BLOCK - 1)
@@ -2756,10 +2930,12 @@ class Job:
                      "(try %d of 3)" % (bad, attempt))
         else:
             self.fail(
-                "the block holding the firmware's startup table did not take after "
-                "three tries, so DO NOT RESTART THIS UNIT yet - run the same command "
-                "again, which writes that one block and nothing else. Everything else "
-                "about the unit is already applied and verified.")
+                "the block holding the firmware's startup table did not take "
+                "after three tries, so DO NOT RESTART THIS UNIT yet. The 4 KB "
+                "that belong there are kept at %s and running the same command "
+                "again writes them from that file before it does anything "
+                "else. Everything else about the unit is already applied and "
+                "verified." % blockfile)
 
         got = [d for d in mc.describe(chip)
                if d["update"] and d["update"]["sig"] == info["sig"]]
@@ -2770,8 +2946,22 @@ class Job:
                 "command again.")
         log.ok("the firmware's table now points at revision %#06x (%s), verified on the "
                "chip" % (got[0]["update"]["rev"], got[0]["update"]["date"]))
+        self.mark_safe()
         self.st.done("microcode")
         return True
+
+    def _backup_has_fit(self):
+        """Does this unit's own kept flash carry a firmware startup table?"""
+        from . import microcode as mc
+        path = self.st.get("backup")
+        if not path or not os.path.exists(path):
+            return False
+        try:
+            with open(path, "rb") as f:
+                mc.fit_offset(f.read())
+            return True
+        except Exception:
+            return False
 
     # The settings that decide whether this unit's browser draws anything.
     # Spelled the way the hub spells them - every parameter object publishes
@@ -3293,6 +3483,10 @@ class Job:
         done = False
         with self.control() as ctl:
             facts = self.root(ctl)
+            if not self.finish_pending_write(ctl):
+                self.fail(
+                    "this unit still has a write half done and this run could "
+                    "not finish it. Do not restart it. Send the debug log.")
             # Before anything is read or written. This run restarts the unit
             # once in the middle and that is the first boot with Secure Boot
             # off, so an attached stick can win it - but a boot variable may
@@ -3436,7 +3630,7 @@ class Job:
             for line in missed:
                 log.info("note: %s" % line)
             log.info("the unit's own untouched flash is kept at %s" % self.st.get("backup"))
-            freed = self.st.prune_images()
+            freed = 0 if self.unsafe else self.st.prune_images()
             if freed:
                 log.debug("cleared %s of working copies" % log.human(freed))
             log.banner("PART DONE - THIS FIRMWARE NEEDS A LOOK"
@@ -3523,6 +3717,8 @@ class Job:
         answering - which is when a reboot is wanted most.
         """
         self.identify()
+        if self.refuse_restart():
+            return False
         if dapi.available() and dapi.reachable(self.host):
             log.info("asking the hub's own control channel to restart it, which needs "
                      "no shell session")
@@ -3596,6 +3792,12 @@ class Job:
         log.info("reference: %s (sha256 %s)" % (ref_path, stage.sha(ref)[:16]))
         with self.control() as ctl:
             facts = self.root(ctl)
+            # A restore is what mends a half-written unit, so it does not
+            # refuse to run on one - but a DXE or startup-table block that was
+            # left half written is put back first, because the reference image
+            # is about to go over the whole BIOS region anyway and a torn
+            # volume underneath it is one less thing to reason about.
+            self.finish_pending_write(ctl)
             data = self.phase_backup(ctl)
 
             if facts.get("ble"):
@@ -3658,6 +3860,10 @@ class Job:
                 self.fail("not writing")
             self.step("writing the reference back")
             self.nvram_written = True
+            self.mark_unsafe(
+                "the BIOS region of this unit is being erased and written back "
+                "from %s. Until it verifies, part of it is erased."
+                % os.path.basename(ref_path))
             ok, out = restore.write_reference(ctl, ref)
             if not ok or "Failed" in out:
                 log.warn("flashrom reported a problem writing the BIOS region; the "
@@ -3671,11 +3877,14 @@ class Job:
                          % len(left))
                 for o, n in left[:10]:
                     log.fail("  block %#09x, %d bytes" % (o, n))
-                self.fail("the restore did not complete, so the unit is part way back. "
-                          "Nothing is broken by this - run the same command again and it "
-                          "carries on. If flashrom refused the write, check BIOS Lock: "
-                          "it has to be off for flashrom to touch the BIOS region.")
+                self.fail(
+                    "the restore did not complete, so part of this unit's BIOS "
+                    "region is erased. DO NOT RESTART IT - run the same command "
+                    "again and it writes the rest. If flashrom refused the "
+                    "write, check BIOS Lock: it has to be off for flashrom to "
+                    "touch the BIOS region.")
             log.ok("the whole BIOS region matches the reference byte for byte")
+            self.mark_safe()
             after = restore.stock_facts(back)
             restore.print_stock_facts(after)
             self.st.set(restored_sha=stage.sha(back), stock_facts=after)

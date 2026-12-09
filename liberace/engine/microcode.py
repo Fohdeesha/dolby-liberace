@@ -238,6 +238,43 @@ def place(img, need, lo=UCODE_FV[0], hi=UCODE_FV[1], align=BLOCK):
 
 
 # ---- the change --------------------------------------------------------
+def _already_there(img, blob, info, lo=UCODE_FV[0], hi=UCODE_FV[1]):
+    """A block-aligned copy of this update already on the chip, or None.
+
+    Checked by its own header and checksum, not by comparing bytes, so a copy
+    written by an earlier attempt counts whatever else has moved.
+    """
+    for off in range(lo, hi - len(blob) + 1, BLOCK):
+        if struct.unpack_from("<I", img, off)[0] != 1:
+            continue
+        u = parse_update(img, off)
+        if (u and u["sig"] == info["sig"] and u["rev"] == info["rev"]
+                and u["total"] == len(blob)):
+            return off
+    return None
+
+
+def _plan_for(img, blob, info, where):
+    """The plan for a blob that is already where it is going to stay."""
+    present = describe(img)
+    mine = [p for p in present
+            if p["update"] and p["update"]["sig"] == info["sig"]
+            and p["offset"] != where]
+    target = mine[0] if mine else describe(img)[0]
+    return {
+        "old": target["update"],
+        "new": dict(info),
+        "entry_index": target["entry"]["index"],
+        "entry_at": target["entry"]["at"],
+        "blob_at": where,
+        "blob_len": len(blob),
+        "writes": [(where, len(blob)), (target["entry"]["at"], 8)],
+        "erase_blocks": [target["entry"]["at"] // BLOCK * BLOCK],
+        "no_erase_needed_for_blob": True,
+        "reused": True,
+    }
+
+
 def plan(img, blob, info, at=None):
     """What would change, without changing anything.
 
@@ -267,7 +304,20 @@ def plan(img, blob, info, at=None):
         raise MicrocodeError("the offered update is for platform flags %#04x and this "
                              "BIOS wants %#04x" % (info["pf"], old["pf"]))
 
-    where = at if at is not None else place(img, len(blob))
+    if at is not None:
+        where = at
+    else:
+        # A copy of this exact update already on the chip is reused rather
+        # than placed again. Without this, every run whose FIT write failed
+        # put another 106,496-byte copy in the next erased run it found, and
+        # four of them filled the volume's free space with copies.
+        where = _already_there(img, blob, info)
+        if where is not None:
+            log.info("this exact microcode is already at %#09x from an earlier "
+                     "attempt, so it is reused rather than written again"
+                     % where)
+            return _plan_for(img, blob, info, where)
+        where = place(img, len(blob))
     if any(img[i] != 0xFF for i in range(where, where + len(blob))):
         raise MicrocodeError("%#09x is not erased for %d bytes" % (where, len(blob)))
 

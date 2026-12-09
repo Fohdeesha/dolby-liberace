@@ -5,6 +5,7 @@ had `--writer` and `--yes` as global flags that had to go *before* the
 subcommand, which caught people out, so there are no global flags here.
 """
 import argparse
+import os
 import sys
 
 from ..engine import (blobs, cli, control, dapi, diagnose, discover, identify,
@@ -344,6 +345,22 @@ def cmd_where(a):
     return 0
 
 
+def _half_written(a):
+    """What this unit is in the middle of, out of its own state file.
+
+    Read rather than assumed, and never allowed to raise: it runs on the path
+    that already has one exception in hand.
+    """
+    try:
+        host = getattr(a, "host", None)
+        if not host:
+            return None
+        st = state.State(os.path.join(state.data_root(), "hubs"), host)
+        return st.get("unsafe_to_restart")
+    except Exception:
+        return None
+
+
 def build_parser():
     from .. import __version__
     p = argparse.ArgumentParser(
@@ -639,9 +656,19 @@ def main(argv=None):
         # nothing should reach here, but a traceback is never a useful
         # answer for somebody holding a half-flashed appliance
         log.fail("%s: %s" % (e.__class__.__name__, e))
-        log.info("nothing is left half-done by this: the tool verifies every byte "
-                 "it writes before it reboots anything, and running it again carries "
-                 "on from where it stopped")
+        # What the unit is really in the middle of, read rather than assumed.
+        # This used to say "nothing is left half-done by this" to every
+        # unexpected exception - including one out of the middle of the DXE
+        # write, which is the one time it is false.
+        half = _half_written(a)
+        if half:
+            log.fail("DO NOT RESTART THIS UNIT: %s" % half)
+            log.warn("run the same command again - it writes what is missing "
+                     "before anything else, from the copy it kept")
+        else:
+            log.info("nothing is left half-done by this: the tool verifies every byte "
+                     "it writes before it reboots anything, and running it again carries "
+                     "on from where it stopped")
         if getattr(a, "debug", False):
             import traceback
             log.debug(traceback.format_exc())
