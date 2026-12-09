@@ -435,6 +435,70 @@ def the_log_settings_cannot_be_put_back_on_after_the_run():
     check("a log that did arrive is never called missing",
           "if not armed and not got:" in out, True)
 
+    # A leftover of ours is never recorded as the unit's own setting. Found by
+    # a second audit pass on K0008009, which arrived to find the unit still
+    # streaming to 192.168.1.10:5514 from an earlier run - and the run that
+    # found it recorded that as the unit's own and put it faithfully back.
+    print("")
+    print("a log address this tool left behind is not the unit's own")
+    here = "192.168.1.10"
+    for name, value, want in (
+            ("our own machine and port", "192.168.1.10:5514", True),
+            ("our port from another machine", "10.15.0.102:5514", True),
+            ("the next port up, which _bind walks to", "10.0.0.5:5515", True),
+            ("a real syslog server", "10.0.0.5:514", False),
+            ("a hostname on 514", "logs.example.com:514", False),
+            ("nothing at all", "", False),
+            ("None", None, False),
+            ("not an address", "somewhere", False)):
+        check(name, _sl.ours(value, here), want)
+
+    cap = _sl.Capture("192.0.2.9", loud=False)
+    cap.target = "192.168.1.10:5514"
+    cap._stop = False
+    cap._armed = False
+
+    class _Chan:
+        def __init__(self, held):
+            self.held = held
+            self.wrote = []
+
+        def real_name(self, n):
+            return n
+
+        def value(self, n):
+            return self.held.get(n)
+
+        def set_value(self, n, v, must=True):
+            self.wrote.append((n, v))
+            return 0
+
+        def close(self):
+            pass
+
+    held = {_sl.ADDRESS: "192.168.1.10:5514", _sl.ENABLE: True}
+    for n in _sl.NOISY:
+        held[n] = "INFO"
+    was_sess, was_reach = _sl.dapi.Session, _sl.dapi.reachable
+    try:
+        _sl.dapi.Session = lambda *a, **k: _Chan(held)
+        _sl.dapi.reachable = lambda *a, **k: True
+        cap._arm()
+    finally:
+        (_sl.dapi.Session, _sl.dapi.reachable) = (was_sess, was_reach)
+    check("the leftover address is recorded as off, not as itself",
+          cap.was.get(_sl.ADDRESS), "")
+    check("and so is the enable beside it", cap.was.get(_sl.ENABLE), False)
+    check("while the levels are still recorded as found",
+          cap.was.get(_sl.NOISY[0]), "INFO")
+
+    # And the ending must not claim a reboot undoes what it does not.
+    closing = _i.getsource(_sl.Capture.close)
+    check("close no longer says a reboot resets the address",
+          "a reboot resets them anyway" in closing, False)
+    check("it says what is really left behind",
+          "the address it does not" in closing, True)
+
 
 
 def main(dumps):

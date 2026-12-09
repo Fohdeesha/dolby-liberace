@@ -855,12 +855,12 @@ class Job:
         # there is.
         if quick is None:
             # The short ladder exists because "restart the unit" is quicker
-            # and is the actual cure. On a unit where that call is accepted
-            # and does nothing - measured on K0008009, whose `rebootDevice`
-            # and `restartProcess` both answer and change nothing - two tries
-            # 20 s apart is giving up on the one thing left, so the full
-            # ladder comes back as soon as a restart has been seen not to
-            # work.
+            # and is the actual cure. That holds on a healthy unit, where the
+            # restart works; it does not on one whose core_services has been
+            # restarted outside a boot, where `rebootDevice` is accepted and
+            # ignored (see `_restart`). Two tries 20 s apart is then giving up
+            # on the one thing left, so the full ladder comes back as soon as
+            # a restart has been seen not to work.
             quick = (dapi.reachable(self.host)
                      and getattr(self, "restart_works", None) is not False)
         tries, ladder = (2, (20, 30)) if quick else (None, None)
@@ -1719,11 +1719,16 @@ class Job:
 
         The control channel needs no shell and no agent, so it works on a unit
         that has stopped answering both - but **it can accept the call and do
-        nothing**. Measured on K0008009 on 2026-12-09: `configuration` publishes
-        `rebootDevice`, the invoke is answered with an ordinary empty response,
-        and the unit stays up. The run then logged "restart asked for over the
-        control channel", waited 420 s for a unit that was never going
-        anywhere, and did it twice more.
+        nothing**. On a healthy K0008009 `rebootDevice` works and the unit is
+        down in 8 s; on one whose core_services had been killed and left to
+        respawn, the invoke was answered with an ordinary empty response and
+        the unit stayed up, and so was `restartProcess` (both measured
+        2026-12-09, the second case by this tool's own fault injection). The
+        run then logged "restart asked for over the control channel", waited
+        420 s for a unit that was never going anywhere, and did it twice more.
+
+        Which of the two it is cannot be told from the reply, so it is not
+        guessed at: the restart is watched rather than announced.
 
         So the restart is checked rather than announced, and every route is
         tried until one of them actually takes the unit down.

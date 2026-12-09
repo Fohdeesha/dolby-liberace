@@ -43,6 +43,36 @@ NOISY = ("Logging.Level.WALE", "Logging.Level.WAE", "Logging.Level.UI",
 
 DEFAULT_PORT = 5514
 DEFAULT_SECONDS = 240
+# How many ports up from DEFAULT_PORT `_bind` will walk. An address on one of
+# them is this tool's, not a fleet's syslog server, which uses 514.
+PORT_SPAN = 20
+
+
+def ours(value, here=None):
+    """Is this log address one a run of this tool left behind?
+
+    `_arm` records what the unit had so `close()` can put it back, and it had
+    no guard at all: a unit still pointed at an earlier run's listener - which
+    is what a run that ended with the channel unreachable leaves - had that
+    recorded as its own setting and faithfully restored, so the leftover became
+    permanent. Found by a second audit pass on K0008009, which arrived to find
+    `Logging.RemoteSyslog.Address` reading `192.168.1.10:5514` with `Enable`
+    true before it had written anything.
+
+    `splash.ours` exists for exactly this reason on the app URL. Two signals,
+    either one enough: the address is this machine's, or its port is one this
+    tool binds. A real deployment's syslog server is on 514 and somewhere else.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return False
+    host, _, port = text.rpartition(":")
+    if here and host and host == here:
+        return True
+    try:
+        return DEFAULT_PORT <= int(port) < DEFAULT_PORT + PORT_SPAN
+    except ValueError:
+        return False
 
 
 class Listener(threading.Thread):
@@ -169,6 +199,17 @@ class Capture:
         # ones this run set, or the ones the reboot reset - either way not the
         # unit's own, and `close()` puts back whatever is in here.
         if not self.was:
+            # Never what a run of this tool left behind. The unit's own state
+            # is then "off", which is what a stock unit has and what putting
+            # it back has to mean.
+            here = (self.target or "").rsplit(":", 1)[0]
+            if ours(was.get(ADDRESS), here):
+                log.info("this unit is still streaming its log to %r, which an "
+                         "earlier run left behind - putting it back to off "
+                         "rather than to that" % was[ADDRESS])
+                was[ADDRESS] = ""
+                if ENABLE in was:
+                    was[ENABLE] = False
             self.was = was
         for name in NOISY:
             if name not in self.was:
@@ -299,8 +340,17 @@ class Capture:
         # A run that ends by restarting the unit into a USB installer is
         # exactly that case, and it is the last thing before the banner.
         if self.was and not dapi.reachable(self.host, timeout=3.0):
-            log.debug("the unit's control channel has gone, so its log settings "
-                      "are left turned up; a reboot resets them anyway")
+            # A reboot resets the LEVELS and not the address: that one is
+            # written to /usr/dolby/data/syslog_server and survives - measured
+            # by a second audit pass, which caught 300 lines of a unit's boot
+            # log arriving here from a run that had ended long before. So this
+            # says what is really left rather than waving it away, and the
+            # next run that points a log at this unit puts it back, because
+            # `ours` keeps it from mistaking the leftover for the unit's own.
+            log.warn("the unit's control channel has gone, so it is left "
+                     "streaming its log to %s with its levels turned up. A "
+                     "reboot resets the levels; the address it does not. Any "
+                     "later run with --syslog puts both back." % self.target)
             self.was = {}
         for name, value in self.was.items():
             self._put(name, "" if value is None else value)
