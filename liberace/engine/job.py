@@ -2894,6 +2894,7 @@ class Job:
         """
         self.step("checking the fix is still on the chip after the restart")
         try:
+            stage.stage_tools(ctl, self.opt.flashrom)
             data, _ = stage.read_flash(ctl, self.st.file("after-reboot.bin"),
                                        label="after-reboot")
             _, patch, _, _ = stage.compute_patch(
@@ -4147,6 +4148,10 @@ class Job:
         try:
             with self.control() as ctl:
                 self.root(ctl)
+                # Staged again: `phase_finish` took our files off the unit
+                # before the restart, flashrom among them, and only
+                # `phase_backup` used to put it back.
+                stage.stage_tools(ctl, self.opt.flashrom)
                 data, _ = stage.read_flash(ctl, self.st.file("after-restore-boot.bin"),
                                            label="after-restore-boot")
                 left = _restore.block_diff(data, ref, *_restore.BIOS_REGION)

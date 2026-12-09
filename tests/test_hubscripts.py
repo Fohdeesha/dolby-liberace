@@ -23,6 +23,17 @@ from liberace.engine import blobs  # noqa: E402
 
 FAILED = []
 
+
+def _load(name):
+    """Import a staged hub script by path, without installing it anywhere."""
+    import importlib.util
+    path = blobs.path("hub", name)
+    spec = importlib.util.spec_from_file_location("hub_" + name[:-3], path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 # node class name -> what version introduced it, for the message
 TOO_NEW = {
     "JoinedStr": "f-string (3.6)",
@@ -59,7 +70,50 @@ def offenders(path):
     return out
 
 
+def the_writer_programs_what_it_was_told_to():
+    """Run `spi.py`'s programming loop against a fake chip.
+
+    The loop is the one thing in that file that can be exercised here, and it
+    is the one that matters: it decides which bytes reach somebody's flash.
+    Written after a hardware run found `_program` raising `NameError` on its
+    first byte, because it had been split out of `patch()` without the SPI
+    object it reads through - a split no syntax check could see.
+    """
+    print("")
+    print("the writer programs what it was told to")
+    mod = _load("spi.py")
+
+    class Chip:
+        def __init__(self, at):
+            self.mem = dict(at)
+            self.programmed = []
+
+        def read(self, off, n):
+            return bytes(bytearray(self.mem.get(off + i, 0xFF) for i in range(n)))
+
+        def program(self, off, data):
+            self.programmed.append(off)
+            for i, b in enumerate(bytearray(data)):
+                # flash only clears bits
+                self.mem[off + i] = self.mem.get(off + i, 0xFF) & b
+
+    # three bytes: one to do, one already done, one the chip has moved on from
+    chip = Chip({0x10: 0xFF, 0x20: 0x00, 0x30: 0x5A})
+    entries = [(0x10, 0xFF, 0x00), (0x20, 0xFF, 0x00), (0x30, 0xFF, 0x00)]
+    done, failed, already, first, cycles, stale = mod._program(
+        chip, entries, 3, 60.0, mod.time.time())
+    check("the byte that needed doing was programmed", done, 1)
+    check("the one already done was left", already, 1)
+    check("the one that had moved on was refused", stale, 1)
+    check("and never written", 0x30 in chip.programmed, False)
+    check("nothing is counted as failed", failed, 0)
+    check("one write cycle, for one byte", cycles, 1)
+    check("and the chip holds what was asked", chip.mem[0x10], 0x00)
+
+
+
 def main():
+    the_writer_programs_what_it_was_told_to()
     scripts = sorted(f for f in os.listdir(blobs.path("hub")) if f.endswith(".py"))
     print("%d staged scripts" % len(scripts))
     check("the ones the tool stages are all there",

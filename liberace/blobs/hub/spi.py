@@ -1106,7 +1106,7 @@ def patch(path, tries=4000, budget=600.0, spibar=None):
     t0 = time.time()
     try:
         done, failed, already, first_try, attempts_used, stale = _program(
-            entries, tries, budget, t0)
+            spi, entries, tries, budget, t0)
     finally:
         # In a `finally`, because the alternative is what used to happen: one
         # failed read cycle ended the script with InSMM.STS and BIOSWE set
@@ -1130,7 +1130,7 @@ def patch(path, tries=4000, budget=600.0, spibar=None):
     return 0 if failed == 0 and stale == 0 else 1
 
 
-def _program(entries, tries, budget, t0):
+def _program(spi, entries, tries, budget, t0):
     """Program each byte, after checking the chip still holds what was read.
 
     `old` was never compared with the chip. The only guard was `new & ~cur`,
