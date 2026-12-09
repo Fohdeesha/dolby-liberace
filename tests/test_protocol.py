@@ -551,9 +551,16 @@ def main(dumps):
     check("no letters", ident.serial_id("2213"), 2213)
     check("nonsense", ident.serial_id("not-a-serial"), None)
     check("empty", ident.serial_id(""), None)
-    check("certificate CN", ident.CN_RE.search(
-        "subject=C=US, O=Dolby Laboratories, CN=VPU9000-K0002213").groups(),
+    # Against a CN, which is what `identify` matches it against - and
+    # anchored, because unanchored and case-insensitive it matched
+    # ordinary host names and listed them as hubs with serials, ticked.
+    check("certificate CN", ident.CN_RE.search("VPU9000-K0002213").groups(),
         ("VPU9000", "K0002213"))
+    for nothub in ("esx01-a1", "web01-b2.example.com", "NAS542-B1234",
+                   "WIN10-A1B2C3", "vpu9000-k0002213",
+                   "host-VPU9000-K0002213"):
+        check("  not a hub: %s" % nothub,
+              bool(ident.CN_RE.search(nothub)), False)
     check("Dolby OUI", ident.is_dolby_mac("00:d0:46:0e:0e:7e"), True)
     check("other OUI", ident.is_dolby_mac("00:11:22:33:44:55"), False)
 

@@ -124,14 +124,29 @@ class App(tk.Tk):
         self.rows[host] = res
         self.chosen.add(host)          # found means wanted, until unticked
         # A unit this tool has already unlocked says so itself, with no
-        # credentials needed to ask it. Shown, never acted on: the unit is
-        # still ticked, and pressing the button on one already done writes
-        # nothing, because the flash is read before anything is written.
+        # credentials needed to ask it. Shown, never acted on: the unit stays
+        # ticked. Pressing the button on one already done writes nothing to
+        # the FLASH - the chip is read before anything is written - but it
+        # does re-arm the USB one-shot, rewrite the mark and put the splash
+        # screen back.
         mark = res.get("mark")
         doing = ("already unlocked %s" % identify.mark_date(mark)) if mark else "found"
         self.tree.insert("", "end", iid=host, values=(
             TICK, host, res.get("model") or "?", res.get("serial") or "?", doing))
-        self.go_btn.configure(state="normal")
+        self._offer_unlock()
+
+    def _offer_unlock(self):
+        """Unlock is only pressable when nothing is running.
+
+        Ticking an idle row, or a scan result arriving late, used to bring the
+        button back in the middle of a run: pressing it started a second job
+        for a unit already running, the per-unit lock refused it, the row said
+        "stopped - see the log", and the window then thought nothing was
+        running and closed without asking.
+        """
+        busy = bool(self.workers)
+        self.go_btn.configure(
+            state="normal" if (self.chosen and not busy) else "disabled")
 
     def _set(self, host, column, text):
         if host in self.rows:
@@ -145,7 +160,13 @@ class App(tk.Tk):
             self.find_btn.configure(state="normal")
             if self.rows:
                 self.go_btn.configure(state="normal")
-            self.q.put(("status", None, "Finished."))
+            # Only when a UNIT finished. A search also ends in here, and it
+            # queued "Finished." over the line that says what to do next -
+            # both drained in the same 100 ms pass, so "1 unit found. Untick
+            # any you want left alone, then press Unlock." was never on screen
+            # long enough to read, on a window whose whole text is that line.
+            if host:
+                self.q.put(("status", None, "Finished."))
 
     # ---- the list -------------------------------------------------------
     def on_click(self, event):
@@ -163,7 +184,7 @@ class App(tk.Tk):
         else:
             self.chosen.add(host)
             self.tree.set(host, "pick", TICK)
-        self.go_btn.configure(state="normal" if self.chosen else "disabled")
+        self._offer_unlock()
 
     # ---- actions --------------------------------------------------------
     def on_debug(self):
@@ -238,7 +259,12 @@ class App(tk.Tk):
                         on_step=lambda h, name: self.q.put(("step", h, name)))
             ok = j.unlock()
         except Exception as e:
-            self.q.put(("log", host, "stopped: %s" % e))
+            # Through `log`, not straight into the pane's queue. The file
+            # people are asked to send was the one place the reason a run
+            # stopped never appeared.
+            log.fail("stopped: %s: %s" % (e.__class__.__name__, e))
+            import traceback
+            log.debug(traceback.format_exc())
         finally:
             log.unbind()
             self.q.put(("done", host, ok))

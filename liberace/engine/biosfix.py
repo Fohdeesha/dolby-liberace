@@ -91,15 +91,22 @@ def entry_layout(buf, o):
     attr = buf[o + 9]
     p = o + 10
     name = None
+    # Both name reads are bounded by the record's own size. Unbounded, a
+    # damaged record's name ran to wherever the next zero happened to be -
+    # through the record after it, and in the UTF-16 case off the end of
+    # the image.
+    end = min(o + size, len(buf))
     if not attr & 0x08:
         p += 16 if attr & 0x04 else 1
         if attr & 0x02:
-            e = buf.index(b"\0", p)
+            e = buf.find(b"\0", p, end)
+            if e < 0:
+                e = end
             name = buf[p:e].decode("ascii", "replace")
             p = e + 1
         else:
             e = p
-            while buf[e:e + 2] != b"\0\0":
+            while e + 2 <= end and buf[e:e + 2] != b"\0\0":
                 e += 2
             name = buf[p:e].decode("utf-16le", "replace")
             p = e + 2

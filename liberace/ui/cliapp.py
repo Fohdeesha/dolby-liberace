@@ -276,6 +276,19 @@ def cmd_microcode(a):
         j.identify()
         with j.control() as ctl:
             facts = j.root(ctl)
+            # Only `phase_backup` used to stage it, so on a tidy unit both
+            # microcode commands failed three times with `sh:
+            # /usr/dolby/data/.dvh/flashrom: No such file or directory` and
+            # left the agent polling.
+            stage.stage_tools(ctl, j.opt.flashrom)
+            if a.what != "show" and facts.get("ble"):
+                log.fail("BIOS Lock is on in hardware on this unit, so the "
+                         "microcode cannot be written and a reboot will not "
+                         "change that by itself - the lock has to be cleared "
+                         "in NVRAM first.")
+                log.info("run `dolby-liberace unlock %s` instead; it does the "
+                         "microcode as part of the job." % host)
+                return 1
             data, _ = stage.read_flash(ctl, j.st.file("ucode-read.bin"), label="ucode")
             log.step("what this BIOS carries")
             for d in mc.describe(data):

@@ -91,6 +91,13 @@ def read_flash(ctl, dest, label="flash", tries=3):
             time.sleep(15)
     if "rc=0" not in out:
         raise RuntimeError("flashrom read failed %d times:\n%s" % (tries, out))
+    # What the hub says it has, before it is sent. Images going TO the hub
+    # have been hashed on both sides since the beginning; the ones coming back
+    # were checked for length alone - and two of them are what an erase is
+    # built from, with the verify comparing the chip against an image made out
+    # of them. `sha256sum` on the hub costs a fifth of a second.
+    there = ctl.sh("sha256sum %s | cut -d' ' -f1" % remote,
+                   timeout=180, check=False).strip()
     name = os.path.basename(dest)
     res = ctl.call("upload", timeout=900, path=remote, name=name)
     if not res.get("ok"):
@@ -118,7 +125,14 @@ def read_flash(ctl, dest, label="flash", tries=3):
         except OSError:
             pass
     digest = sha(data)
-    util.ok("read %s from the chip, sha256 %s" % (util.human(len(data)), digest[:16]))
+    if there and there != digest:
+        raise RuntimeError(
+            "the dump changed on its way off the unit: it hashed %s there and "
+            "%s here. Nothing is wrong with the unit - run the same command "
+            "again." % (there[:16], digest[:16]))
+    util.ok("read %s from the chip, sha256 %s%s"
+            % (util.human(len(data)), digest[:16],
+               "" if there else "   (the unit could not hash it to compare)"))
     return data, digest
 
 
@@ -250,39 +264,6 @@ def stage_spi(ctl, flashrom_path=None):
         stage_tools(ctl, flashrom_path)
 
 
-def desc_write(ctl, local_image, timeout=900):
-    """Erase and rewrite the 4 KB block the flash descriptor lives in.
-
-    The only write here that is not erase-free. BIOS Lock leaves the descriptor
-    writable, and the descriptor is what says where the BIOS region is, so this
-    is what makes a locked unit's NVRAM reachable. Everything after the erase
-    happens in one call on the hub, because a board with a blank descriptor does
-    not boot.
-    """
-    stage_spi(ctl)
-    with open(local_image, "rb") as f:
-        blob = f.read()
-    if len(blob) != 0x1000:
-        raise ValueError("%s is %d bytes, the descriptor block is 4096"
-                         % (local_image, len(blob)))
-    if blob[0x10:0x14] != b"\x5a\xa5\xf0\x0f":
-        raise ValueError("%s has no descriptor signature at 0x10" % local_image)
-    name = "desc.bin"
-    with open(os.path.join(ctl.servedir, name), "wb") as f:
-        f.write(blob)
-    remote = "%s/%s" % (HUB_DIR, name)
-    res = ctl.call("fetch", timeout=180, url="/f/" + name, path=remote)
-    if not res.get("ok"):
-        raise RuntimeError("could not put the descriptor on the hub: %s" % res.get("error"))
-    got = ctl.sh("sha256sum %s | cut -d' ' -f1" % remote, timeout=120).strip()
-    if got != sha(blob):
-        raise RuntimeError("the image on the hub hashes %s, expected %s"
-                           % (got, sha(blob)))
-    util.ok("descriptor image on the hub, hash matches")
-    return ctl.sh("%s %s/spi.py descwrite %s 2>&1; echo rc=$?"
-                  % (ctl.python, HUB_DIR, remote),
-                  timeout=timeout, check=False)
-
 
 def spi_info(ctl, flashrom_path=None):
     """Register and lock state of the SPI controller, read on the hub."""
@@ -349,16 +330,24 @@ def afu_read(ctl, offset, n=64):
 
 
 def parse_spi_result(out):
-    """(programmed, already, failed, cycles) from the writer's RESULT line."""
+    """(programmed, already, failed, cycles, stale) from the RESULT line.
+
+    `stale` is bytes the chip no longer held what the patch was worked out
+    from, which the writer now refuses rather than programs.
+    """
     for line in out.splitlines():
         if line.startswith("RESULT"):
             got = {}
             for part in line.split()[1:]:
                 k, _, v = part.partition("=")
-                got[k] = int(v)
+                try:
+                    got[k] = int(v)
+                except ValueError:
+                    pass
             return (got.get("programmed", 0), got.get("already", 0),
-                    got.get("failed", -1), got.get("cycles", 0))
-    return (0, 0, -1, 0)
+                    got.get("failed", -1), got.get("cycles", 0),
+                    got.get("stale", 0))
+    return (0, 0, -1, 0, 0)
 
 
 def patch_status(current, patch):

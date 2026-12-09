@@ -205,11 +205,16 @@ def nvram_ranges(img):
     blob into a variable store would be a corruption nothing would notice until
     the firmware needed that room.
     """
+    from . import biosfix
     try:
-        from . import biosfix
         return [(lo, hi) for _, lo, hi in biosfix.find_nvram_stores(bytearray(img))]
-    except Exception:
-        return []
+    except Exception as e:
+        # Not swallowed. This is the guard that keeps the blob out of a
+        # variable store; one that returns [] because something raised is a
+        # guard that has quietly stopped guarding.
+        raise MicrocodeError(
+            "could not work out where this image keeps its NVRAM stores (%s), "
+            "so there is no saying whether the microcode would land in one" % e)
 
 
 def place(img, need, lo=UCODE_FV[0], hi=UCODE_FV[1], align=BLOCK):

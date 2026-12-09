@@ -2314,7 +2314,24 @@ class Job:
         """
         self.step("backing up the flash")
         stage.stage_tools(ctl, self.opt.flashrom)
-        name = self.st.get("serial") or "hub"
+        name = self.st.get("serial")
+        if not name:
+            # The agent reads it out of the unit's own `.client.json`, so a
+            # run that got this far without one can still ask. Filing a unit
+            # as `hub-original.bin` means the next unit with no serial finds
+            # that file and is told "backup already kept".
+            name = ((ctl.facts or {}).get("serial") or "").strip()
+            if name:
+                log.info("the unit's own files say it is %s; using that for "
+                         "the names of the files kept here" % name)
+                self.st.set(serial=name,
+                            serial_id=identify.serial_id(name))
+        if not name:
+            self.fail(
+                "this unit will not say what its serial is, and its own flash "
+                "has to be kept under a name that is its own - filing it as "
+                "`hub` means the next unit that does this finds that file and "
+                "is told its backup is already kept. Pass `--serial K000xxxx`.")
         # Where this unit's own untouched flash already is, in the order that
         # cannot be wrong: what this unit's state file says, then the places
         # older versions put it - a folder beside the program, and that
@@ -2513,9 +2530,15 @@ class Job:
             out = stage.spi_patch(ctl, patch, tries=self.opt.tries)
             for line in out.strip().splitlines():
                 log.info(line)
-            programmed, already, failed, cycles = stage.parse_spi_result(out)
+            programmed, already, failed, cycles, stale = stage.parse_spi_result(out)
             log.info("the writer programmed %d, found %d already done, failed on %d, "
                      "using %d write cycles" % (programmed, already, failed, cycles))
+            if stale:
+                log.warn("%d bytes no longer held what the patch was worked out "
+                         "from, so the writer left them alone. Something wrote "
+                         "NVRAM between the read and the write; run this again "
+                         "and the patch is worked out afresh." % stale)
+                return False
             if not programmed and not already and failed:
                 log.fail("not one write cycle reached the chip. On a unit with "
                          "BIOS Lock on that means the firmware's own write "
@@ -3324,6 +3347,7 @@ class Job:
         except Exception as e:
             log.debug("could not stop the relay: %s" % e)
         self.relayed = False
+        return True
         # whether asking this unit to restart actually restarts it. None until
         # one has been asked for; False turns the shell's quick ladder back
         # into the full one, because the quick one is only justified while
@@ -3855,25 +3879,24 @@ class Job:
         self.identify()
         if self.refuse_restart():
             return False
-        if dapi.available() and dapi.reachable(self.host):
-            log.info("asking the hub's own control channel to restart it, which needs "
-                     "no shell session")
-            try:
-                with dapi.Dapi(self.host) as d:
-                    d.reboot()
-                log.ok("the restart was accepted")
-                return wait_for_reboot(self.host)
-            except dapi.DapiError as e:
-                log.warn("the control channel would not do it (%s); trying the usual "
-                         "routes" % e)
+        # Through `_restart`, which watches tcp/22 and falls through to the
+        # agent and then to the unit's own local shell. This used to print
+        # "the restart was accepted" and wait 420 s - on exactly the unit
+        # somebody reaches for this command about, whose control channel takes
+        # the call and does nothing.
         if use_agent:
             with self.control() as ctl:
                 if self.usable_agent(ctl):
-                    log.ok("an agent is running; rebooting through it")
-                    ctl.sh("(sleep 2; /sbin/reboot) >/dev/null 2>&1 &",
-                           timeout=30, check=False)
-                    return wait_for_reboot(self.host)
-                log.info("no agent is running, so the shell is the only way to ask")
+                    log.ok("an agent is running, so it can ask as well")
+                    if self._restart(ctl):
+                        return wait_for_reboot(self.host)
+                    return False
+                log.info("no agent is running, so the control channel and the "
+                         "unit's own shell are what is left")
+        if self._restart():
+            return wait_for_reboot(self.host)
+        log.info("neither the control channel nor the unit's local shell "
+                 "restarted it, so the CLI is the last thing to try")
 
         self._wait_out_last_session()
         session = cli.Session(self.host, self.passwords()[0], attempts=attempts)

@@ -54,7 +54,11 @@ CONTROL_PORT = 12345
 HUB_PORTS = (22, 443, 22333, CONTROL_PORT)
 # `VPU9000-K0005169` and the like. The model part is not pinned to "VPU", so a
 # renamed line still matches as long as the shape holds.
-CN_RE = re.compile(r"([A-Z]{2,8}\d{2,6})-([A-Z]\d+)", re.I)
+# Anchored, and case-sensitive on the serial's letter. Unanchored and
+# case-insensitive it matched `esx01-a1`, `web01-b2.example.com`,
+# `NAS542-B1234` and `WIN10-A1B2C3`, so any such host with 443 open was listed
+# as a hub with a serial - and found units start ticked.
+CN_RE = re.compile(r"\A([A-Z]{2,8}\d{2,6})-([A-Z]\d{6,9})\Z")
 SERIAL_RE = re.compile(r"^([A-Z]*)(\d+)$", re.I)
 MAC_RE = re.compile(r"([0-9a-f]{2}(?:[:-][0-9a-f]{2}){5})", re.I)
 

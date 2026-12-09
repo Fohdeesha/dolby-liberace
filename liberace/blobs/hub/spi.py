@@ -769,77 +769,6 @@ def readblock(spi, addr, size=0x1000):
     return b"".join(spi.read(addr + o, 64) for o in range(0, size, 64))
 
 
-def descwrite(path, tries=8):
-    """Erase and rewrite the 4 KB block the flash descriptor lives in.
-
-    This is the one write here that is not erase-free, and the board does not
-    boot without a descriptor, so everything happens inside this one call: no
-    network in the middle, the old contents are kept on the hub first, and the
-    programming is retried until the read-back matches. It refuses an image
-    that changes anything but the region table.
-    """
-    spi = Spi()
-    b = Biosw()
-    print("BIOS_CNTL %s" % b.describe())
-    with open(path, "rb") as f:
-        new = f.read()
-    if len(new) != 0x1000:
-        raise SystemExit("%s is %d bytes, the descriptor block is 4096" % (path, len(new)))
-    cur = readblock(spi, 0)
-    with open(path + ".before", "wb") as f:
-        f.write(cur)
-    print("  the block as it is now is kept at %s.before" % path)
-    if cur[0x10:0x14] != b"\x5a\xa5\xf0\x0f":
-        raise SystemExit("what is on the chip has no descriptor signature; refusing")
-    if new[0x10:0x14] != b"\x5a\xa5\xf0\x0f":
-        raise SystemExit("the new image has no descriptor signature at 0x10; refusing")
-    flmap0, flmap1 = struct.unpack_from("<II", cur, 0x14)
-    if (flmap0, flmap1) != struct.unpack_from("<II", new, 0x14):
-        raise SystemExit("the new image moves FRBA/FMBA; refusing")
-    frba = ((flmap0 >> 16) & 0xFF) << 4
-    fmba = (flmap1 & 0xFF) << 4
-    fcba = (flmap0 & 0xFF) << 4
-    diff = sorted(i for i in range(0x1000) if cur[i] != new[i])
-    # the region table is the point of this, and the last 256 bytes are the OEM
-    # section, which neither the chipset nor the management engine reads
-    allowed = set(range(frba, frba + 40)) | set(range(0xF00, 0x1000))
-    outside = [i for i in diff if i not in allowed]
-    for i in diff:
-        where = ("region table" if frba <= i < frba + 40 else
-                 "OEM section" if i >= 0xF00 else "ELSEWHERE")
-        print("      %#05x  %#04x -> %#04x   %s" % (i, cur[i], new[i], where))
-    if outside:
-        raise SystemExit("the new image changes %d bytes that are neither the region "
-                         "table at %#x nor the OEM section; refusing"
-                         % (len(outside), frba))
-    if cur[fmba:fmba + 24] != new[fmba:fmba + 24]:
-        raise SystemExit("the new image changes the master section; refusing")
-    if cur[fcba:fcba + 16] != new[fcba:fcba + 16]:
-        raise SystemExit("the new image changes the component section; refusing")
-    print("  %d bytes change, all of them in the region table" % len(diff))
-
-    for attempt in range(1, tries + 1):
-        ok, status = spi.erase(0)
-        after = readblock(spi, 0)
-        if not ok or after != b"\xff" * 0x1000:
-            print("  attempt %d: erase %s, blank %s (%#010x)"
-                  % (attempt, "ok" if ok else "REFUSED", after == b"\xff" * 0x1000, status))
-            if attempt == tries:
-                print("RESULT erased=0 written=0 verified=0")
-                return 1
-            continue
-        bad = spi.program_range(0, new)
-        got = readblock(spi, 0)
-        if got == new:
-            print("  attempt %d: erased, programmed, read back identical" % attempt)
-            print("RESULT erased=1 written=1 verified=1 cycles_failed=%d" % len(bad))
-            return 0
-        wrong = sum(1 for x, y in zip(got, new) if x != y)
-        print("  attempt %d: %d bytes still wrong, %d cycles did not finish; retrying"
-              % (attempt, wrong, len(bad)))
-    print("RESULT erased=1 written=1 verified=0")
-    return 1
-
 
 def window():
     """Does the chipset's memory window cover the whole chip, or just the BIOS?
@@ -1173,11 +1102,54 @@ def patch(path, tries=4000, budget=600.0, spibar=None):
             return 1
     done = failed = already = first_try = 0
     attempts_used = 0
+    stale = 0
     t0 = time.time()
+    try:
+        done, failed, already, first_try, attempts_used, stale = _program(
+            entries, tries, budget, t0)
+    finally:
+        # In a `finally`, because the alternative is what used to happen: one
+        # failed read cycle ended the script with InSMM.STS and BIOSWE set
+        # until the next boot, no RESULT line, and `job.py` reporting "not one
+        # write cycle reached the chip ... the window never opened" - the
+        # opposite of what had happened.
+        if window is not None:
+            window.__exit__()
+        else:
+            held = b.stop_hold()
+            if held:
+                print("  %s" % held)
+            b.clear()
+    if stale:
+        print("  %d of these bytes did not hold what the patch was computed "
+              "from, so they were left alone" % stale)
+    print("RESULT programmed=%d already=%d failed=%d cycles=%d firsttry=%d "
+          "seconds=%d stale=%d"
+          % (done, already, failed, attempts_used, first_try,
+             time.time() - t0, stale))
+    return 0 if failed == 0 and stale == 0 else 1
+
+
+def _program(entries, tries, budget, t0):
+    """Program each byte, after checking the chip still holds what was read.
+
+    `old` was never compared with the chip. The only guard was `new & ~cur`,
+    and nearly every `new` is 0x00, which any byte passes - so a patch worked
+    out from a dump the chip had since moved on from (the firmware compacts
+    and swaps its NVRAM stores) was programmed over whatever is at those
+    offsets now, and counted as applied.
+    """
+    done = failed = already = first_try = stale = 0
+    attempts_used = 0
     for off, old, new in entries:
         cur = spi.read(off, 1)[0]
         if cur == new:
             already += 1
+            continue
+        if cur != old:
+            print("  %#09x holds %#04x and the patch was worked out from "
+                  "%#04x; leaving it alone" % (off, cur, old))
+            stale += 1
             continue
         if new & ~cur:
             print("  %#09x wants bits set (%#04x -> %#04x) which needs an erase; skipped"
@@ -1209,16 +1181,7 @@ def patch(path, tries=4000, budget=600.0, spibar=None):
             failed += sum(1 for e in entries[entries.index((off, old, new)) + 1:]
                           if spi.read(e[0], 1)[0] != e[2])
             break
-    if window is not None:
-        window.__exit__()
-    else:
-        held = b.stop_hold()
-        if held:
-            print("  %s" % held)
-        b.clear()
-    print("RESULT programmed=%d already=%d failed=%d cycles=%d firsttry=%d seconds=%d"
-          % (done, already, failed, attempts_used, first_try, time.time() - t0))
-    return 0 if failed == 0 else 1
+    return done, failed, already, first_try, attempts_used, stale
 
 
 if __name__ == "__main__":
@@ -1235,8 +1198,6 @@ if __name__ == "__main__":
         sys.exit(regwritetest())
     elif cmd == "blocktest":
         sys.exit(blocktest(int(sys.argv[2], 0)))
-    elif cmd == "descwrite":
-        sys.exit(descwrite(sys.argv[2]))
     elif cmd == "erasetest":
         sys.exit(erasetest(int(sys.argv[2], 0)))
     elif cmd == "window":
