@@ -22,8 +22,20 @@ CDP_PORT = 9222
 MICROCODE_BLOB = "ucode-06-4e-03.bin"
 GUI_BINARY = control.BROWSER_BINARY
 
+# Where the control-channel relay keeps its pid, so a run can take it away
+# again rather than leave a listening socket on somebody's unit.
+RELAY_PIDFILE = "/tmp/.dvh-relay.pid"
+
+# What serves the unit's own control channel, and how to start it again when
+# it is not running. The init script's `start` case is `/usr/bin/core_services
+# &` and nothing else; its `restart` case flushes VLANs and routing rules
+# first, which is never done here.
+CORE_INIT = "/etc/init.d/vh-core-services"
+CORE_BIN = "/usr/bin/core_services"
+
 HUB_LEFTOVERS = (
     "/usr/dolby/data/flashrom", "/tmp/.dvh-agent", "/tmp/.dvh-agent.pid",
+    RELAY_PIDFILE, "/tmp/.dvh-relay.log",
     control.SCRIPT_PATH, control.ERR_PATH, "/tmp/.k",
     # What the borrowed interpreter said if it would not start, and the count
     # of agent starts. Both were being left on the unit; the tree the
@@ -263,6 +275,17 @@ class Job:
         # the state file: that remembers every run that ever did, and what
         # the final restart needs to know is whether this one just did.
         self.armed_usb_boot = False
+        # whether this run put a relay in front of the unit's own control
+        # channel, so it knows to take it away again at the end.
+        self.relayed = False
+        # whether asking this unit to restart actually restarts it. None until
+        # one has been asked for; False turns the shell's quick ladder back
+        # into the full one, because the quick one is only justified while
+        # restarting is the cheaper cure.
+        self.restart_works = None
+        # whether this run has already given epsh its full hold with no
+        # restart available, so a third ladder is not spent on the same answer
+        self._sat_out_hold = False
         # the switch-file path that has already landed root in this run. Kept
         # per run, not in the state file: a stale one would suppress the
         # path diagnosis on a later run where the path really had moved.
@@ -442,8 +465,16 @@ class Job:
                                   runid=agent_id)
             ctl.bring_python = bool(getattr(self.opt, "bring_python", False))
             self.st.set(ctl_port=ctl.port, agent_id=agent_id)
-            with ctl:
-                yield ctl
+            try:
+                with ctl:
+                    yield ctl
+            finally:
+                # Here rather than in `unlock`, because this is the one thing
+                # every command that touches the hub goes through. `stockcheck`
+                # and `restore` could both change the unit's app settings to
+                # make its browser draw and neither put them back, which left a
+                # unit pointing at a control server that had stopped listening.
+                self._put_settings_back()
 
     def usable_agent(self, ctl):
         """True when an agent is up and is not being restarted under us.
@@ -642,12 +673,31 @@ class Job:
                 log.step("restarting the unit over its control channel to clear its "
                          "shell, then trying again (attempt %d of %d)"
                          % (attempt + 1, attempts))
-                try:
-                    with dapi.Dapi(self.host) as d:
-                        d.reboot()
-                except dapi.DapiError as de:
-                    log.fail("the restart failed: %s" % de)
-                    break
+                # Through `_restart`, which checks the unit really goes
+                # down: the control channel can accept `rebootDevice` and do
+                # nothing, and this is the one place where believing it costs
+                # the whole run - it is the cure for a wedged shell, and a
+                # cure that did not happen leaves three 420 s waits and a
+                # message saying the unit was restarted.
+                if not self._restart(ctl):
+                    self.restart_works = False
+                    if getattr(self, "_sat_out_hold", False):
+                        # Already given epsh its full hold once with no
+                        # restart available. A third ladder is eleven more
+                        # minutes for the same answer.
+                        log.fail("this unit's shell is still not serving after "
+                                 "sitting out epsh's own hold, and the unit "
+                                 "will not restart on request either.")
+                        log.warn("pull its power for ten seconds and plug it "
+                                 "back in, then run this again. Nothing has "
+                                 "been written to the unit.")
+                        break
+                    self._sat_out_hold = True
+                    log.warn("the unit would not restart, so the one quick cure "
+                             "for a held shell slot is not available here - "
+                             "sitting out epsh's own hold instead, which is "
+                             "about three minutes a slot")
+                    continue
                 if not self._back_up():
                     log.warn("it did not come back on tcp/22 in time")
                 self._wait_until_ready()
@@ -719,18 +769,17 @@ class Job:
         falling back to a guess.
         """
         start = time.time()
-        said = False
         refused = 0
         # One channel for the whole wait. The hub sends its entire object
         # model - 398 objects on WAE 67 - down every new connection and logs
         # six lines about it, and this used to open one every five seconds.
         chan = dapi.Session(self.host, timeout=6.0)
         try:
-            return self._poll_until_ready(chan, start, limit, said, refused)
+            return self._poll_until_ready(chan, start, limit, refused)
         finally:
             chan.close()
 
-    def _poll_until_ready(self, chan, start, limit, said, refused):
+    def _poll_until_ready(self, chan, start, limit, refused):
         while time.time() - start < limit:
             up = None
             try:
@@ -771,12 +820,8 @@ class Job:
                     time.sleep(left + 1)
                 return True
             time.sleep(5)
-        if said:
-            log.warn("it never reported being up %ds; trying anyway"
-                     % self.READY_UPTIME)
-        else:
-            log.info("no control channel answered, so falling back to a fixed wait")
-            time.sleep(self.AFTER_REBOOT)
+        log.info("no control channel answered, so falling back to a fixed wait")
+        time.sleep(self.AFTER_REBOOT)
         return False
 
 
@@ -798,7 +843,15 @@ class Job:
         # phase_root restart it. Without the channel, the long ladder is all
         # there is.
         if quick is None:
-            quick = dapi.reachable(self.host)
+            # The short ladder exists because "restart the unit" is quicker
+            # and is the actual cure. On a unit where that call is accepted
+            # and does nothing - measured on K0008009, whose `rebootDevice`
+            # and `restartProcess` both answer and change nothing - two tries
+            # 20 s apart is giving up on the one thing left, so the full
+            # ladder comes back as soon as a restart has been seen not to
+            # work.
+            quick = (dapi.reachable(self.host)
+                     and getattr(self, "restart_works", None) is not False)
         tries, ladder = (2, (20, 30)) if quick else (None, None)
         if quick:
             log.debug("the control channel is there, so the shell gets two quick tries "
@@ -1525,8 +1578,8 @@ class Job:
         if self.opt.keep_payload:
             return False
         try:
-            armed = ctl.sh("test -f %s && echo yes || echo no" % self.flag_path,
-                           check=False).strip() == "yes"
+            armed = control.looks_like_payload(
+                ctl.sh("cat %s 2>/dev/null" % self.flag_path, check=False))
         except Exception as e:
             log.debug("could not tell whether the payload is armed: %s" % e)
             return False
@@ -1608,26 +1661,105 @@ class Job:
         log.ok("payload put back so the agent returns after the reboot")
         return True
 
+    def pin_this_boot(self, ctl):
+        """Make the next restart come back to what the unit is running now.
+
+        `BootCurrent` is the entry the firmware used for the boot the agent is
+        running in, so it is Dolby OS by definition: copying it to `BootNext`
+        pins the next boot here whatever is plugged in, and the firmware
+        deletes `BootNext` once it has used it, so nothing is left behind.
+        Chosen over matching a description because the numbers differ between
+        units - K0005169's eMMC entry is Boot0001 and K0008009's is Boot0002.
+
+        Every restart a run makes goes through this, not just the one in the
+        middle of an unlock:
+
+          * that one is the first boot of the unit's life with Secure Boot off,
+            and K0005169's own BootOrder already carried `UEFI:  USB DISK 3.0
+            PMAP` - an entry its firmware had enumerated by itself - which won
+            that boot the moment Secure Boot stopped refusing it;
+          * a `restore` runs against a unit that is already unlocked, so every
+            boot it makes is one a stick can win;
+          * and an `unlock` that has finished leaves `BootNext` pointing at
+            removable media on purpose. The next thing to restart the unit
+            consumes it - and a `restore` started before the operator has
+            rebooted is that thing.
+        """
+        from . import bootorder
+        try:
+            if bootorder.keep_this_os(ctl):
+                return True
+            bootorder.clear_next(ctl)
+            log.warn("could not pin this restart to Dolby OS. If a bootable "
+                     "USB stick is attached, take it out now.")
+        except Exception as e:
+            log.warn("could not pin this restart to Dolby OS (%s). If this unit "
+                     "comes up in a USB installer, take the stick out and boot "
+                     "it back - this run waits for it and carries on." % e)
+        return False
+
+    # How long a unit gets to start going down after it has been asked to.
+    # Measured on K0008009: tcp/22 stops answering within a few seconds of a
+    # restart that is really happening.
+    GOING_DOWN = 40
+
     def _restart(self, ctl=None):
-        """Restart the unit, preferring the route that cannot be blocked.
+        """Restart the unit, and make sure it is really restarting.
 
         The control channel needs no shell and no agent, so it works on a unit
-        that has stopped answering both. The agent is the fallback for a build
-        that does not publish the channel.
+        that has stopped answering both - but **it can accept the call and do
+        nothing**. Measured on K0008009 on 2026-12-09: `configuration` publishes
+        `rebootDevice`, the invoke is answered with an ordinary empty response,
+        and the unit stays up. The run then logged "restart asked for over the
+        control channel", waited 420 s for a unit that was never going
+        anywhere, and did it twice more.
+
+        So the restart is checked rather than announced, and every route is
+        tried until one of them actually takes the unit down.
         """
         self.asked_for_an_agent = False
+        asked = False
+        self.restart_works = None
         if dapi.reachable(self.host):
             try:
                 with dapi.Dapi(self.host) as d:
                     d.reboot()
-                log.ok("restart asked for over the control channel")
-                return True
+                log.info("restart asked for over the control channel")
+                asked = True
             except dapi.DapiError as e:
                 log.warn("the control channel would not restart it (%s)" % e)
-        if ctl is not None:
-            ctl.sh("(sleep 2; /sbin/reboot) >/dev/null 2>&1 &", timeout=30, check=False)
-            log.info("restart asked for through the agent")
-            return True
+        if asked:
+            if wait_until_down(self.host, timeout=self.GOING_DOWN, quiet=True):
+                log.ok("the unit is restarting")
+                self.restart_works = True
+                return True
+            self.restart_works = False
+            log.warn("the control channel took the restart and the unit is "
+                     "still answering tcp/22 %ds later, so that call did "
+                     "nothing" % self.GOING_DOWN)
+        # Only where there is an agent to ask. `_restart` is called before
+        # root as well as after it - clearing a wedged shell is the whole
+        # reason - and asking a control server nobody is polling spends the
+        # whole job timeout and then raises TimeoutError out of a path whose
+        # caller is handling CliError.
+        if ctl is not None and getattr(ctl, "facts", None):
+            try:
+                ctl.sh("(sleep 2; /sbin/reboot) >/dev/null 2>&1 &",
+                       timeout=30, check=False)
+            except Exception as e:
+                log.debug("the agent would not take a restart: %s" % e)
+            else:
+                log.info("restart asked for through the agent instead")
+                if wait_until_down(self.host, timeout=self.GOING_DOWN, quiet=True):
+                    log.ok("the unit is restarting")
+                return True
+        if asked:
+            # Nothing left that can be asked from here. Said plainly, because
+            # the alternative is a 420 s wait and a second attempt that does
+            # the same thing.
+            log.fail("this unit will not restart on request and there is no "
+                     "agent on it to ask.")
+            return False
         return False
 
     def _disarm(self):
@@ -2092,6 +2224,13 @@ class Job:
                      "been seen on a unit of this build, so treat it as untried.")
         log.info("writer: %s" % writer)
 
+        # Asked BEFORE anything is opened up. Setting BIOSWE first and asking
+        # afterwards left a unit told "no" with its BIOS region writable from
+        # the operating system until it next rebooted - a run that is refused
+        # has to leave the machine exactly as it found it.
+        if not self.ask("program %d bytes into the NVRAM of %s?" % (len(patch), self.host)):
+            self.fail("not writing")
+
         if writer == "flashrom":
             res = stage.set_biosw(ctl, True)
             if not res.get("stuck"):
@@ -2099,11 +2238,12 @@ class Job:
                 log.fail("BIOSWE would not stay set (BIOS_CNTL %#04x: BLE=%d SMM_BWP=%d), "
                          "so the BIOS region is not writable from the OS at all."
                          % (after, (after >> 1) & 1, (after >> 5) & 1))
+                try:
+                    stage.set_biosw(ctl, False)
+                except Exception as e:
+                    log.debug("could not put BIOSWE back: %s" % e)
                 self.fail("not writing")
             log.ok("BIOSWE set, flash is writable")
-
-        if not self.ask("program %d bytes into the NVRAM of %s?" % (len(patch), self.host)):
-            self.fail("not writing")
 
         if writer == "spi":
             out = stage.spi_patch(ctl, patch, tries=self.opt.tries)
@@ -2377,23 +2517,7 @@ class Job:
         # So the override is taken away before this reboot rather than after
         # it. The run arms its own at the end, when there is nothing left to
         # come back for.
-        from . import bootorder
-        try:
-            # `BootCurrent` is the entry this boot came from, so it is Dolby
-            # OS by definition: copying it to `BootNext` pins the next boot
-            # here whatever is plugged in, and the firmware deletes BootNext
-            # once it has used it. Confirmed necessary on K0005169, whose own
-            # BootOrder already carried `UEFI:  USB DISK 3.0 PMAP` as an entry
-            # the firmware had enumerated by itself - nothing of this tool's
-            # doing - and which won that boot as soon as Secure Boot was off.
-            if not bootorder.keep_this_os(ctl):
-                bootorder.clear_next(ctl)
-                log.warn("could not pin this reboot to Dolby OS. If a bootable "
-                         "USB stick is attached, take it out now.")
-        except Exception as e:
-            log.warn("could not pin this reboot to Dolby OS (%s). If this unit "
-                     "restarts into a USB installer, take the stick out and "
-                     "boot it back - this run waits for it and carries on." % e)
+        self.pin_this_boot(ctl)
         self._arm_payload(ctl)
         since = time.time()
         self._restart(ctl)
@@ -2702,6 +2826,145 @@ class Job:
         if not left:
             log.info("put the hub's app settings back to what they were")
 
+    # ---- the control channel, when it goes away mid-run ------------------
+    # How long to give core_services after it has been asked to come back.
+    CHANNEL_REVIVE_WAIT = 60
+
+    def _revive_channel(self, ctl, wait=None):
+        """Get the unit's control channel answering again, with root in hand.
+
+        Everything a run does at the end goes through that channel - the mark a
+        later scan reads, the splash screen, and putting the unit's log
+        settings back - and a run holds root for its whole length. So when the
+        channel is refused, the unit can be asked what happened to it instead
+        of the run shrugging and reporting three things it could not do.
+
+        Measured on K0005169 on 2026-12-09: the channel answered at 354.1 s and
+        was refused from 553.5 s to the end of the run, while the agent
+        answered every job put to it. The mark, the splash screen and the log
+        settings were all lost, 150 s were spent waiting for a channel that was
+        never coming, and nothing in that run ever looked at the one thing that
+        could have said why.
+
+        Two cures, in order of how little they disturb the unit:
+
+          * `core_services` is not running at all - start it, which is exactly
+            what its own init script's `start` does;
+          * it is running and listening on 127.0.0.1 only - put a relay on the
+            unit's own address, which can only bind when nothing is serving
+            that address already.
+
+        Returns True when the channel answers afterwards.
+        """
+        # Not `reachable`: that is a TCP connect, and a socket that accepts is
+        # not a channel that serves. Measured on K0008009 on 2026-12-09 - two
+        # seconds after core_services was back, the connect succeeded and the
+        # very next setParameter was refused, so the mark was lost on a unit
+        # whose channel this had just called fine.
+        if dapi.answers(self.host):
+            return True
+        if ctl is None:
+            return False
+        wait = self.CHANNEL_REVIVE_WAIT if wait is None else wait
+        log.warn("the unit's control channel is not answering - asking the "
+                 "unit itself what happened to it, which is what root is for")
+        try:
+            seen = ctl.sh(
+                "P=`ps 2>/dev/null | grep -c '[c]ore_services'`; "
+                "L=`netstat -ln 2>/dev/null | grep -c ':%d'`; "
+                "S=no; [ -x %s ] && S=yes; "
+                "echo DVHCHAN core_services=$P listening=$L script=$S; "
+                "netstat -ln 2>/dev/null | grep ':%d'"
+                % (dapi.PORT_WSS, CORE_INIT, dapi.PORT_WSS),
+                timeout=90, check=False)
+        except Exception as e:
+            log.debug("could not ask the unit about its control channel: %s" % e)
+            return False
+        running = listening = None
+        for line in seen.strip().splitlines():
+            line = line.strip()
+            if line.startswith("DVHCHAN "):
+                got = dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)
+                running = got.get("core_services")
+                listening = got.get("listening")
+            elif line:
+                log.info("  %s" % line)
+        log.info("core_services processes %s, sockets on tcp/%d %s"
+                 % (running or "?", dapi.PORT_WSS, listening or "?"))
+
+        if running == "0":
+            log.warn("core_services is not running on this unit, which is why "
+                     "nothing answers tcp/%d. Starting it, which is what its "
+                     "own init script does." % dapi.PORT_WSS)
+            # The unit's own init script, and only its `start` case: that
+            # one is `/usr/bin/core_services &`, where `restart` runs a
+            # `cleanup` which flushes VLANs and `ip rule`s - not a thing to do
+            # to somebody's unit in the middle of a run. Falling back to the
+            # binary for a firmware that keeps the script somewhere else.
+            ctl.sh("if [ -x %s ]; then %s start >/dev/null 2>&1 & "
+                   "elif [ -x %s ]; then setsid %s >/dev/null 2>&1 & fi"
+                   % (CORE_INIT, CORE_INIT, CORE_BIN, CORE_BIN),
+                   timeout=60, check=False)
+            if dapi.wait_usable(self.host, timeout=wait):
+                log.ok("the control channel is answering again")
+                return True
+            log.warn("core_services was started and the channel still does not "
+                     "answer")
+
+        if dapi.answers(self.host):
+            return True
+        return self._relay_channel(ctl, wait=wait)
+
+    def _relay_channel(self, ctl, wait=30):
+        """Forward the unit's own address to its loopback control channel.
+
+        For the firmware that serves that channel on 127.0.0.1 only. The bind
+        can only succeed when nothing is already serving the unit's address on
+        that port, so this cannot displace a working channel - it can only add
+        one where there was none.
+        """
+        try:
+            stage.stage_helper(ctl, "relay.py")
+            out = ctl.sh(
+                "%s %s/relay.py %s %d >/tmp/.dvh-relay.log 2>&1 & echo $! > %s; "
+                "sleep 2; cat /tmp/.dvh-relay.log"
+                % (ctl.python, stage.HUB_DIR, self.host, dapi.PORT_WSS,
+                   RELAY_PIDFILE), timeout=90, check=False)
+        except Exception as e:
+            log.debug("could not start the relay: %s" % e)
+            return False
+        for line in out.strip().splitlines():
+            log.debug("relay: %s" % line.strip())
+        if "not relaying" in out:
+            log.info("something is already serving tcp/%d on this unit's own "
+                     "address, so the channel is being refused for a reason a "
+                     "relay cannot mend" % dapi.PORT_WSS)
+            return False
+        if dapi.wait_usable(self.host, timeout=wait):
+            log.ok("the control channel is reachable again, through the unit's "
+                   "own loopback - so core_services was serving it to the unit "
+                   "and not to the network")
+            self.relayed = True
+            return True
+        log.warn("the relay did not make the control channel reachable either")
+        return False
+
+    def _stop_relay(self, ctl):
+        """Take the relay away again, if this run started one."""
+        if not getattr(self, "relayed", False) or ctl is None:
+            return
+        try:
+            ctl.sh("kill `cat %s 2>/dev/null` 2>/dev/null; rm -f %s"
+                   % (RELAY_PIDFILE, RELAY_PIDFILE), timeout=60, check=False)
+        except Exception as e:
+            log.debug("could not stop the relay: %s" % e)
+        self.relayed = False
+        # whether asking this unit to restart actually restarts it. None until
+        # one has been asked for; False turns the shell's quick ladder back
+        # into the full one, because the quick one is only justified while
+        # restarting is the cheaper cure.
+        self.restart_works = None
+
     # ---- tidying up -----------------------------------------------------
     def clear_payload(self, ctl):
         """Take the payload away through the agent, the only reliable way.
@@ -2714,8 +2977,13 @@ class Job:
         is also what closes the remote debugging port.
         """
         flag = self.flag_path
-        existed = ctl.sh("test -f %s && echo yes || echo no" % flag,
-                         check=False).strip() == "yes"
+        # What the file HOLDS, not whether it exists. Since the payload is
+        # emptied rather than deleted - which is what keeps WAE 67's launcher
+        # happy - the file is there after the first clear on every run, so
+        # `test -f` answered yes about a file holding one space and this
+        # restarted the hub's GUI for nothing on every run after the first.
+        held = ctl.sh("cat %s 2>/dev/null" % flag, check=False)
+        existed = control.looks_like_payload(held)
         if self.opt.keep_cdp:
             ctl.sh("printf '%%s' '%s' > %s" % (control.plain_switches(CDP_PORT), flag))
             log.ok("left the remote debugging port set, payload gone")
@@ -2766,26 +3034,38 @@ class Job:
                  % (CDP_PORT, "closed" if self.opt.keep_cdp else "open"))
         return True
 
-    def phase_finish(self, ctl, reboot=False, leave_splash=True):
+    def phase_finish(self, ctl, reboot=False, leave_splash=None):
         """Leave the hub tidy: our files gone, the agent stopped.
 
-        `leave_splash` off is for a unit going back to stock: this tool's
-        picture is taken away with everything else, because a restored unit
-        still showing it is the same mistake as one that says "unlocked" and
-        is not.
+        `leave_splash` has three states, and the default is the quiet one:
+
+            None    leave whatever picture this unit has exactly as it is
+            True    put this tool's picture there - only an unlock does this
+            False   take it away - only a restore does this
+
+        It used to default to True, so every command that needs root -
+        `stockcheck`, `sh`, `bootorder`, `board`, `microcode` - installed the
+        splash screen and repointed the unit's app at it as a side effect.
+        `stockcheck` is documented as writing nothing, and a command that
+        reports what state a unit is in must not change what it shows.
         """
         self.step("tidying up")
         self.clear_payload(ctl)
         # Last, with the payload gone and every written byte already verified.
         # Guarded inside: a unit that is unlocked but still shows Dolby's
         # screen is a disappointment, not a failed run.
-        if leave_splash:
-            self.splashed = bool(splash.leave(ctl, self.host, self.st))
-        else:
+        if leave_splash is True:
+            self.splashed = bool(splash.leave(ctl, self.host, self.st,
+                                              revive=self._revive_channel))
+            self.st.set(splash=self.splashed)
+        elif leave_splash is False:
             splash.take_away(ctl, self.host, self.st)
             self.splashed = False
-        self.st.set(splash=self.splashed)
+            self.st.set(splash=self.splashed)
+        self._stop_relay(ctl)
         if reboot:
+            if not getattr(self, "armed_usb_boot", False):
+                self.pin_this_boot(ctl)
             ctl.sh("rm -rf %s %s" % (stage.HUB_DIR, " ".join(HUB_LEFTOVERS)),
                    timeout=60, check=False)
             log.ok("removed our files from the hub")
@@ -2818,11 +3098,11 @@ class Job:
             # After the reboot, not before: the page is only in front of the
             # launcher's own screen once the browser it is told to raise has
             # settled, and this reboot throws away any raise done earlier.
-            if self.st.get("splash"):
+            if leave_splash is True and self.st.get("splash"):
                 splash.bring_forward(self.host)
             self.st.done("finish")
             return
-        if self.st.get("splash"):
+        if leave_splash is True and self.st.get("splash"):
             splash.bring_forward(self.host)
         # The agent may be running from the Python this tool unpacked into the
         # unit's tmpfs, so that tree cannot go in the list the agent removes
@@ -2895,28 +3175,20 @@ class Job:
         log.debug("hub: %s" % line)
 
     def unlock(self):
-        try:
-            with self.hub_log():
-                return self._unlock()
-        finally:
-            # A failed run is when this matters most: the unit is left pointing
-            # its app at a server that has stopped listening otherwise.
-            self._put_settings_back()
+        # The app settings this run may change to make the unit's browser draw
+        # are put back by `control()`, which every command that takes root goes
+        # through - a failed run is when that matters most.
+        with self.hub_log():
+            return self._unlock()
 
     def _unlock(self):
         self.warn_if_it_cannot_write()
-        # Said before anything happens, because by the time it matters the run
-        # is ten minutes in. A run restarts the unit once in the middle, and
-        # that restart is the first boot of the unit's life with Secure Boot
-        # off - so a bootable USB stick that the firmware refused on every
-        # previous boot can start on that one, and the run then waits for a
-        # unit that has gone somewhere else.
-        if self.opt.boot_order:
-            log.info("if a bootable USB stick is plugged into this unit, take it "
-                     "out until this has finished: the restart in the middle is "
-                     "the first boot with Secure Boot off, so a stick can start "
-                     "on it. The last step points the NEXT boot at your stick "
-                     "on purpose.")
+        # No warning about USB sticks here. Every restart a run makes is now
+        # pinned to the entry the unit is running from, and the one-shot that
+        # points at removable media is armed last, after which this run does
+        # not restart the unit at all - so there is no boot during a run for a
+        # stick to win. The places that cannot pin a restart say so themselves,
+        # where it means something.
         self.identify()
         reboot = False
         done = False
@@ -2930,6 +3202,16 @@ class Job:
                 return True
 
             done = self.phase_write(ctl, img, patch, facts)
+            if not done:
+                # The run stops here and says to run it again, which is right -
+                # but it used to stop without tidying up at all, leaving the
+                # agent polling, 2.5 MB of staged tools on the unit and the
+                # browser holding whatever it had. Nothing below this is safe
+                # to do on a half-written unit; clearing up after ourselves is.
+                log.warn("stopping here with the unit tidied up; running the "
+                         "same command again carries on from what did take")
+                self.phase_finish(ctl)
+                return False
 
             # Both the DXE rebuild and the microcode update need flashrom, and
             # flashrom needs the lock off in hardware - so the one reboot that
@@ -2981,9 +3263,9 @@ class Job:
             # reached: a unit that says it was unlocked and is not is worse
             # than one that says nothing.
             if done and not self.st.get("fix_missing"):
-                self.mark_unlocked()
+                self.mark_unlocked(ctl)
             if done and not self.opt.keep_agent:
-                self.phase_finish(ctl, reboot=reboot)
+                self.phase_finish(ctl, reboot=reboot, leave_splash=True)
             elif done:
                 log.info("leaving the agent running")
 
@@ -3044,7 +3326,7 @@ class Job:
     # has just restarted the unit has nothing else left to do.
     MARK_WAIT = 150
 
-    def mark_unlocked(self):
+    def mark_unlocked(self, ctl=None):
         """Record on the unit itself that this tool unlocked it.
 
         So a scan can tell a done unit from a stock one with no credentials
@@ -3057,6 +3339,10 @@ class Job:
         from .. import __version__
         text = "%s %s %s" % (dapi.MARK_PREFIX, time.strftime("%Y-%m-%d"),
                              __version__)
+        # With root in hand there is no reason to write this into a refused
+        # connection and call it a day: ask the unit what happened to its own
+        # control channel first.
+        self._revive_channel(ctl)
         was = dapi.read_mark(self.host)
         if was and not was.startswith(dapi.MARK_PREFIX):
             log.info("%s held %r before this; it is kept in this unit's state "
@@ -3079,12 +3365,13 @@ class Job:
                      "and verified; it just will not show as done in a scan.")
             log.debug("the unit did not take the mark (%r)" % got)
 
-    def unmark(self):
+    def unmark(self, ctl=None):
         """Put that field back the way it was, for a unit going back to stock.
 
         A unit that says "unlocked" and is not is worse than one that says
         nothing, so this is part of a restore rather than a tidy-up.
         """
+        self._revive_channel(ctl)
         was = self.st.get("mark_was") or ""
         got = dapi.write_mark(self.host, was, wait=self.MARK_WAIT)
         if (got or "") == (was or ""):
@@ -3140,7 +3427,11 @@ class Job:
 
     # ---- stock check and restore ---------------------------------------
     def stockcheck(self):
-        """Report how stock this unit is, writing nothing."""
+        """Report how stock this unit is, writing nothing to the flash."""
+        with self.hub_log():
+            return self._stockcheck()
+
+    def _stockcheck(self):
         from . import restore
         self.identify()
         with self.control() as ctl:
@@ -3154,12 +3445,18 @@ class Job:
                 self.step("against the reference image")
                 restore.report_diff(data, restore.load_reference(ref))
             if not self.opt.keep_agent:
+                # No `leave_splash`: a command that reports what state a unit
+                # is in must not change what it shows.
                 self.phase_finish(ctl)
         self.st.set(stock_facts=facts)
         return facts
 
     def restore_stock(self, reference=None, reboot=True):
         """Erase and write the BIOS region back to a reference image."""
+        with self.hub_log():
+            return self._restore_stock(reference=reference, reboot=reboot)
+
+    def _restore_stock(self, reference=None, reboot=True):
         from . import restore
         self.warn_if_it_cannot_write()
         self.identify()
@@ -3187,6 +3484,7 @@ class Job:
                 if patch and not self.phase_write(ctl, img, patch, facts):
                     self.fail("could not clear BIOS Lock, so the restore cannot write")
                 self.step("rebooting so the hardware picks the lock up")
+                self.pin_this_boot(ctl)
                 self._restart(ctl)
                 if not self._back_up():
                     self.fail("the unit did not come back after the reboot")
@@ -3253,8 +3551,11 @@ class Job:
             # it: the channel this is written over takes minutes to come back,
             # and a unit that went on saying it was unlocked when it is not is
             # the worst thing a restore could leave.
-            self.unmark()
-            # the unit is stock in NVRAM but still running with the old settings
+            self.unmark(ctl)
+            # the unit is stock in NVRAM but still running with the old
+            # settings. An `unlock` leaves a one-shot pointing at removable
+            # media and does not restart the unit, so this restart is the one
+            # that would consume it.
             self.phase_finish(ctl, reboot=reboot, leave_splash=False)
         log.banner("PROCESS DONE - THIS UNIT IS BACK TO STOCK",
                    "%s  %s" % (self.host, self.st.get("serial") or ""))
@@ -3322,7 +3623,7 @@ def _switch_value(shown):
     return " ".join(body).strip()
 
 
-def wait_until_down(host, timeout=120):
+def wait_until_down(host, timeout=120, quiet=False):
     """Wait for the hub to stop answering tcp/22. True once it has.
 
     For the one restart this tool does not expect the unit back from: the run
@@ -3333,11 +3634,13 @@ def wait_until_down(host, timeout=120):
     start = time.time()
     while time.time() - start < timeout:
         if not identify.tcp_open(host, 22, timeout=2):
-            log.info("it went down after %.0fs" % (time.time() - start))
+            if not quiet:
+                log.info("it went down after %.0fs" % (time.time() - start))
             return True
         time.sleep(3)
-    log.warn("it was still answering tcp/22 %ds after being asked to restart"
-             % timeout)
+    if not quiet:
+        log.warn("it was still answering tcp/22 %ds after being asked to restart"
+                 % timeout)
     return False
 
 

@@ -129,6 +129,27 @@ def main():
         except Exception:
             pass
 
+    # The window binds its log file per thread AND sets the same handle as the
+    # combined one, so every line went into it twice when the box was ticked.
+    print("")
+    print("the debug log holds each line once")
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "twice.log")
+        fh = log.open_log(path)
+        was = log._combined
+        try:
+            log.set_combined(fh)
+            log.bind("203.0.113.51", fh)
+            log.ok("one line only")
+        finally:
+            log.unbind()
+            log.set_combined(was)
+            fh.close()
+        with open(path, encoding="utf-8") as f:
+            body = f.read()
+        check("written once, not twice", body.count("one line only"), 1)
+
     print("")
     if FAILED:
         print("%d FAILED: %s" % (len(FAILED), ", ".join(FAILED)))

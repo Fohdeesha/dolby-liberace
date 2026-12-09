@@ -195,6 +195,23 @@ def free_runs(img, lo, hi, least=BLOCK):
     return runs
 
 
+def nvram_ranges(img):
+    """Where this image keeps its NVRAM stores, so the blob never lands in one.
+
+    `UCODE_FV` is the one window in this module that is not read off the image,
+    and erased bytes inside an NVRAM store are not spare space - they are the
+    room the firmware writes its next variable into. On this firmware the two
+    are nowhere near each other; on a build that moved either, programming the
+    blob into a variable store would be a corruption nothing would notice until
+    the firmware needed that room.
+    """
+    try:
+        from . import biosfix
+        return [(lo, hi) for _, lo, hi in biosfix.find_nvram_stores(bytearray(img))]
+    except Exception:
+        return []
+
+
 def place(img, need, lo=UCODE_FV[0], hi=UCODE_FV[1], align=BLOCK):
     """A block-aligned offset with `need` erased bytes, inside the given range.
 
@@ -202,10 +219,20 @@ def place(img, need, lo=UCODE_FV[0], hi=UCODE_FV[1], align=BLOCK):
     no erase is needed and an interrupted write leaves a blob that simply fails
     its checksum - which the processor skips.
     """
+    keep_out = nvram_ranges(img)
     for start, length in free_runs(img, lo, hi, least=need):
         first = (start + align - 1) // align * align
-        if first + need <= start + length:
-            return first
+        if first + need > start + length:
+            continue
+        clash = [(a, b) for a, b in keep_out if first < b and a < first + need]
+        if clash:
+            raise MicrocodeError(
+                "the only erased space in %#09x-%#09x big enough for the "
+                "microcode is inside an NVRAM store (%#09x-%#09x), which is "
+                "the room the firmware writes its own variables into - so "
+                "nothing is being written"
+                % (lo, hi, clash[0][0], clash[0][1]))
+        return first
     raise MicrocodeError("no %d bytes of erased space in %#09x-%#09x to put it in"
                          % (need, lo, hi))
 
@@ -265,15 +292,15 @@ def apply(img, blob, info, at=None):
     out[p["blob_at"]:p["blob_at"] + len(blob)] = blob
     struct.pack_into("<Q", out, p["entry_at"], to_address(p["blob_at"], len(img)))
 
-    # everything it claims to have changed, and nothing else
-    changed = set()
-    for i in range(len(img)):
-        if out[i] != img[i]:
-            changed.add(i)
-    allowed = set()
-    for start, length in p["writes"]:
-        allowed.update(range(start, start + length))
-    if not changed <= allowed:
+    # Everything it claims to have changed, and nothing else - checked on the
+    # gaps between the allowed ranges rather than by walking 16 MB one byte at
+    # a time in Python, which is the same answer several seconds sooner.
+    prev = 0
+    for start, length in sorted(p["writes"]):
+        if bytes(out[prev:start]) != bytes(img[prev:start]):
+            raise MicrocodeError("the rebuild changed bytes it did not mean to")
+        prev = max(prev, start + length)
+    if bytes(out[prev:]) != bytes(img[prev:]):
         raise MicrocodeError("the rebuild changed bytes it did not mean to")
 
     # and the result has to describe itself correctly

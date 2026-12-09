@@ -51,6 +51,36 @@ RECORD_LENGTHS = {"Setup": 0x104F, "AMITSESetup": 0x8D, "SecureBootSetup": 7}
 TPM_VARS = ("TPMPERBIOSFLAGS", "AMITCGPPIVAR", "TpmServFlags", "TcgInternalSyncFlag")
 
 
+def diff_span(a, b, block=0x1000):
+    """(first, last) offsets where two equal-length buffers differ.
+
+    (None, None) when they are identical. Block-at-a-time, because the two
+    places that wanted this walked 16 MB in a Python `for i in range(len(img))`
+    - about three seconds each, twice in every full-mode run, for two numbers.
+    """
+    n = len(a)
+    lo = hi = None
+    for i in range(0, n, block):
+        j = min(i + block, n)
+        if a[i:j] != b[i:j]:
+            for k in range(i, j):
+                if a[k] != b[k]:
+                    lo = k
+                    break
+            break
+    if lo is None:
+        return None, None
+    for i in range(((n - 1) // block) * block, -1, -block):
+        j = min(i + block, n)
+        if a[i:j] != b[i:j]:
+            for k in range(j - 1, i - 1, -1):
+                if a[k] != b[k]:
+                    hi = k
+                    break
+            break
+    return lo, hi
+
+
 def u16(b, o): return struct.unpack_from("<H", b, o)[0]
 def u24(b, o): return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16)
 
@@ -356,11 +386,7 @@ def patch_modules(tools, stage_img, work):
         got = extract_body(tools, cur, guid, work, "check-" + guid[:8])
         if got != bytes(body):
             raise FixError(f"verification failed: {guid} in the rebuilt image differs from the patched module")
-    lo = hi = None
-    for i in range(len(out)):
-        if out[i] != stage_img[i]:
-            lo = i if lo is None else lo
-            hi = i
+    lo, hi = diff_span(out, stage_img)
     vol = dxe_volume_range(stage_img)
     if lo is None or not (vol[0] <= lo and hi < vol[1]):
         raise FixError(f"rebuilt image changed bytes outside the DXE volume ({lo}, {hi}); nothing written")
@@ -454,11 +480,7 @@ def compute_full_patch(data, keep_bios_lock=False, keep_pk=False, tools=None,
         if made_work:
             shutil.rmtree(work, ignore_errors=True)
     before = bytes(img)
-    lo = hi = None
-    for i in range(len(full)):
-        if full[i] != before[i]:
-            lo = i if lo is None else lo
-            hi = i
+    lo, hi = diff_span(full, before)
     if lo is None:
         raise FixError("full mode changed nothing, which cannot be right")
     vol = dxe_volume_range(before)

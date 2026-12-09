@@ -22,7 +22,6 @@ A couple simple prereqs:
  - the Dolby box needs its network port (furthest right NIC in pic above) plugged into the same local network as the machine you run this tool from
  - the machine you run this from has inbound port 8399 (tcp) open. That might mean opening it in windows firewall, or ufw/iptables/etc in *nix
  - If the tool fails, the hub probably needs factory reset first. Just spam the r key on a keyboard while it powers up, should land in a "factory reset" menu
- - **Unplug any bootable USB stick from the hub until it's done.** There's a reboot in the middle, and that's the first boot with Secure Boot off - so a stick the hub used to refuse will boot on it. The tool pins that reboot back to DolbyOS, but a stick that isn't there can't win. The last thing it does is point the *next* boot at your stick on purpose
 
 **Then just double click the tool's exe or \*nix binary on a desktop environment, and hit unlock in the GUI!** Works from the CLI as well if you have no desktop environment:
 ```
@@ -75,13 +74,13 @@ These should typically never be needed:
 |---|---|
 | `scan` | find units on this subnet |
 | `ask` / `info` | what a unit says about itself. No credentials |
-| `stockcheck` | what state it's in. Writes nothing |
+| `stockcheck` | what state it's in. Writes nothing to the flash |
 | `restore` | put the BIOS region back from a reference image |
 | `reboot` | restart a unit. Also the cure for a sulking shell |
 | `bootorder` | show it, make USB first, or put it back |
 | `microcode` | show what the BIOS carries, or update it |
 | `sh` | run something as root on the hub |
-| `diagnose` | everything about a unit in one file to send on. Writes nothing |
+| `diagnose` | everything about a unit in one file to send on. Writes nothing to the flash |
 | `probe` | ask a unit everything in one run: every way into its browser, its own log and files, where it keeps the browser's switch file, what it could download with. For firmware the unlock can't get root on. Writes a report after every round, and nothing to the flash |
 | `peek` | read a unit's own files through its browser, with no root and nothing run on it. Says where that unit keeps the browser's switch file |
 | `pull` | copy whole files off a unit the same way, binaries included - its `wal-e` is what decides what the switch file does, so a firmware nobody has becomes an offline question |

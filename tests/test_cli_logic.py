@@ -231,6 +231,52 @@ def main():
     check("a session starts expecting the usual one",
           cli.Session("h", "pw").prompt, cli.PROMPT)
 
+    # A hub that never asks for the password is not a hub holding a session.
+    # Measured on K0008009 on 2026-12-09: ssh connected, the shell started,
+    # `Enter password:` never came, four times - and the run reported that the
+    # hub had taken the password and withheld its prompt, which sends anybody
+    # reading it after the wrong thing.
+    print("")
+    print("the shell says which of the two silences it hit")
+    import socket as _socket
+
+    class _Dead:
+        """A session whose hub never prints anything."""
+
+        def __init__(self):
+            self.ch = self
+            self.transport = self
+            self.sent = []
+
+        def recv(self, n):
+            raise _socket.timeout()
+
+        def sendall(self, b):
+            self.sent.append(b)
+
+        def close(self):
+            pass
+
+    sess = cli.Session("h", "pw", attempts=2)
+    was = (sess._spawn, cli.time.sleep)
+    try:
+        cli.time.sleep = lambda n: None
+        sess._spawn = lambda: setattr(sess, "ch", _Dead()) or setattr(
+            sess, "transport", _Dead())
+        try:
+            sess.open()
+            got = "no exception"
+        except cli.NoPrompt as e:
+            got = str(e)
+        except Exception as e:
+            got = "%s: %s" % (type(e).__name__, e)
+    finally:
+        (sess._spawn, cli.time.sleep) = was
+    check("it names the missing password prompt",
+          "never asked for a CLI password" in got, True)
+    check("and does not blame held sessions",
+          "shell slots are all held" in got, False)
+
     print("")
     if FAILED:
         print("%d FAILED: %s" % (len(FAILED), ", ".join(FAILED)))

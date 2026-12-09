@@ -333,10 +333,22 @@ def take_away(ctl, host, st=None):
     return True
 
 
-def leave(ctl, host, st=None):
-    """Leave the unit showing the picture. Never raises, never fails a run."""
+def leave(ctl, host, st=None, revive=None):
+    """Leave the unit showing the picture. Never raises, never fails a run.
+
+    `revive` is the run's way of getting the unit's control channel back when
+    it has gone - the picture goes on through the agent, but pointing the app
+    at it is a setting, and a setting needs that channel. On K0005169 the
+    channel was refused by the time this ran and the splash screen was the
+    third thing in one run to be lost to it.
+    """
     why = None
     try:
+        if revive is not None:
+            try:
+                revive(ctl)
+            except Exception as e:
+                log.debug("could not mend the control channel: %s" % e)
         why = put(ctl)
         if why is None:
             point(host, st)

@@ -588,19 +588,30 @@ def write_mark(host, text, timeout=8.0, tries=3, wait=0.0):
     connection and quietly lost - on every unit that arrived with BIOS Lock
     on, which is every unit this tool is for.
     """
-    if wait and not reachable(host, timeout=3.0):
+    if wait and not answers(host, timeout=3.0):
         log.info("waiting up to %ds for the unit's control channel, so it can "
                  "be marked" % int(wait))
-        if not wait_reachable(host, timeout=wait):
+        if not wait_usable(host, timeout=wait):
             log.debug("%s: no control channel, so %s was not written"
                       % (host, MARK_FIELD))
             return None
-    try:
-        with Dapi(host, timeout=timeout) as d:
-            d.set_value(MARK_FIELD, text)
-    except Exception as e:
-        log.debug("%s: %s would not take a mark: %s"
-                  % (host, MARK_FIELD, e))
+    # More than one attempt. A channel that has just come back accepts the
+    # connection and refuses the write for a few seconds after it - measured
+    # on K0008009 on 2026-12-09, where a single attempt lost the mark on a
+    # unit that took it happily eight seconds later.
+    wrote = False
+    for i in range(tries):
+        if i:
+            time.sleep(4.0)
+        try:
+            with Dapi(host, timeout=timeout) as d:
+                d.set_value(MARK_FIELD, text)
+            wrote = True
+            break
+        except Exception as e:
+            log.debug("%s: %s would not take a mark (try %d of %d): %s"
+                      % (host, MARK_FIELD, i + 1, tries, e))
+    if not wrote:
         return None
     want = text or None
     got = None
@@ -611,6 +622,37 @@ def write_mark(host, text, timeout=8.0, tries=3, wait=0.0):
         if got == want:
             return got
     return got
+
+
+def answers(host, timeout=8.0):
+    """Does the channel actually serve its object model, not merely accept?
+
+    A TCP connect says a socket is listening. It does not say the thing behind
+    it is ready: measured on K0008009 on 2026-12-09, `reachable` was true two
+    seconds after core_services came back and the very next `setParameter`
+    was refused. Anything that has to *write* a setting - the mark, the splash
+    screen, the log settings going back - wants this instead.
+    """
+    if not reachable(host, timeout=min(timeout, 3.0)):
+        return False
+    try:
+        with Dapi(host, timeout=timeout) as d:
+            return bool(d.objects())
+    except Exception as e:
+        log.debug("%s: the control channel is listening but not serving: %s"
+                  % (host, str(e)[:120]))
+        return False
+
+
+def wait_usable(host, timeout=60.0, probe=8.0):
+    """Wait until the channel serves its object model. True if it did."""
+    end = time.time() + timeout
+    while True:
+        if answers(host, timeout=probe):
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(3.0)
 
 
 def reachable(host, timeout=3.0):

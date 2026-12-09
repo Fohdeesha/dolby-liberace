@@ -118,8 +118,13 @@ def _emit(prefix, msg, col=""):
                 pass
         except (OSError, ValueError):
             pass
+        # De-duplicated: the window binds its own log file per thread AND sets
+        # the same handle as the combined one, so every line was written to it
+        # twice whenever the debug box was ticked.
+        seen = []
         for fh in (getattr(_local, "fh", None), _combined):
-            if fh is not None:
+            if fh is not None and not any(fh is o for o in seen):
+                seen.append(fh)
                 try:
                     fh.write(plain)
                     fh.flush()

@@ -311,11 +311,17 @@ class Session:
             % (attempts, attempts * each))
 
     def open(self):
+        # How the attempts failed, so the message at the end describes the
+        # symptom that was actually seen. "The hub took the password and would
+        # not show its shell prompt" was printed about a hub that never asked
+        # for the password at all - a different fault with a different cure.
+        no_password = 0
         for attempt in range(1, self.attempts + 1):
             self._spawn()
             pre = self._read_until(marker=PW_PROMPT, quiet=6.0, total=45)
             if "assword" not in pre:
                 self._close_channel()
+                no_password += 1
                 log.debug("attempt %d: no password prompt" % attempt)
                 if attempt < self.attempts:
                     time.sleep(20)
@@ -373,6 +379,14 @@ class Session:
             log.debug("attempt %d of %d: no prompt, waiting" % (attempt, self.attempts))
             if attempt < self.attempts:
                 time.sleep(self.backoff[min(attempt - 1, len(self.backoff) - 1)])
+        if no_password >= self.attempts:
+            raise NoPrompt(
+                "this hub never asked for a CLI password: ssh connects, the shell starts "
+                "and `%s` never comes, %d times. That is not a password problem and not "
+                "a held session - the shell is waiting on something inside the unit that "
+                "is not answering it. Restart the unit; if it will not restart on request "
+                "either, pull its power for ten seconds and plug it back in. Nothing on "
+                "the unit has been changed." % (PW_PROMPT, no_password))
         raise NoPrompt(
             "the hub took the password but would not show its shell prompt, %d times over "
             "%d seconds: its few shell slots are all held. Every attempt takes one of its "

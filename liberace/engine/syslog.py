@@ -140,6 +140,14 @@ class Capture:
 
     def _arm(self):
         """Tell the unit where to send its log. True once it has taken it."""
+        # Checked at every step, not only at the top: `close()` can land while
+        # this is inside a 25 second session, and an arming that finishes after
+        # the restore has run would leave the unit streaming its log at a
+        # listener that is closed, with every level at DETRC and `self.was`
+        # holding the values this tool set rather than the unit's own - so
+        # nothing would ever put them back.
+        if self._stop:
+            return False
         try:
             self.chan = dapi.Session(self.host, timeout=25.0)
             was = {}
@@ -148,6 +156,8 @@ class Capture:
                     was[name] = self.chan.value(name)
         except Exception as e:
             log.debug("the unit's logging settings are not readable yet: %s" % e)
+            return False
+        if self._stop:
             return False
         if ADDRESS not in was:
             log.warn("this firmware does not publish %s, so its log cannot be "
@@ -168,6 +178,8 @@ class Capture:
                     log.debug("%s turned up to %s (was %r)"
                               % (name, level, self.was[name]))
                     break
+        if self._stop:
+            return False
         if not self._put(ADDRESS, self.target):
             log.debug("the unit would not take %s as its log address yet"
                       % self.target)
@@ -269,6 +281,16 @@ class Capture:
 
     def close(self):
         self._stop = True
+        # Joined, not just flagged. Everything below restores settings, and a
+        # re-arm still running would set them again afterwards with nobody
+        # left to undo it.
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=30)
+            if t.is_alive():
+                log.debug("the unit's log settings thread is still going; "
+                          "carrying on without it")
+        self._thread = None
         if self.listener is not None:
             self.listener.close()
             self.listener = None
@@ -292,7 +314,7 @@ class Capture:
         armed = self._armed
         self.close()
         if self.loud:
-            if not armed:
+            if not armed and not got:
                 log.warn("the unit's control channel never came up, so its log "
                          "was never redirected here and none of it is in this "
                          "file")

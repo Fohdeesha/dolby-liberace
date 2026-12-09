@@ -297,11 +297,12 @@ def the_mark_goes_on_before_the_reboot():
     that arrived with BIOS Lock on, which is every unit this tool is for, was
     left unmarked.'''
     print("\nthe mark goes on before the final reboot")
+    import inspect as _i
     src = _job_source()
     check("it is written before the reboot",
-          src.index("self.mark_unlocked()")
-          < src.index("self.phase_finish(ctl, reboot=reboot)"), True)
-    check("and only once", src.count("self.mark_unlocked()"), 1)
+          src.index("self.mark_unlocked(ctl)")
+          < src.index("self.phase_finish(ctl, reboot=reboot"), True)
+    check("and only once", src.count("self.mark_unlocked(ctl)"), 1)
     # and not at all on a unit where part of the fix could not be reached
     check("and not on a unit the fix could not finish",
           'if done and not self.st.get("fix_missing"):' in src, True)
@@ -309,16 +310,24 @@ def the_mark_goes_on_before_the_reboot():
           "wait=self.MARK_WAIT" in src, True)
 
     waited = []
-    was = (dapi.reachable, dapi.wait_reachable)
+    was = (dapi.reachable, dapi.wait_reachable, dapi.answers, dapi.wait_usable)
     try:
         dapi.reachable = lambda *a, **k: False
+        dapi.answers = lambda *a, **k: False
         dapi.wait_reachable = (lambda h, timeout=0, **k:
                                waited.append(timeout) or False)
+        dapi.wait_usable = (lambda h, timeout=0, **k:
+                            waited.append(timeout) or False)
         check("a refused channel is waited for rather than written into",
               dapi.write_mark("192.0.2.9", "x", wait=99), None)
         check("for as long as it was given", waited, [99])
+        # A socket that accepts is not a channel that serves: the wait has to
+        # be on one that answers a question, not on one that connects.
+        check("and the wait is for a channel that really answers",
+              "wait_usable" in _i.getsource(dapi.write_mark), True)
     finally:
-        (dapi.reachable, dapi.wait_reachable) = was
+        (dapi.reachable, dapi.wait_reachable, dapi.answers,
+         dapi.wait_usable) = was
 
 
 def another_build_is_not_already_fixed():
@@ -387,6 +396,47 @@ def another_build_is_not_already_fixed():
           "a reboot would not change that" in src, True)
 
 
+def the_log_settings_cannot_be_put_back_on_after_the_run():
+    """`close()` restores them; a re-arm still running would set them again.
+
+    `rearm()` hands off to a thread that keeps asking until the unit's control
+    channel answers. That thread can be inside a 25 second session when the run
+    ends, and `_arm()` only looked at `_stop` between iterations - so an arming
+    that finished afterwards would record the values this tool had set as "what
+    the unit had", turn every module up to DETRC again and point the unit's log
+    at a listener that is closed, with nothing left to undo any of it.
+    """
+    print("")
+    print("a re-arm cannot outlive the restore")
+    from liberace.engine import syslog as _sl
+    import inspect as _i
+
+    cap = _sl.Capture("192.0.2.9", loud=False)
+    cap.target = "192.0.2.1:5514"
+    cap._stop = True
+    touched = []
+    cap._put = lambda n, v: touched.append(n) or True
+    check("an arming that starts after the stop does nothing",
+          cap._arm(), False)
+    check("and writes no setting", touched, [])
+    check("and claims nothing", cap._armed, False)
+
+    src = _i.getsource(_sl.Capture._arm)
+    check("it is checked more than once in there",
+          src.count("if self._stop:"), 3)
+    closing = _i.getsource(_sl.Capture.close)
+    check("and the close waits for that thread", "t.join(" in closing, True)
+    check("before putting anything back",
+          closing.index("t.join(") < closing.index("for name, value in self.was"),
+          True)
+
+    # And the ending has to describe what happened, not what the flag says.
+    out = _i.getsource(_sl.Capture.__exit__)
+    check("a log that did arrive is never called missing",
+          "if not armed and not got:" in out, True)
+
+
+
 def main(dumps):
     helpers_use_the_interpreter_that_is_there()
     marks_can_be_taken_back()
@@ -397,6 +447,7 @@ def main(dumps):
     another_build_is_not_already_fixed()
     marks_that_end_a_wait()
     a_timed_out_job_is_dropped()
+    the_log_settings_cannot_be_put_back_on_after_the_run()
 
     print("power user key")
     key, crc, X = pukey.build(2213)

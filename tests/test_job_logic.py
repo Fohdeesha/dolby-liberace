@@ -1078,12 +1078,28 @@ def a_usb_boot_means_the_unit_is_not_coming_back():
     # - and the unit goes into the installer with the module rebuild and the
     # microcode still to do.
     hw = _i.getsource(job.Job.unlock_hardware)
+    pin = _i.getsource(job.Job.pin_this_boot)
     check("the mid-run reboot is pinned to what is running now",
-          "bootorder.keep_this_os(ctl)" in hw, True)
+          "bootorder.keep_this_os(ctl)" in pin, True)
     check("with clearing a stale one-shot as the fallback",
-          "bootorder.clear_next(ctl)" in hw, True)
+          "bootorder.clear_next(ctl)" in pin, True)
     check("before the restart, not after it",
-          hw.index("keep_this_os(ctl)") < hw.index("self._restart(ctl)"), True)
+          hw.index("self.pin_this_boot(ctl)") < hw.index("self._restart(ctl)"),
+          True)
+    # And not only that one. A restore runs against a unit that is already
+    # unlocked, so every boot it makes is one a stick can win - and an unlock
+    # leaves a one-shot pointing at removable media that the next restart,
+    # whosever it is, consumes.
+    rs = _i.getsource(job.Job._restore_stock)
+    check("the restore's own reboot is pinned too",
+          rs.index("self.pin_this_boot(ctl)") < rs.index("self._restart(ctl)"),
+          True)
+    fin = _i.getsource(job.Job.phase_finish)
+    check("and so is the one at the end of a run",
+          "self.pin_this_boot(ctl)" in fin, True)
+    check("unless that run armed the usb boot on purpose",
+          fin.index('if not getattr(self, "armed_usb_boot", False):')
+          < fin.index("self.pin_this_boot(ctl)"), True)
     # It has to be BootCurrent, not a description: his eMMC entry is Boot0001
     # and Jon's is Boot0002, so matching "UEFI OS" would pin the wrong one.
     from liberace.engine import blobs as _b
@@ -1105,8 +1121,8 @@ def a_usb_boot_means_the_unit_is_not_coming_back():
           _c.looks_like_payload(_c.CLEAR), False)
     check("nor does the hub parse it at all",
           _c.CDP_SWITCH in _c.CLEAR, False)
-    check("and failing to check it does not end the run",
-          "except Exception as e:" in hw, True)
+    check("and failing to pin it does not end the run",
+          "except Exception as e:" in pin and "return False" in pin, True)
     check("a unit that does not come back says what to do about the stick",
           "take it out and start the unit again" in hw, True)
 
@@ -1147,19 +1163,229 @@ def the_uptime_wait_is_not_a_frozen_number():
 
         chan = Frozen(job.Job.READY_UPTIME + 5)
         check("a unit already up long enough returns at once",
-              j._poll_until_ready(chan, time.time(), 300, False, 0), True)
+              j._poll_until_ready(chan, time.time(), 300, 0), True)
         check("after one read", chan.asked, 1)
         check("and no waiting", slept, [])
 
         del slept[:]
         chan = Frozen(job.Job.READY_UPTIME - 20)
         check("a unit that has just booted still returns",
-              j._poll_until_ready(chan, time.time(), 300, False, 0), True)
+              j._poll_until_ready(chan, time.time(), 300, 0), True)
         check("after one read of a number that never changes", chan.asked, 1)
         check("having waited out what was left rather than polling it",
               20 <= sum(slept) <= 22, True)
     finally:
         (time.sleep, job.identify.tcp_open) = was
+
+
+def only_an_unlock_touches_the_splash():
+    """A command that reports what state a unit is in must not change it.
+
+    `phase_finish`'s splash used to default to "install it", so `stockcheck`,
+    `sh`, `bootorder`, `board` and `microcode` all put this tool's picture on
+    the unit and repointed its app at it - permanently, on a unit the operator
+    had only asked a question about. Measured on K0008009 on 2026-12-09:
+    `stockcheck` fetched index.html and splash.jpg, called setParameter three
+    times and setUrl/setOobUrl, and said so.
+    """
+    print("\nonly an unlock leaves the splash screen behind")
+    import inspect as _i
+    from liberace.ui import cliapp
+    sig = _i.signature(job.Job.phase_finish)
+    check("tidying up leaves the picture alone by default",
+          sig.parameters["leave_splash"].default, None)
+    fin = _i.getsource(job.Job.phase_finish)
+    check("installing it needs saying so", "if leave_splash is True:" in fin, True)
+    check("taking it away needs saying so too",
+          "elif leave_splash is False:" in fin, True)
+    check("and raising it is not done for a run that was told to leave it",
+          fin.count("if leave_splash is True and self.st.get(\"splash\")"), 2)
+
+    unlock = _i.getsource(job.Job._unlock)
+    check("an unlock asks for it", "leave_splash=True" in unlock, True)
+    rs = _i.getsource(job.Job._restore_stock)
+    check("a restore asks for it to go", "leave_splash=False" in rs, True)
+    sc = _i.getsource(job.Job.stockcheck)
+    check("a stockcheck asks for neither", "leave_splash" in sc, False)
+    for name in ("cmd_sh", "cmd_bootorder", "cmd_board", "cmd_microcode"):
+        src = _i.getsource(getattr(cliapp, name))
+        check("nor does %s" % name[4:], "leave_splash" in src, False)
+
+    # And the app settings every one of them may change to make the unit draw
+    # are put back by the one thing all of them go through.
+    ctlsrc = _i.getsource(job.Job.control)
+    check("every command that takes root puts the app settings back",
+          "self._put_settings_back()" in ctlsrc, True)
+    check("in a finally, so a run that fails does it too",
+          ctlsrc.index("finally:") < ctlsrc.index("self._put_settings_back()"),
+          True)
+
+
+def the_switch_file_is_judged_by_what_it_holds():
+    """Emptied, not deleted - so `test -f` stopped meaning anything.
+
+    0.1.47 made the payload file be emptied rather than removed, because WAE
+    67's launcher stats it. Two places still asked whether the file existed
+    when they meant whether it held a payload, so from the first clear onwards
+    both answered yes about a file holding one space: `phase_finish` restarted
+    the hub's GUI a third time on every run, and `_orphan_agent` would have
+    announced that a payload was still in place.
+    """
+    print("\nthe switch file is judged by what is in it")
+    import inspect as _i
+    from liberace.engine import control as _c
+    cp = _i.getsource(job.Job.clear_payload)
+    oa = _i.getsource(job.Job._orphan_agent)
+    for what, src in (("clearing it", cp), ("orphaning the agent", oa)):
+        check("%s reads the file" % what, "cat %s 2>/dev/null" in src, True)
+        check("and asks whether that is a payload",
+              "control.looks_like_payload(" in src, True)
+        check("rather than whether the file exists",
+              "test -f %s" in src, False)
+    check("what is left behind is not a payload",
+          _c.looks_like_payload(_c.CLEAR), False)
+    check("and a real one still is",
+          _c.looks_like_payload(_c.payload("10.0.0.1", 8399)), True)
+
+
+def nothing_is_opened_up_before_consent():
+    """A run that is told no has to leave the machine as it found it.
+
+    BIOSWE was set before the question was asked, so a refusal left the BIOS
+    region writable from the operating system until the unit next rebooted.
+    """
+    print("\nnothing is opened up before the question is asked")
+    import inspect as _i
+    src = _i.getsource(job.Job.phase_write)
+    check("the question comes first",
+          src.index("if not self.ask(") < src.index("stage.set_biosw(ctl, True)"),
+          True)
+    check("and a BIOSWE that will not stick is put back",
+          src.index("stage.set_biosw(ctl, True)")
+          < src.index("stage.set_biosw(ctl, False)"), True)
+
+
+def the_control_channel_is_mended_rather_than_mourned():
+    """Root is held all run; a refused channel should be asked about.
+
+    On K0005169 the channel answered at 354 s and was refused from 553 s to
+    the end. The mark, the splash screen and the unit's log settings were all
+    lost to it, 150 s were spent waiting, and nothing ever looked at why - with
+    an agent answering every job put to it the whole time.
+    """
+    print("\na control channel that goes away is asked about")
+    import inspect as _i
+    rev = _i.getsource(job.Job._revive_channel)
+    check("it asks the unit what is running", "core_services" in rev, True)
+    check("and what is listening", "netstat -ln" in rev, True)
+    check("starts it when it is not running at all",
+          "%s start >/dev/null" in rev and "CORE_INIT" in rev, True)
+    check("through the init script's start, never its restart",
+          "%s restart" in rev or "start|restart" in rev, False)
+    check("with the binary as the fallback", "CORE_BIN" in rev, True)
+    check("and relays the unit's own address when it is localhost only",
+          "self._relay_channel(ctl" in rev, True)
+    relay = _i.getsource(job.Job._relay_channel)
+    check("the relay is started through the agent", "relay.py" in relay, True)
+    check("and this run takes it away again",
+          "self.relayed = True" in relay, True)
+    fin = _i.getsource(job.Job.phase_finish)
+    check("before the agent goes", "self._stop_relay(ctl)" in fin, True)
+
+    mark = _i.getsource(job.Job.mark_unlocked)
+    check("the mark asks for the channel back first",
+          mark.index("self._revive_channel(ctl)") < mark.index("dapi.read_mark"),
+          True)
+    from liberace.engine import splash as _s
+    sp = _i.getsource(_s.leave)
+    check("and so does the splash screen", "revive(ctl)" in sp, True)
+
+    # The relay may never displace a working channel: binding the unit's own
+    # address only succeeds when nothing is serving it already.
+    src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "liberace", "blobs", "hub", "relay.py"),
+        encoding="utf-8").read()
+    check("the relay never reuses an address", "setsockopt" in src, False)
+    check("it forwards to loopback", '"127.0.0.1"' in src, True)
+    check("and it does not outlive a run that was killed",
+          "signal.alarm" in src, True)
+    import ast as _ast
+    _ast.parse(src)
+    check("and it parses", True, True)
+
+
+def a_write_that_did_not_take_still_tidies_up():
+    print("\na partly applied write still leaves the unit tidy")
+    import inspect as _i
+    src = _i.getsource(job.Job._unlock)
+    check("the run stops after the write that did not take",
+          "if not done:" in src, True)
+    check("having tidied up first",
+          src.index("self.phase_finish(ctl)") < src.index("return False"), True)
+
+
+
+def a_restart_is_checked_not_announced():
+    """The control channel can accept a restart and do nothing.
+
+    Measured on K0008009 on 2026-12-09: `configuration` publishes
+    `rebootDevice`, the invoke comes back as an ordinary empty response, and
+    the unit stays up - `restartProcess` behaves the same way. The run said
+    "restart asked for over the control channel", waited 420 s for a unit that
+    was never going anywhere, and did it twice more. The quick shell ladder is
+    built on that restart being the cure, so when it is not, two tries 20 s
+    apart is giving up on the only thing left.
+    """
+    print("")
+    print("a restart is checked, not announced")
+    import inspect as _i
+    src = _i.getsource(job.Job._restart)
+    check("it watches the unit go down", "wait_until_down(" in src, True)
+    check("and falls through to the agent when it does not",
+          src.index("the control channel took the restart") <
+          src.index("restart asked for through the agent instead"), True)
+    check("and remembers that the route is a dead end",
+          "self.restart_works = False" in src, True)
+    log_ = _i.getsource(job.Job._login)
+    check("so the shell stops taking the short ladder",
+          'getattr(self, "restart_works", None) is not False' in log_, True)
+    pr = _i.getsource(job.Job.phase_root)
+    check("and the run sits the hold out instead of stopping",
+          "if not self._restart(ctl):" in pr and "continue" in pr, True)
+
+    # behaviour, not just shape
+    j = job.Job.__new__(job.Job)
+    j.host = "192.0.2.9"
+    j.st = None
+    was = (job.dapi.reachable, job.identify.tcp_open, time.sleep)
+    try:
+        job.dapi.reachable = lambda *a, **k: False
+        job.identify.tcp_open = lambda *a, **k: True      # never goes down
+        time.sleep = lambda n: None
+
+        class Ctl:
+            def __init__(self, facts=None):
+                self.cmds = []
+                self.facts = facts
+
+            def sh(self, cmd, **kw):
+                self.cmds.append(cmd)
+                return ""
+
+        c = Ctl({"uid": 0})
+        check("with no channel it still asks the agent", j._restart(c), True)
+        check("by asking for a reboot", any("/sbin/reboot" in x for x in c.cmds), True)
+        # And never asks a control server nobody is polling: `_restart` runs
+        # before root as well as after it, and a job queued for an agent that
+        # is not there spends the whole timeout and raises out of a caller
+        # that is handling CliError.
+        empty = Ctl(None)
+        check("but not before an agent has checked in", j._restart(empty), False)
+        check("and nothing was queued for it", empty.cmds, [])
+        check("and with neither it says no", j._restart(None), False)
+    finally:
+        (job.dapi.reachable, job.identify.tcp_open, time.sleep) = was
+
 
 
 def main():
@@ -1181,6 +1407,12 @@ def main():
     recovers_instead_of_waiting()
     the_reboot_a_locked_unit_needs()
     probes_for_an_agent_quickly()
+    only_an_unlock_touches_the_splash()
+    the_switch_file_is_judged_by_what_it_holds()
+    nothing_is_opened_up_before_consent()
+    the_control_channel_is_mended_rather_than_mourned()
+    a_write_that_did_not_take_still_tidies_up()
+    a_restart_is_checked_not_announced()
     # What the front door does with its arguments. Nothing here starts a run:
     # it checks only which command the arguments resolve to.
     print("\nthe front door")

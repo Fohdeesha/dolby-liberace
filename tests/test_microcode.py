@@ -187,6 +187,26 @@ def main():
             lambda: mc.read_blob_bytes(bytes(bad)) if hasattr(mc, "read_blob_bytes")
             else _refuse_bad(bytes(bad)))
 
+    # The one window in this module that is not read off the image. Erased
+    # bytes inside an NVRAM store are not spare space, they are the room the
+    # firmware writes its next variable into - so a build that moved either of
+    # them must be refused rather than written into.
+    print("")
+    print("the blob never lands inside an NVRAM store")
+    was = mc.nvram_ranges
+    try:
+        spot = mc.place(img, len(blob))
+        mc.nvram_ranges = lambda i: [(spot - 0x1000, spot + 0x4000)]
+        refuses("erased space that belongs to a variable store",
+                lambda: mc.place(img, len(blob)))
+        refuses("and the whole update with it",
+                lambda: mc.apply(img, blob, info))
+        mc.nvram_ranges = lambda i: [(0xA00000, 0xA20000)]
+        check("a store nowhere near it changes nothing",
+              mc.place(img, len(blob)), spot)
+    finally:
+        mc.nvram_ranges = was
+
     print("")
     if FAILED:
         print("%d FAILED: %s" % (len(FAILED), ", ".join(FAILED)))

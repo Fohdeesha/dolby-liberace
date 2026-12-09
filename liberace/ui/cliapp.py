@@ -424,6 +424,7 @@ def build_parser():
     s.add_argument("--password-file")
     s.add_argument("--port", type=int, default=8399)
     s.add_argument("--wait", type=int, default=420)
+    s.add_argument("--syslog", action="store_true", help=SYSLOG_HELP)
     s.set_defaults(fn=cmd_stockcheck)
 
     s = sub.add_parser("restore", help="erase and write the BIOS region back to a reference")
@@ -443,6 +444,7 @@ def build_parser():
     s.add_argument("--password-file")
     s.add_argument("--port", type=int, default=8399)
     s.add_argument("--wait", type=int, default=420)
+    s.add_argument("--syslog", action="store_true", help=SYSLOG_HELP)
     s.set_defaults(fn=cmd_restore)
 
     s = sub.add_parser("reboot", help="restart a unit; also clears its shell slots")
