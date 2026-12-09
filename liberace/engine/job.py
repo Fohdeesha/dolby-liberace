@@ -468,9 +468,17 @@ class Job:
         """
         with state.one_at_a_time(self.host):
             agent_id = self.st.get("agent_id") or uuid.uuid4().hex[:12]
+            # Folders of their own. `GET /f/<name>` serves whatever is in
+            # the served folder to anyone on the network, and that used to
+            # be the folder holding `state.json` - which carries this
+            # unit's CLI password - beside the images and the backups.
+            serve = os.path.join(self.st.dir, "serve")
+            took = os.path.join(self.st.dir, "upload")
+            for d in (serve, took):
+                os.makedirs(d, exist_ok=True)
             ctl = control.Control(self.host, port=self.opt.port,
                                   prefer=self.st.get("ctl_port"),
-                                  servedir=self.st.dir, uploaddir=self.st.dir,
+                                  servedir=serve, uploaddir=took,
                                   runid=agent_id)
             ctl.bring_python = bool(getattr(self.opt, "bring_python", False))
             self.st.set(ctl_port=ctl.port, agent_id=agent_id)
@@ -2822,7 +2830,13 @@ class Job:
         self.pin_this_boot(ctl)
         self._arm_payload(ctl)
         since = time.time()
-        self._restart(ctl)
+        if not self._restart(ctl):
+            self.fail(
+                "this unit would not restart on any route there is, so "
+                "BIOS Lock cannot come off in hardware and nothing "
+                "further can be written. The settings fix is written and "
+                "verified - pull its power, plug it back in, and run this "
+                "again.")
         if not self._back_up():
             self.fail(
                 "the hub did not come back after the reboot. If a bootable USB "
@@ -3467,7 +3481,13 @@ class Job:
                    timeout=60, check=False)
             log.ok("removed our files from the hub")
             self.step("rebooting so the firmware picks up the new settings")
-            self._restart(ctl)
+            if not self._restart(ctl):
+                log.warn("this unit would not restart on any route there "
+                         "is, so it is still running with the settings it "
+                         "had. Everything is written and verified; restart "
+                         "it by hand for the firmware to pick it up.")
+                self.st.done("finish")
+                return
             # A run that has just armed a one-shot removable boot has told the
             # firmware to try a USB stick on exactly this restart. If there is
             # a bootable one attached - which is the whole reason anybody asks
@@ -4004,7 +4024,11 @@ class Job:
                 if patch and not self.phase_write(ctl, img, patch, facts):
                     self.fail("could not clear BIOS Lock, so the restore cannot write")
                 self.step("rebooting so the hardware picks the lock up")
-                self._restart(ctl)
+                if not self._restart(ctl):
+                    self.fail("this unit would not restart, so BIOS Lock "
+                              "cannot come off in hardware and the restore "
+                              "cannot write. Pull its power and run this "
+                              "again.")
                 if not self._back_up():
                     self.fail("the unit did not come back after the reboot")
                 self._wait_until_ready()
