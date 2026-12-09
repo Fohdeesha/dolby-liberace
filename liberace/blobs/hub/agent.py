@@ -22,6 +22,9 @@ SERVER = "__SERVER__"
 HUBID = "__HUBID__"
 RUNID = "__RUNID__"
 PIDFILE = "/tmp/.dvh-agent.pid"
+# What this agent's own command line contains, so a pid can be checked rather
+# than taken on trust before it is killed.
+AGENT_NAME = ".dvh-agent"
 STARTFILE = "/tmp/.dvh-starts"  # removed by the tool at the end; see HUB_LEFTOVERS
 POLL = 1.5
 STRANDED = 1800.0  # give up if nothing has talked to us for half an hour
@@ -207,16 +210,23 @@ def run_sh(cmd, timeout=600):
     path = "/tmp/.dvh-out.%d" % os.getpid()
     timed_out = False
     with open(path, "w+b") as f:
+        # Its own process group, so a job that runs out of time takes its
+        # children with it. `p.kill()` killed the `sh` and left flashrom or
+        # spi.py running unowned on the SPI controller while the next job
+        # started - two things on one controller with no lock between them.
         p = subprocess.Popen(["sh", "-c", cmd], stdout=f, stderr=subprocess.STDOUT,
-                             stdin=open(os.devnull, "rb"))
+                             stdin=open(os.devnull, "rb"), preexec_fn=os.setsid)
         start = time.time()
         while p.poll() is None:
             if time.time() - start > timeout:
                 timed_out = True
                 try:
-                    p.kill()
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
                 except Exception:
-                    pass
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
                 break
             time.sleep(0.1)
         f.flush()
@@ -280,6 +290,7 @@ def serve():
             break
         except Exception:
             time.sleep(min(2 ** attempt, 30))
+    keep_beating()
     idle = 0
     backoff = POLL
     last_contact = time.time()
@@ -365,7 +376,12 @@ def claim_slot():
                 os.kill(pid, 0)
                 if fresh:
                     return False
-                os.kill(pid, 9)  # alive but not keeping its heartbeat up
+                # Only if it really is one of ours. The pidfile outlives an
+                # agent that was killed rather than stopped, and by the time
+                # the next one starts that number can belong to anything on
+                # the unit.
+                if is_agent(pid):
+                    os.kill(pid, 9)
             except OSError:
                 pass
         try:
@@ -375,11 +391,48 @@ def claim_slot():
     return False
 
 
+def is_agent(pid):
+    """Is that pid one of ours? Read off the process, not assumed."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            argv = f.read().decode("utf-8", "replace")
+    except Exception:
+        return False
+    return AGENT_NAME in argv
+
+
 def beat():
     try:
         os.utime(PIDFILE, None)
     except Exception:
         pass
+
+
+def keep_beating():
+    """Touch the pidfile from a thread, for as long as this agent lives.
+
+    The heartbeat used to be touched once per poll and not at all while a job
+    ran, and `claim_slot` treats a pidfile older than HEARTBEAT_STALE as a
+    stuck owner and kills it. So with the payload in place - where the browser
+    re-runs it every few seconds and each run starts another agent - any job
+    longer than a minute got its agent killed by the next agent to start.
+    That is the "watchdog that kills it every 60-80 s" this tool has blamed
+    the hub's GUI for: nothing on the hub was killing anything.
+
+    Measured on K0008009: a 100 s job, agent gone at 60 s, the job's own
+    process finished untouched at exactly 100 s, `starts` 1 -> 2.
+    """
+    import threading
+
+    def loop():
+        while True:
+            beat()
+            time.sleep(HEARTBEAT_STALE / 4.0)
+
+    t = threading.Thread(target=loop)
+    t.daemon = True
+    t.start()
+    return t
 
 
 def release_slot():
@@ -426,7 +479,10 @@ def daemonise():
     os.setsid()
     if os.fork():
         os._exit(0)
-    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    # SIGCHLD is deliberately left alone. With SIG_IGN every child is reaped
+    # behind subprocess's back and `Popen.returncode` comes back 0 for
+    # everything, so `rc` meant nothing: `Control.sh(check=True)` could never
+    # fire, and `python_cmd()` accepted any candidate that could be exec'd.
     os.chdir("/")
     for fd in (0, 1, 2):
         try:

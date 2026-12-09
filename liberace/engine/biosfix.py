@@ -422,8 +422,16 @@ def compute_nvram_patch(data, keep_bios_lock=False, keep_pk=False):
 
     stores, counts, log, touched = patch_nvram(img, keep_bios_lock, keep_pk)
 
-    if counts["SecureBootSetup"] < 1 or counts["AMITSESetup"] < 1:
-        raise FixError("NVRAM layout not as expected; nothing written")
+    # Only when NOTHING of any kind was found. 0.1.45 gave the caller a
+    # careful path for a firmware that lays one kind of record out
+    # differently - say what could not be reached, do not mark the unit,
+    # print PART DONE - and this hard stop in front of it meant two of its
+    # three cases could never get there: `stockcheck`, the command for
+    # finding out what an unfamiliar unit is, died here before printing a
+    # single line of it.
+    if not (counts["SecureBootSetup"] or counts["AMITSESetup"]
+            or counts["Setup.BiosLock"] or counts["PK.entries"]):
+        raise FixError("no NVRAM record of any kind this fix knows; nothing written")
     if not keep_pk and counts["PK.invalidated"] < 1:
         # a unit that has been through this already has no valid Platform Key, so
         # it is in Setup Mode with Secure Boot off and there is nothing to clear

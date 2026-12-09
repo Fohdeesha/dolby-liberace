@@ -75,10 +75,11 @@ def main():
         def lg(name):
             return os.path.join(LOGS, "%s-c%02d-%s.log" % (stamp, n, name))
 
-        # No --keep-payload: while the payload is in place the agent is a child
-        # of the hub's GUI, whose watchdog kills it every 60-80 s, and a 16 MB
-        # flash read takes longer than that. Clearing the payload - which is the
-        # default - orphans the agent and makes long jobs safe.
+        # No --keep-payload: while the payload is in place the browser starts
+        # another agent every few seconds, and each one used to kill the
+        # holder of the slot over a stale heartbeat - which is what "the GUI's
+        # watchdog kills it every 60-80 s" really was. Clearing the payload is
+        # still the quiet way to run.
         rc, took = run("restore", ["restore", host, "--reference", reference,
                                    "--yes", "--debug"] + pw, lg("restore"))
         steps.append(("restore", rc, took, lg("restore")))
