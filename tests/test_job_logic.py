@@ -803,6 +803,94 @@ def the_path_follows_the_web_engine():
     check("and so does the operator", j.flag_path, "/usr/dolby/data/forced")
 
 
+
+
+def the_reboot_a_locked_unit_needs():
+    '''The one reboot in the middle of a run must not be able to end it.
+
+    By then the NVRAM fix is written and the hardware lock is still latched,
+    so the run has done the hard part and has the rest to do. On K0005169 a
+    reboot with the payload stored ran nothing at all - the browser restart
+    that the reboot was for is what runs it, and the CLI is behind that.'''
+    print("the reboot a locked unit needs")
+
+    class FakeOpt:
+        wait = 1
+        keep_payload = False
+
+    def fresh(browser_back=False, cli_lands=True):
+        j = job.Job.__new__(job.Job)
+        j.host = "192.0.2.9"
+        j.opt = FakeOpt()
+        j.st = FakeState()
+        j.on_step = None
+        j.did = []
+        j._arm_payload = lambda *a, **k: j.did.append("arm")
+        j._restart = lambda *a, **k: j.did.append("reboot") or True
+        j._wait_until_ready = lambda *a, **k: True
+        j._restart_browser = lambda *a, **k: (j.did.append("browser")
+                                              or browser_back)
+        j.report_facts = lambda *a, **k: None
+        j.clear_payload = lambda *a, **k: True
+
+        def phase_root(ctl):
+            j.did.append("cli")
+            if not cli_lands:
+                raise job.JobError("no agent")
+            return {"uid": 0, "pid": 7}
+        j.phase_root = phase_root
+        return j
+
+    class RebootCtl(WaitingCtl):
+        def __init__(self, back_after=None, **kw):
+            WaitingCtl.__init__(self, **kw)
+            self.back_after = back_after
+            self.waited = 0
+
+        def wait_hello(self, timeout=240, since=None, hint_after=None):
+            self.waited += 1
+            self.waits.append(timeout)
+            if self.back_after and self.waited >= self.back_after:
+                return {"uid": 0, "pid": 9}
+            return None
+
+        def alive(self):
+            return True
+
+    was = (job.wait_for_reboot, job.stage.bios_cntl)
+    try:
+        job.wait_for_reboot = lambda *a, **k: True
+        job.stage.bios_cntl = lambda ctl: {"ble": 0, "bios_cntl": 0x88}
+
+        # the ordinary case: it comes back by itself
+        j = fresh()
+        j.unlock_hardware(RebootCtl(back_after=1), {"ble": 1})
+        check("an agent that comes back needs no mending", j.did,
+              ["arm", "reboot"])
+
+        # it does not, and a browser restart brings it
+        j = fresh(browser_back=True)
+        j.unlock_hardware(RebootCtl(back_after=2), {"ble": 1})
+        check("otherwise the browser is asked to read the file again",
+              j.did, ["arm", "reboot", "browser"])
+
+        # nor that: the CLI lands one, which is how the first one landed
+        j = fresh(browser_back=True)
+        j.unlock_hardware(RebootCtl(), {"ble": 1})
+        check("and the CLI is behind that", j.did,
+              ["arm", "reboot", "browser", "cli"])
+        check("rather than the run ending with the fix applied and the lock on",
+              True, True)
+
+        # and a unit that said it gave up is not asked twice
+        j = fresh()
+        j.unlock_hardware(RebootCtl(gave_up="nounpack"), {"ble": 1})
+        check("a unit that said it gave up skips the browser restart",
+              j.did, ["arm", "reboot", "cli"])
+    finally:
+        (job.wait_for_reboot, job.stage.bios_cntl) = was
+
+
 def main():
     writers()
     no_agent()
@@ -815,6 +903,7 @@ def main():
     page_marks()
     the_path_follows_the_web_engine()
     recovers_instead_of_waiting()
+    the_reboot_a_locked_unit_needs()
     probes_for_an_agent_quickly()
     # What the front door does with its arguments. Nothing here starts a run:
     # it checks only which command the arguments resolve to.

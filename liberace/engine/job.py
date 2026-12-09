@@ -863,11 +863,22 @@ class Job:
                        "%d characters; it does not display the rest)"
                        % (len(stored), len(pay)))
             elif verdict == "short":
-                self.fail(
-                    "the hub kept only %d of the payload's %d characters and "
-                    "dropped the rest, which removes the part that hands the "
-                    "process back to the GUI. Nothing has been written to the "
-                    "unit." % (len(stored), len(pay)))
+                # A session one reply behind hands back the previous command's
+                # output, which reads exactly like a truncated file - measured
+                # on K0005169, whose CLI took over 30 s to answer. So this is
+                # read again on a session that has sent nothing yet before a
+                # run is stopped over it.
+                again = self._read_switch_again()
+                if readback_verdict(pay, again) in ("whole", "shown"):
+                    log.ok("it reads back whole on a fresh session (%d "
+                           "characters), so the first read was the session "
+                           "being behind rather than the file" % len(again))
+                else:
+                    self.fail(
+                        "the hub kept only %d of the payload's %d characters "
+                        "and dropped the rest, which removes the part that "
+                        "hands the process back to the GUI. Nothing has been "
+                        "written to the unit." % (len(stored), len(pay)))
             elif verdict == "empty":
                 log.warn("the hub says it has no command-line switch set at all, "
                          "right after being given one. Carrying on, because the "
@@ -881,14 +892,7 @@ class Job:
                 # reply behind, because it has sent nothing yet.
                 log.warn("the hub read back something that is not the payload; "
                          "reading it again on a fresh session before giving up")
-                again = None
-                try:
-                    with self._session() as s3:
-                        again = _switch_value(
-                            s3.run("devtools show-cmdline-switch",
-                                   total=self.READ_WAIT, require=False))
-                except cli.CliError as e:
-                    log.debug("the second read failed too: %s" % e)
+                again = self._read_switch_again()
                 verdict = readback_verdict(pay, again)
                 if verdict in ("whole", "shown"):
                     log.ok("it reads back right on a fresh session (%d "
@@ -1173,6 +1177,22 @@ class Job:
                      "port, so the switch file it read is not the one this run "
                      "wrote")
         return ctl.wait_hello(timeout=self.opt.wait, since=since)
+
+    def _read_switch_again(self):
+        """Read the switch file back on a session that has sent nothing yet.
+
+        The one thing that cannot be a reply behind. A slow unit's CLI hands
+        back the previous command's output, which reads exactly like a hub
+        that stored the wrong thing or stored half of it.
+        """
+        try:
+            with self._session() as sess:
+                return _switch_value(sess.run("devtools show-cmdline-switch",
+                                              total=self.READ_WAIT,
+                                              require=False))
+        except (cli.CliError, JobError) as e:
+            log.debug("the second read failed too: %s" % e)
+            return None
 
     def _root_once(self, ctl, rounds=3, shape="renderer"):
         """Get root, treating a GUI restart as the normal course of events.
@@ -1973,9 +1993,20 @@ class Job:
         if not wait_for_reboot(self.host):
             self.fail("the hub did not come back after the reboot")
         got = ctl.wait_hello(timeout=self.opt.wait, since=since)
+        if not got and not ctl.gave_up:
+            # The payload is in the switch file and the browser has not run
+            # it. Measured on K0005169: a reboot with the payload stored ran
+            # nothing at all, where a browser restart runs it in seconds - so
+            # ask for the thing the reboot was for rather than give up with
+            # the NVRAM fix applied and the lock still latched.
+            self._wait_until_ready()
+            if self._restart_browser():
+                got = ctl.wait_hello(timeout=self.opt.wait, since=since)
         if not got:
-            self.fail("the agent did not come back after the reboot. The NVRAM fix is "
-                      "applied, so running again lands a new one and carries on.")
+            log.warn("the agent did not come back by itself after the reboot, "
+                     "so the CLI lands one the way the first one was landed")
+            self.st.set(payload_set=False)
+            got = self.phase_root(ctl)
         self.st.set(facts=got, agent_pid=got.get("pid"),
                     agent_starts=got.get("starts"))
         log.ok("agent back after the reboot")
