@@ -313,7 +313,52 @@ def payload(server, port, cdp_port=9222, gui=BROWSER_BINARY, flag_path=FLAG_PATH
     return out
 
 
-def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY):
+# What each mark the payload sends back means. At module level because a
+# marker nobody can explain is worse than no marker, and a gate can only
+# check that from out here.
+STAGE_SAYS = {
+        "here": "the payload ran: a renderer or the GPU process started our "
+                "shell, and the hub can reach this computer",
+        "fetched": "the agent was downloaded",
+        "python": "a Python was found on the unit and is being tried",
+        "nopythondl": "this firmware has no Python and the one this tool "
+                      "carries could not be downloaded, so the unit can "
+                      "reach us for small files and not for ten megabytes",
+        "gotpython": "the Python this tool carries was downloaded",
+        "nounpack": "the Python this tool carries would not unpack - this "
+                    "firmware has no gzip and no tar that reads one",
+        "ourpython": "running the agent under the Python this tool "
+                     "carries, because this firmware has none",
+        "pythonbroke": "the Python this tool carries unpacked and would "
+                       "not run on this firmware",
+        "nobrowser": "%s is NOT on this hub, so the switch cannot hand the "
+                     "process back to being a renderer - the exec at the end "
+                     "of it names the wrong binary on this firmware"
+                     % BROWSER_BINARY,
+        "nopython": "no Python on this hub at all, so the one this tool "
+                    "carries is being sent instead",
+    }
+
+
+HUB_PYTHON = "hubpython.tar.gz"
+# Where the borrowed Python is unpacked on the unit, and the interpreter
+# inside it. Under /tmp, which is a tmpfs: it costs 30 MB of RAM while a
+# run lasts and is gone at the next boot, so nothing of ours survives on
+# a unit that only ever borrowed it.
+PY_DIR = "/tmp/.dvhpy"
+PY_TGZ = "/tmp/.dvhpy.tgz"
+PY_BIN = PY_DIR + "/python/bin/python3.11"
+# The browser starts every renderer and its GPU process at once and each one
+# runs the payload's script, so one of them has to win the right to fetch it.
+PY_LOCK = "/tmp/.dvhpy.lk"
+# What the interpreter said when it would not start. A marker says which of
+# the failures it was; this says why, in the firmware's own words, and it is
+# read back through the browser like the payload's own trace file.
+PY_ERR = "/tmp/.dvhpy.err"
+
+
+def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY,
+               bring_python=False):
     """What the switch fetches and runs, where length does not matter.
 
     Marks that it got here before Python is involved, which splits "the payload
@@ -332,7 +377,7 @@ def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY):
         "  %s && [ -s \"$1\" ] && return 0"
         % fetch_command(n, server, port, out='"$1"', path='"$2"')
         for n in FETCH_ORDER if n != "chain" and n not in EXITS_ON_FAIL)
-    return "\n".join([
+    out = [
         "#!/bin/sh",
         "get() {",
         ways,
@@ -349,14 +394,83 @@ def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY):
         "[ -x %s ] || hit /m/nobrowser" % browser,
         "get %s /a || hit /m/noagent" % agent_path,
         "hit /m/fetched",
-        "for p in python3 python /usr/bin/python3 /usr/bin/python; do",
-        "  command -v $p >/dev/null 2>&1 || continue",
-        "  hit /m/python",
-        "  $p %s && exit 0" % agent_path,
+    ]
+    if not bring_python:
+        out += [
+            "for p in python3 python /usr/bin/python3 /usr/bin/python; do",
+            "  command -v $p >/dev/null 2>&1 || continue",
+            "  hit /m/python",
+            "  $p %s && exit 0" % agent_path,
+            "done",
+        ]
+    # No interpreter on this firmware, so it borrows the one this tool
+    # carries. Unpacked with gzip piped into tar first: busybox tar only
+    # reads a compressed archive itself where the build enabled it, and
+    # the unit this exists for is a 2019 busybox 1.24.1.
+    if not bring_python:
+        out.append("hit /m/nopython")
+    # Exactly one process does this, because the browser starts its renderers
+    # and its GPU process together and every one of them runs this script: on
+    # K0008009 that was six downloads of ten megabytes and six unpacks of
+    # thirty into the same tmpfs at the same moment, and what came out of it
+    # did not run. `mkdir` is the lock, being the one thing a shell can do
+    # atomically everywhere.
+    #
+    # The others wait a little and then hand back to the browser rather than
+    # queue behind it - the launcher kills a renderer that takes too long, and
+    # one working interpreter is all the unit needs. A winner that dies half
+    # way leaves the lock behind, so a loser that waited and got nothing takes
+    # the lock away again for the next renderer to try.
+    out += [
+        # The hub has no /lib64. Its loader is /lib/ld-linux-x86-64.so.2, and
+        # a portable CPython names /lib64/ld-linux-x86-64.so.2 as its ELF
+        # interpreter - so exec fails with ENOENT and the shell reports "No
+        # such file or directory" about a file that is plainly there, which
+        # reads as a corrupt download and is nothing of the kind. Starting it
+        # through the loader this firmware does have costs nothing and keeps
+        # sys.executable right, because ld.so passes the path on as argv[0].
+        "LD=",
+        "for L in /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-x86-64.so.2; do",
+        "  [ -x $L ] && LD=$L && break",
         "done",
-        "hit /m/nopython",
+        # An interpreter an earlier run left behind is reused, but only once
+        # it has answered for itself. A tree left torn by an older build of
+        # this tool passed `-x` and was run on every attempt for ever, and
+        # "unpacked and would not run" was all it ever said.
+        "[ -x %s ] && ! $LD %s -c \"\" 2>%s && rm -rf %s"
+        % (PY_BIN, PY_BIN, PY_ERR, PY_DIR),
+        "if [ ! -x %s ]; then" % PY_BIN,
+        "  if mkdir %s 2>/dev/null; then" % PY_LOCK,
+        "    get %s /p || { hit /m/nopythondl; rmdir %s; exit 1; }"
+        % (PY_TGZ, PY_LOCK),
+        "    hit /m/gotpython",
+        "    T=%s.new; rm -rf $T; mkdir -p $T" % PY_DIR,
+        "    (gzip -dc %s | tar xf - -C $T) 2>/dev/null ||"
+        " tar xzf %s -C $T 2>/dev/null" % (PY_TGZ, PY_TGZ),
+        "    rm -f %s" % PY_TGZ,
+        # Moved into place only once it has been seen to run, so a torn
+        # unpack is never what the next renderer finds and tries.
+        "    if $LD $T/python/bin/python3.11 -c \"\" 2>%s; then" % PY_ERR,
+        "      rm -rf %s; mv $T %s" % (PY_DIR, PY_DIR),
+        "    else",
+        "      [ -f $T/python/bin/python3.11 ] && hit /m/pythonbroke"
+        " || hit /m/nounpack",
+        "      rm -rf $T; rmdir %s; exit 1" % PY_LOCK,
+        "    fi",
+        "  else",
+        "    n=0",
+        "    while [ ! -x %s ] && [ $n -lt 12 ]; do sleep 1; n=$((n+1)); done"
+        % PY_BIN,
+        "    [ -x %s ] || { rmdir %s 2>/dev/null; exit 0; }" % (PY_BIN, PY_LOCK),
+        "  fi",
+        "fi",
+        "[ -x %s ] || { hit /m/nounpack; exit 1; }" % PY_BIN,
+        "hit /m/ourpython",
+        "$LD %s %s && exit 0" % (PY_BIN, agent_path),
+        "hit /m/pythonbroke",
         "",
-    ])
+    ]
+    return "\n".join(out)
 
 
 # What the flag file must contain for the payload to be in it. These are the
@@ -794,6 +908,19 @@ class _Handler(BaseHTTPRequestHandler):
                 data = f.read()
             self.ctl.note("%s downloaded %s (%s)" % (peer, name, util.human(len(data))))
             self._send(data, "application/octet-stream")
+        elif path == "/p":
+            # The Python a firmware with none borrows. Read out of the
+            # bundle only when a unit asks, which is the one time moving
+            # ten megabytes is worth it.
+            self.ctl.python_fetches += 1
+            try:
+                blob = blobs.read(HUB_PYTHON)
+            except SystemExit:
+                self._send("no python in this build", code=404)
+                return
+            self.ctl.note("%s fetched the Python this tool carries (%s)"
+                          % (peer, util.human(len(blob))))
+            self._send(blob, "application/octet-stream")
         elif path == "/s":
             # the real script: the switch only has room to fetch this
             self.ctl.script_fetches += 1
@@ -907,6 +1034,11 @@ class Control:
         # both say how far it got
         self.oob_fetches = 0
         self.script_fetches = 0
+        self.python_fetches = 0
+        # Send the Python this tool carries even to a unit that has one of
+        # its own. The only way to prove that delivery on hardware, since
+        # the unit it exists for is somebody else's.
+        self.bring_python = False
         # what the lent page itself reported: it being parsed, and JavaScript
         # running in it. Kept apart from `stages`, which is the payload's own
         # progress - one is the hub drawing something, the other is our code
@@ -970,7 +1102,8 @@ class Control:
                    .replace("__RUNID__", self.runid))
 
     def run_script(self):
-        return run_script(self.advertise, self.port)
+        return run_script(self.advertise, self.port,
+                          bring_python=self.bring_python)
 
     def payload(self, cdp_port=9222, gui=GUI_BINARY, shape="renderer",
                 flag_path=FLAG_PATH, fetch=FETCH_ORDER[0]):
@@ -1079,18 +1212,7 @@ class Control:
         Only sent once, after the agent is downloaded. Its value is that it
         arrives at all: the hub ran our script and reached this machine.
         """
-        meaning = {
-            "here": "the payload ran: a renderer or the GPU process started our "
-                    "shell, and the hub can reach this computer",
-            "fetched": "the agent was downloaded",
-            "python": "a Python was found and is being tried",
-            "nobrowser": "%s is NOT on this hub, so the switch cannot hand the "
-                         "process back to being a renderer - the exec at the end "
-                         "of it names the wrong binary on this firmware"
-                         % BROWSER_BINARY,
-            "nopython": "NO PYTHON on this hub - the agent cannot run, and that "
-                        "is the whole problem, not the network",
-        }
+        meaning = STAGE_SAYS
         page = {
             "page": "the hub's browser PARSED our page, so it really is "
                     "rendering it and not just checking the address",

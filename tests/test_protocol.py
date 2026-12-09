@@ -370,6 +370,92 @@ def main(dumps):
           "--browser-subprocess-path=%s" % control.CEF_INIT in pay, True)
     check("and never the other generation path",
           control.FLAG_PATH in pay, False)
+
+    # WAE 67 ships no interpreter at all, and the agent and the whole flash
+    # chain are Python. The unit tries its own first, because that is what
+    # is proven on WAE 72, and borrows the one in this tool only if there
+    # is none.
+    print("\nthe Python a firmware with none borrows")
+    sc = control.run_script("10.0.0.1", 8399)
+    check("it tries the unit own Python first",
+          sc.index("command -v $p") < sc.index("/m/nopython"), True)
+    check("then downloads the one this tool carries",
+          "/p || { hit /m/nopythondl" in sc, True)
+    check("unpacks it with gzip piped into tar, for a busybox whose own "
+          "tar cannot read a compressed archive",
+          "gzip -dc" in sc and "tar xf - -C" in sc, True)
+    check("with its own tar -z as the second try",
+          "tar xzf" in sc, True)
+    # The hub has no /lib64, and a portable CPython names
+    # /lib64/ld-linux-x86-64.so.2 as its ELF interpreter - so exec fails with
+    # ENOENT and the shell says "No such file or directory" about a file that
+    # is plainly there. K0008009's loader is /lib/ld-linux-x86-64.so.2 and its
+    # glibc is 2.24, well past the 2.17 this build needs.
+    check("it finds the loader this firmware has, not the one in the binary",
+          "for L in /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-x86-64.so.2; do"
+          in sc, True)
+    check("and runs the agent through it",
+          "$LD %s %s" % (control.PY_BIN, control.AGENT_PATH) in sc, True)
+    check("the interpreter is never started without it",
+          [l for l in sc.splitlines()
+           if control.PY_BIN in l and "-c" in l and "$LD" not in l], [])
+    # The launcher kills a renderer that takes too long and the next one
+    # re-runs this script from the top. Downloading ten megabytes again
+    # could never finish inside that window.
+    check("a second renderer does not download it again",
+          "if [ ! -x %s ]; then" % control.PY_BIN in sc, True)
+    check("but one an earlier run left has to answer before it is reused",
+          sc.index("! $LD %s -c" % control.PY_BIN)
+          < sc.index("if [ ! -x %s ]; then" % control.PY_BIN), True)
+    check("and is thrown away if it does not",
+          "&& rm -rf %s" % control.PY_DIR in sc, True)
+    # K0008009 fetched it six times at once and what came out did not run:
+    # the browser starts every renderer and the GPU process together and each
+    # one runs this script, so six downloads of ten megabytes and six unpacks
+    # of thirty went into the same tmpfs in the same second.
+    check("exactly one of them may fetch it, and mkdir is the lock",
+          "if mkdir %s 2>/dev/null; then" % control.PY_LOCK in sc, True)
+    check("the others hand back to the browser rather than queue",
+          "rmdir %s 2>/dev/null; exit 0" % control.PY_LOCK in sc, True)
+    check("a winner that died does not keep the lock for ever",
+          sc.count("rmdir %s" % control.PY_LOCK) >= 3, True)
+    check("the tarball is unpacked beside the target, never into it",
+          "T=%s.new" % control.PY_DIR in sc, True)
+    check("and is moved into place only once it has been seen to run",
+          sc.index('-c ""') < sc.index("mv $T %s" % control.PY_DIR), True)
+    check("a torn unpack is told apart from one that will not run",
+          "[ -f $T/python/bin/python3.11 ] && hit /m/pythonbroke"
+          " || hit /m/nounpack" in sc, True)
+    forced = control.run_script("10.0.0.1", 8399, bring_python=True)
+    check("forced, it does not look for the unit own Python",
+          "command -v $p" in forced, False)
+    check("nor claim the unit has none",
+          "hit /m/nopython" in forced.splitlines(), False)
+    check("but still sends and runs ours",
+          "/m/ourpython" in forced and control.PY_BIN in forced, True)
+    check("the Python it carries is pinned by hash",
+          control.HUB_PYTHON in blobs.SHA256, True)
+    # glibc writes its own version into the name of its library, and that
+    # decides whether the carried build runs at all: it needs 2.17, and the
+    # firmware with no Python of its own is also the oldest one there is.
+    lib = ("Name" + chr(9) + "Size" + chr(9) + "Date" + chr(10)
+           + "ld-2.26.so" + chr(9) + "170 kB" + chr(10)
+           + "libc-2.26.so" + chr(9) + "1.9 MB" + chr(10)
+           + "libm-2.26.so" + chr(9) + "1.2 MB")
+    check("a unit's glibc is read out of its own library name",
+          peek.glibc_version({"/lib/": lib}), (2, 26))
+    check("and nothing is claimed when the listing was not read",
+          peek.glibc_version({}), None)
+    check("an old one is reported as the number it is",
+          peek.glibc_version({"/lib/": "libc-2.9.so" + chr(9) + "1 MB"}), (2, 9))
+    check("the listing it reads is one peek asks for",
+          "/lib/" in peek.DEFAULT, True)
+    # Being able to say which of these it was is the whole point: three of
+    # them are the tool to fix and one is the unit.
+    for mark in ("nopythondl", "gotpython", "nounpack", "ourpython",
+                 "pythonbroke"):
+        check("the %s marker has something to say" % mark,
+              bool(control.STAGE_SAYS.get(mark)), True)
     ran = stock + ["WALE (4) - CEF : renderer, args: /usr/bin/wal-e "
                    "--type=renderer --no-zygote --lang=en-US"]
     check("and a renderer with --no-zygote says the prefix was accepted",

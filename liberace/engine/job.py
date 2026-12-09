@@ -25,6 +25,11 @@ GUI_BINARY = control.BROWSER_BINARY
 HUB_LEFTOVERS = (
     "/usr/dolby/data/flashrom", "/tmp/.dvh-agent", "/tmp/.dvh-agent.pid",
     control.SCRIPT_PATH, control.ERR_PATH, "/tmp/.k",
+    # What the borrowed interpreter said if it would not start, and the count
+    # of agent starts. Both were being left on the unit; the tree the
+    # interpreter lives in cannot go here, because the agent may be running
+    # out of it - a detached rm in `finish` takes that away instead.
+    control.PY_ERR, "/tmp/.dvh-starts",
     # markers the hand-driven work that came before this tool left behind
     "/usr/dolby/data/ROOTED", "/usr/dolby/data/RECON", "/usr/dolby/data/FLASH_LOG",
     "/usr/dolby/data/flash_read.bin", "/tmp/agent.sh", "/tmp/.flagent.pid",
@@ -67,6 +72,10 @@ class Options:
         # Which way into the browser to use, instead of what a run walks by
         # itself. For trying a shape on a firmware nothing is known about.
         self.shape = None
+        # Send the Python this tool carries even to a unit that has one of its
+        # own. A firmware with none gets it regardless; this is how that
+        # delivery is proven on a unit that does have one.
+        self.bring_python = False
         self.refresh = False
         self.fresh_payload = False
         self.keep_payload = False
@@ -327,6 +336,7 @@ class Job:
                                   prefer=self.st.get("ctl_port"),
                                   servedir=self.st.dir, uploaddir=self.st.dir,
                                   runid=agent_id)
+            ctl.bring_python = bool(getattr(self.opt, "bring_python", False))
             self.st.set(ctl_port=ctl.port, agent_id=agent_id)
             with ctl:
                 yield ctl
@@ -1106,19 +1116,27 @@ class Job:
         """
         if self.opt.no_cdp:
             return None
-        if not identify.tcp_open(self.host, CDP_PORT, 3.0):
+        # A closed debugging port used to end this, and on the unit all of
+        # this exists for it ends it every time: that unit's app is not
+        # drawing, so its browser never opens the port, so nothing was ever
+        # read off it - including the one file that says where this firmware
+        # keeps the switch file. Borrowing a browser is exactly the cure, and
+        # it needs no port to start with: it logs in, stores the debugging
+        # port on its own, reads, and puts the switches back.
+        closed = not identify.tcp_open(self.host, CDP_PORT, 3.0)
+        if closed:
             log.info("its debugging port is closed as well, so the browser never "
-                     "picked up the command line we stored for it")
-            return "shape"
+                     "picked up the command line we stored for it - borrowing a "
+                     "browser to read the unit's own files anyway")
         # The trace first, then everything a silent run needs explaining:
         # where this firmware keeps its switch file and what it could have
         # downloaded with. Reading them here costs ten seconds of a run that
         # has already failed.
-        paths = [control.ERR_PATH, control.SCRIPT_PATH] + [
+        paths = [control.ERR_PATH, control.SCRIPT_PATH, control.PY_ERR] + [
             p for p in peek.DEFAULT if p != control.ERR_PATH]
         if expect and self.flag_path not in paths:
             paths.append(self.flag_path)
-        got = peek.read_now(self.host, paths)
+        got = {} if closed else peek.read_now(self.host, paths)
         if not got:
             # Its own browser has no page, which is the state the trace exists
             # for: a unit whose renderers die leaves the trace on disk with
@@ -1151,6 +1169,15 @@ class Job:
                          "script is the authority on where that file is"
                          % self.opt.flag_path)
             return "path"
+        # The interpreter's own complaint, if the Python this tool carries was
+        # the thing that would not start. Worth more than the marker: a torn
+        # unpack and a firmware whose libc is too old both say "would not
+        # run", and this is the sentence that tells them apart.
+        pyerr = (got.get(control.PY_ERR) or "").strip()
+        if pyerr and not pyerr.lower().startswith(("file not found",
+                                                   "err_file_not_found")):
+            log.warn("the Python this tool sent said: %s"
+                     % pyerr.replace("\n", " | ")[:400])
         err = got.get(control.ERR_PATH)
         script = got.get(control.SCRIPT_PATH)
         # What the hub really stored, which no unit has ever confirmed except
@@ -1167,8 +1194,15 @@ class Job:
                          "store what it was given: %s" % stored[:200])
             log.debug("switch file: %s" % stored[:600])
         if err is None:
-            log.info("its debugging port is open, but nothing on it would read "
-                     "a file for us, so there is no saying what happened")
+            if closed and not got:
+                log.info("its debugging port never opened and a browser could "
+                         "not be borrowed either, so nothing of this unit's own "
+                         "files could be read and there is no saying what "
+                         "happened")
+            else:
+                log.info("its debugging port answers, but nothing on it would "
+                         "read a file for us, so there is no saying what "
+                         "happened")
             return None
         if not err.strip().startswith(control.SHELL_RAN):
             log.warn("the unit has no %s, so the shell in the payload never ran: "
@@ -1260,6 +1294,28 @@ class Job:
         works and something on the hub went wrong instead.
         """
         where = "%s:%d" % (ctl.advertise, ctl.port)
+        # What the payload itself last said, which on a firmware with no
+        # interpreter is the whole answer: the agent was downloaded and
+        # there was nothing on the unit to run it with. Read before the
+        # fetch count, because "downloaded but never checked in" is true
+        # of every one of these and explains none of them.
+        said = [st for st, _ in getattr(ctl, "stages", [])]
+        for stage, why in (
+                ("pythonbroke",
+                 "the Python this tool carries unpacked on the unit and would "
+                 "not run. That is this tool's to fix, not the unit's: send "
+                 "the debug log on."),
+                ("nounpack",
+                 "this firmware has no Python, and no gzip or tar to unpack "
+                 "the one this tool carries. `probe` lists what it does have."),
+                ("nopythondl",
+                 "this firmware has no Python, and the 10 MB one this tool "
+                 "carries never finished downloading - the unit can reach "
+                 "this computer for small files but not for that."),
+        ):
+            if stage in said:
+                self.hint = "python"
+                return why
         if ctl.agent_fetches:
             self.hint = "agent"
             return ("the hub downloaded the agent %d times but it never checked in, so it "
@@ -1924,6 +1980,14 @@ class Job:
             return
         if self.st.get("splash"):
             splash.bring_forward(self.host)
+        # The agent may be running from the Python this tool unpacked into the
+        # unit's tmpfs, so that tree cannot go in the list the agent removes
+        # before it exits - it would be deleting the interpreter under itself.
+        # A detached shell outlives it and takes the tree away a moment later.
+        # The runs that reboot need none of this: a reboot empties /tmp.
+        ctl.sh("(sleep 3; rm -rf %s %s %s.new) >/dev/null 2>&1 &"
+               % (control.PY_DIR, control.PY_LOCK, control.PY_DIR),
+               timeout=30, check=False)
         res = ctl.stop_agent(rm=(stage.HUB_DIR,) + HUB_LEFTOVERS)
         if res and res.get("ok"):
             log.ok("agent removed %d of our files and stopped" % len(res.get("removed", [])))

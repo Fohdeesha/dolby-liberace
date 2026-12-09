@@ -27,7 +27,7 @@ def _opts(a, **extra):
     for name in ("yes", "writer", "mode", "no_write", "keep_agent", "keep_payload",
                  "syslog",
                  "keep_cdp", "fresh_payload", "serial", "password", "password_file",
-                 "flag_path", "fetch", "shape",
+                 "flag_path", "fetch", "shape", "bring_python",
                  "wait", "tries", "port", "refresh", "boot_order", "microcode",
                  "any_reference"):
         if hasattr(a, name):
@@ -372,6 +372,9 @@ def build_parser():
     s.add_argument("--keep-cdp", action="store_true")
     s.add_argument("--fresh-payload", action="store_true",
                    help="ignore any agent already on the hub and land a new one")
+    s.add_argument("--bring-python", dest="bring_python",
+                   action="store_true",
+                   help="send the Python this tool carries even if the unit has one of its own. A firmware with no interpreter gets it anyway; this is for proving that on a unit that does.")
     s.add_argument("--flag-path", dest="flag_path",
                    help="where this unit keeps the browser's switch file, if it "
                         "is not the usual place. `peek --find` reads it off the "
@@ -454,6 +457,9 @@ def build_parser():
     s.add_argument("--password-file")
     s.add_argument("--port", type=int, default=8399)
     s.add_argument("--wait", type=int, default=420)
+    s.add_argument("--bring-python", dest="bring_python",
+                   action="store_true",
+                   help="send the Python this tool carries even if the unit has one of its own. A firmware with no interpreter gets it anyway; this is for proving that on a unit that does.")
     s.add_argument("--flag-path", dest="flag_path",
                    help="the same as on `unlock`: where this unit keeps the "
                         "browser's switch file, for a firmware that will not "

@@ -306,7 +306,9 @@ def asking_the_unit():
     print("\nasking the unit why nothing came back")
     from liberace.engine import control, peek
 
-    def fake(err=None, script=None, port_open=True):
+    borrowed = []
+
+    def fake(err=None, script=None, port_open=True, borrow=None):
         j = job.Job.__new__(job.Job)
         j.host = "192.168.1.220"
         j.opt = job.Options()
@@ -319,9 +321,16 @@ def asking_the_unit():
             got[control.SCRIPT_PATH] = script
         peek.read_now = lambda host, paths, **kw: dict(got)
         job.identify.tcp_open = lambda *a, **k: port_open
+        # A closed port makes it borrow a browser, which logs in and stores
+        # the debugging port itself - so that is stubbed here as well, because
+        # nothing in this file may touch the network.
+        del borrowed[:]
+        peek.run = lambda host, passwords, **kw: (
+            borrowed.append(host) or dict(borrow or {}))
         return j
 
     real_read, real_open = peek.read_now, job.identify.tcp_open
+    real_borrow = peek.run
     real_argv = job.control.browser_argv
     # Nothing here may reach the network: the browser's own command line is a
     # real read against a real unit, and the host here is somebody's printer.
@@ -338,8 +347,20 @@ def asking_the_unit():
               fake(err="ERR_FILE_NOT_FOUND").ask_the_unit(), "shape")
         check("nor does an error page count as the marker",
               fake(err="File not found").ask_the_unit(), "shape")
-        check("a closed debugging port means the switch never took effect",
-              fake(port_open=False).ask_the_unit(), "shape")
+        # A closed debugging port used to be read as "the switch never took
+        # effect". On K0005169 it means something else entirely: that unit's
+        # app is not drawing, so its browser never opens the port - and the
+        # run gave up on reading the one file that says where that firmware
+        # keeps its switch file. Borrowing a browser needs no port to start
+        # with, so a closed one is a reason to borrow, not a verdict.
+        check("a closed debugging port is no verdict: it borrows a browser",
+              fake(port_open=False).ask_the_unit(), None)
+        check("and it really did borrow one", borrowed, ["192.168.1.220"])
+        check("a borrowed browser naming another switch file answers it",
+              fake(port_open=False,
+                   borrow={"/etc/init.d/vh-gui":
+                           "  if [ -r " + chr(34) + "/usr/dolby/data/cef_init"
+                           + chr(34) + " ]; then"}).ask_the_unit(), "path")
         check("a browser with nothing to read gives no verdict",
               fake().ask_the_unit(), None)
         j = fake(err=control.SHELL_RAN)
@@ -348,6 +369,7 @@ def asking_the_unit():
               j.ask_the_unit(), None)
     finally:
         peek.read_now, job.identify.tcp_open = real_read, real_open
+        peek.run = real_borrow
         job.control.browser_argv = real_argv
 
 

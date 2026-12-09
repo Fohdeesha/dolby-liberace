@@ -16,6 +16,12 @@ from . import util
 
 SHA256 = {
     "biosw": "658c33177426af44508e5530f566626ddb8a6c844180b14f0757786bf8dcae0f",
+    # A portable CPython 3.11.18, trimmed by build/hubpython.sh, for a
+    # firmware that ships no interpreter: WAE 67 has none at all, and the
+    # agent and the whole flash chain are Python. It needs GLIBC_2.17,
+    # which any glibc Yocto has.
+    "hubpython.tar.gz":
+        "7b0e22c6cf3bf41ad157645ee32033c7817c037d371a42114b5a312486d1ffa9",
     "flashrom-x86_64": "f7b86570870fdfd893c4a98c544e983c6019d3827c6e2e574ee713fec7534bb9",
     # Intel microcode for CPUID 0x406E3, revision 0xF0, 2021-11-12, as shipped by
     # Debian in intel-microcode 3.20251111. The CPU verifies its own signature on

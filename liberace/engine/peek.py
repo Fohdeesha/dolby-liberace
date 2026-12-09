@@ -47,6 +47,10 @@ DEFAULT = (
     # names programs; a listing says whether they are there.
     "/bin/",
     "/usr/bin/",
+    # glibc names its own version in the file: `libc-2.26.so`. That is what
+    # the Python this tool carries depends on - it needs 2.17 - and a unit
+    # with no Python of its own is the one that will be running it.
+    "/lib/",
     # What the payload's own shell last said, if it ran at all.
     control.ERR_PATH,
 )
@@ -729,8 +733,27 @@ def say_findings(got):
     return named
 
 
+def glibc_version(got):
+    """This unit's glibc, out of the name of its own library file. None if the
+    listing was not read.
+
+    It decides whether the Python this tool carries will run here at all: that
+    build needs 2.17, and the firmware that needs a Python of ours is also the
+    oldest one there is.
+    """
+    found = re.findall(r"libc-(\d+)\.(\d+)", got.get("/lib/") or "")
+    if not found:
+        return None
+    return max((int(a), int(b)) for a, b in found)
+
+
 def say_downloaders(got):
     """Say which of the payload's downloads this unit could run."""
+    ver = glibc_version(got)
+    if ver:
+        log.info("its glibc is %d.%d, and the Python this tool carries needs "
+                 "2.17%s" % (ver[0], ver[1],
+                             "" if ver >= (2, 17) else " - which this is NOT"))
     if not any(got.get(d) for d in ("/bin/", "/usr/bin/")):
         return
     have = downloaders_present(got)

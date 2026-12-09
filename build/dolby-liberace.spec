@@ -65,6 +65,7 @@ BLOBS = os.path.join(root, "liberace", "blobs")
 datas = [
     (os.path.join(BLOBS, "hub"), "liberace/blobs/hub"),
     (os.path.join(BLOBS, "biosw"), "liberace/blobs"),
+    (os.path.join(BLOBS, "hubpython.tar.gz"), "liberace/blobs"),
     (os.path.join(BLOBS, "flashrom-x86_64"), "liberace/blobs"),
     (os.path.join(BLOBS, "ucode-06-4e-03.bin"), "liberace/blobs"),
     (os.path.join(BLOBS, "splash.jpg"), "liberace/blobs"),
