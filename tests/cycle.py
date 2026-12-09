@@ -91,7 +91,12 @@ def main():
                                      "--no-boot-order"] + mode + pw, lg("unlock"))
             steps.append(("unlock", rc3, t3, lg("unlock")))
             if rc3 == 0:
-                rc4, t4 = run("check-fixed", ["stockcheck", host, "--debug"] + pw,
+                # `--expect fixed`, not a bare stockcheck: without it the exit
+                # code is "stock or fixed", so this step passed on a unit the
+                # unlock had not touched at all - a gate that cannot fail for
+                # the reason it exists.
+                rc4, t4 = run("check-fixed", ["stockcheck", host, "--expect",
+                                              "fixed", "--debug"] + pw,
                               lg("check-fixed"))
                 steps.append(("check-fixed", rc4, t4, lg("check-fixed")))
 

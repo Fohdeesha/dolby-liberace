@@ -1444,7 +1444,13 @@ class Control:
                     self.gave_up_at = time.time()
         if not first:
             return
-        say = util.fail if stage == "nopython" else util.ok
+        # `nopython` used to print as a failure. On WAE 67 it is the normal
+        # path - that firmware ships no interpreter at all - and the next
+        # thing the run does is send the one it carries, so a red XX there
+        # reads like something has gone wrong in a run that is going fine.
+        # The marks that really mean it stopped are the terminal ones.
+        say = (util.warn if stage in TERMINAL_STAGES
+               else util.info if stage == "nopython" else util.ok)
         say("the hub says: %s" % (page.get(stage) or meaning.get(stage, stage)))
         if detail:
             util.warn("and in its own words: %s" % detail)

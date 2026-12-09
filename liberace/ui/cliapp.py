@@ -113,6 +113,17 @@ def cmd_stockcheck(a):
     except (job.JobError, cli.CliError) as e:
         log.fail(str(e))
         return 1
+    # With `--expect`, the exit code answers one question rather than "is this
+    # unit in either of the two states I know". Without it a check run after an
+    # unlock passed on a unit that was still stock, which is a gate that cannot
+    # fail for the reason it exists.
+    want = getattr(a, "expect", None)
+    if want:
+        if f.get(want):
+            log.ok("this unit is %s, which is what was expected" % want)
+            return 0
+        log.fail("this unit is not %s" % want)
+        return 2
     return 0 if (f["stock"] or f["fixed"]) else 2
 
 
@@ -404,6 +415,10 @@ def build_parser():
 
     s = sub.add_parser("stockcheck", help="report how stock a unit is, writing nothing")
     _add_common(s)
+    s.add_argument("--expect", choices=["stock", "fixed"],
+                   help="exit non-zero unless the unit is in this state. Without "
+                        "it either of them passes, which is no use as a check "
+                        "after an unlock or a restore")
     s.add_argument("--keep-agent", action="store_true")
     s.add_argument("--password", action="append", default=[])
     s.add_argument("--password-file")

@@ -265,6 +265,39 @@ def cmd_clear_next():
     return 0
 
 
+def cmd_keep_this_os():
+    """Point the next boot at whatever this unit is running right now.
+
+    For the one reboot in the middle of a run. That reboot is the first boot
+    of the unit's life with Secure Boot off, so a bootable USB stick the
+    firmware refused on every earlier boot starts on it instead of Dolby OS -
+    measured on K0005169 on 2026-12-09, which went into a CachyOS installer
+    and needed somebody standing at it.
+
+    `BootCurrent` is the entry the firmware used for the boot this code is
+    running in, so by definition it is Dolby OS. Copying it to `BootNext`
+    forces the next boot back here whatever is plugged in, and the firmware
+    deletes `BootNext` once it has used it, so nothing is left behind. Better
+    than matching a description: his eMMC entry is Boot0001 and Jon's is
+    Boot0002, and neither name is guaranteed.
+    """
+    if not ensure_mounted():
+        return 1
+    attrs, data = read_var("BootCurrent")
+    if data is None or len(data) < 2:
+        print("BootCurrent is not readable, so the next boot is left alone")
+        return 1
+    num = struct.unpack("<H", data[:2])[0]
+    write_var("BootNext", struct.pack("<H", num))
+    attrs, back = read_var("BootNext")
+    if not back or len(back) < 2 or struct.unpack("<H", back[:2])[0] != num:
+        print("BootNext would not take Boot%04X" % num)
+        return 1
+    print("OK the next boot is Boot%04X %s, which is what is running now"
+          % (num, describe(num) or "(no description)"))
+    return 0
+
+
 def cmd_set_order(hexstr):
     if not ensure_mounted():
         return 1
@@ -287,6 +320,8 @@ def main():
         return cmd_set_order(sys.argv[2])
     if cmd == "clear-next":
         return cmd_clear_next()
+    if cmd == "keep-this-os":
+        return cmd_keep_this_os()
     print("unknown command %s" % cmd)
     return 2
 

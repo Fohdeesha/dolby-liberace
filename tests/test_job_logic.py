@@ -1036,6 +1036,81 @@ def a_run_that_cannot_write_says_so_first():
         job.log.info = real_info
 
 
+def a_usb_boot_means_the_unit_is_not_coming_back():
+    '''The one restart this tool must not expect the unit back from.
+
+    A run ends by arming a one-shot removable boot and then restarting the
+    unit, so if a bootable stick is attached the firmware boots it and Dolby
+    OS never comes back. The run waited 420 s for tcp/22, warned that it had
+    not come back, then retried the splash raise six times and put settings
+    back over dead sockets - ten minutes of describing a success as a
+    failure. Reported on a friend's unit on 2026-12-09, which had written and
+    verified its BIOS and rebooted into a CachyOS installer.'''
+    print("a usb boot means the unit is not coming back")
+    import inspect as _i
+    src = _i.getsource(job)
+    check("the flag is this run's, not the state file's",
+          "self.armed_usb_boot = False" in src, True)
+    check("and it is set from what the boot order step returned",
+          "self.armed_usb_boot = bool(" in src, True)
+    check("there is a wait for the unit going down",
+          "def wait_until_down" in src, True)
+    check("the finish uses it instead of waiting for a comeback",
+          src.index("armed_usb_boot\", False)") < src.index("if self._back_up():"),
+          True)
+    # The two places that talk to a unit that has gone, both after the
+    # restart, both a dozen 20-second timeouts deep.
+    check("the app settings are not put back over a dead channel",
+          "if not dapi.reachable(self.host, timeout=3.0):" in src, True)
+    from liberace.engine import syslog as sl
+    import inspect
+    check("nor are the log settings",
+          "if self.was and not dapi.reachable" in inspect.getsource(sl.Capture.close),
+          True)
+    # And the flag has to actually govern the branch.
+    j = job.Job.__new__(job.Job)
+    check("a run that armed nothing is unaffected",
+          getattr(j, "armed_usb_boot", False), False)
+
+    # The other half, and the one that actually bit: the MID-RUN reboot. It is
+    # the first boot with Secure Boot off, so a BootNext left pending by an
+    # earlier run is refused on every boot before it and honoured on this one
+    # - and the unit goes into the installer with the module rebuild and the
+    # microcode still to do.
+    hw = _i.getsource(job.Job.unlock_hardware)
+    check("the mid-run reboot is pinned to what is running now",
+          "bootorder.keep_this_os(ctl)" in hw, True)
+    check("with clearing a stale one-shot as the fallback",
+          "bootorder.clear_next(ctl)" in hw, True)
+    check("before the restart, not after it",
+          hw.index("keep_this_os(ctl)") < hw.index("self._restart(ctl)"), True)
+    # It has to be BootCurrent, not a description: his eMMC entry is Boot0001
+    # and Jon's is Boot0002, so matching "UEFI OS" would pin the wrong one.
+    from liberace.engine import blobs as _b
+    bv = open(_b.path("hub", "bootvar.py"), encoding="utf-8").read()
+    fn = bv[bv.index("def cmd_keep_this_os"):bv.index("def cmd_set_order")]
+    check("and it takes the entry from BootCurrent",
+          'read_var("BootCurrent")' in fn, True)
+    check("writing it to BootNext", 'write_var("BootNext"' in fn, True)
+    check("and reading it back before saying so",
+          fn.index('write_var("BootNext"') < fn.index('read_var("BootNext")')
+          < fn.index("OK the next boot is"), True)
+    # Emptied, not deleted: the launcher stats that file to decide whether its
+    # servers listen on the network at all.
+    cp = _i.getsource(job.Job.clear_payload)
+    check("the switch file is emptied, not removed",
+          "rm -f %s\" % flag" not in cp and "control.CLEAR" in cp, True)
+    from liberace.engine import control as _c
+    check("and what is left in it is not a payload",
+          _c.looks_like_payload(_c.CLEAR), False)
+    check("nor does the hub parse it at all",
+          _c.CDP_SWITCH in _c.CLEAR, False)
+    check("and failing to check it does not end the run",
+          "except Exception as e:" in hw, True)
+    check("a unit that does not come back says what to do about the stick",
+          "take it out and start the unit again" in hw, True)
+
+
 def the_uptime_wait_is_not_a_frozen_number():
     '''The hub answers one connection with the model it had when it opened.
 
@@ -1102,6 +1177,7 @@ def main():
     the_uptime_wait_is_not_a_frozen_number()
     what_ran_is_counted_per_attempt()
     a_run_that_cannot_write_says_so_first()
+    a_usb_boot_means_the_unit_is_not_coming_back()
     recovers_instead_of_waiting()
     the_reboot_a_locked_unit_needs()
     probes_for_an_agent_quickly()

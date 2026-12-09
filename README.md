@@ -22,6 +22,7 @@ A couple simple prereqs:
  - the Dolby box needs its network port (furthest right NIC in pic above) plugged into the same local network as the machine you run this tool from
  - the machine you run this from has inbound port 8399 (tcp) open. That might mean opening it in windows firewall, or ufw/iptables/etc in *nix
  - If the tool fails, the hub probably needs factory reset first. Just spam the r key on a keyboard while it powers up, should land in a "factory reset" menu
+ - **Unplug any bootable USB stick from the hub until it's done.** There's a reboot in the middle, and that's the first boot with Secure Boot off - so a stick the hub used to refuse will boot on it. The tool pins that reboot back to DolbyOS, but a stick that isn't there can't win. The last thing it does is point the *next* boot at your stick on purpose
 
 **Then just double click the tool's exe or \*nix binary on a desktop environment, and hit unlock in the GUI!** Works from the CLI as well if you have no desktop environment:
 ```
@@ -49,8 +50,7 @@ Process should take a little less than 10 minutes. Next to the exe/binary you ra
 - rebuilds two BIOS modules so neither comes back if the CMOS battery dies or BIOS is reset
 - Updates CPU microcode 0xC2 (2017) to 0xF0 (2021)
 - Sets a one-shot USB-first boot preference, so the next boot is your desired USB drive (OS installer etc)
-- Replaces Dolby's "connect your conference phone" screen with our splash, on every boot, scaled to fit whatever display you have
-- Has the unit record that it was unlocked, so a later `scan` says which boxes are done without logging into any of them
+- Inserts a record into the DolbyOS marking it as unlocked, so a later `scan` says which boxes are done without logging into any of them
 
 It saves the unit's own 16 MB BIOS beside the program before writing anything
 and reads every byte back off the chip afterwards to verify the run. It never touches the ME, the

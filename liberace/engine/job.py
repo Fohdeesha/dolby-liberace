@@ -259,6 +259,14 @@ class Job:
         # drawn where it began.
         self._progress_was = (0, 0, 0, 0)
         self._browser_was = None
+        # whether THIS run armed the one-shot removable boot. Not read from
+        # the state file: that remembers every run that ever did, and what
+        # the final restart needs to know is whether this one just did.
+        self.armed_usb_boot = False
+        # the switch-file path that has already landed root in this run. Kept
+        # per run, not in the state file: a stale one would suppress the
+        # path diagnosis on a later run where the path really had moved.
+        self.path_proven = None
 
     # ---- small helpers --------------------------------------------------
     def step(self, name):
@@ -1156,6 +1164,15 @@ class Job:
             time.sleep(3)
         return None
 
+    def _note_path_proven(self):
+        """Record that the switch file at this path has run something.
+
+        Once a payload at a path has landed root on a unit, every later
+        silence in the same run is something other than a wrong path - and
+        the conclusion that blames the path is the one that ends a run.
+        """
+        self.path_proven = self.flag_path
+
     def _landed(self, ctl, since):
         return bool(ctl.hello_at and ctl.hello_at > since)
 
@@ -1277,7 +1294,20 @@ class Job:
                     named, read_any = self._launcher_said
                 else:
                     named, read_any = self._path_from_launcher(ctl)
-                if not named and not read_any and not control.has_page(
+                if (getattr(self, "path_proven", None) == self.flag_path
+                        and not named):
+                    # This path has already landed root on this unit in this
+                    # run, so it is not the wrong path and the browser having
+                    # no page says nothing about the switch file. On a unit
+                    # whose app never draws - K0005169 has no app at all -
+                    # "no page" is the baseline, not a symptom, and this
+                    # conclusion fired there after the mid-run reboot and
+                    # blamed a path that had already worked.
+                    log.info("its browser has no page, which on this unit is "
+                             "how it always looks: %s has already landed root "
+                             "here in this run, so the switch file is where it "
+                             "belongs" % self.flag_path)
+                elif not named and not read_any and not control.has_page(
                         self.host, CDP_PORT):
                     # The switch reached the browser - it opened the port we
                     # asked for - and the browser has no page and could not
@@ -2334,11 +2364,47 @@ class Job:
                 "dump - %s - and the offset for this firmware build can be "
                 "found in it." % self.st.get("backup"))
         self.step("rebooting so BIOS Lock is off in hardware before %s is written" % what)
+        # This is the first restart after the NVRAM fix, so it is the first
+        # boot of this unit's life with Secure Boot off - which means it is
+        # also the first boot on which an unsigned USB installer can start.
+        # A `BootNext` pointing at removable media, left pending by the last
+        # step of an earlier run, has been refused on every boot until now and
+        # is honoured on this one: the unit boots the operator's installer in
+        # the middle of a run, with the DXE rebuild and the microcode still to
+        # do. Seen on a friend's unit on 2026-12-09, which needed somebody to
+        # boot it back by hand before the run could carry on.
+        #
+        # So the override is taken away before this reboot rather than after
+        # it. The run arms its own at the end, when there is nothing left to
+        # come back for.
+        from . import bootorder
+        try:
+            # `BootCurrent` is the entry this boot came from, so it is Dolby
+            # OS by definition: copying it to `BootNext` pins the next boot
+            # here whatever is plugged in, and the firmware deletes BootNext
+            # once it has used it. Confirmed necessary on K0005169, whose own
+            # BootOrder already carried `UEFI:  USB DISK 3.0 PMAP` as an entry
+            # the firmware had enumerated by itself - nothing of this tool's
+            # doing - and which won that boot as soon as Secure Boot was off.
+            if not bootorder.keep_this_os(ctl):
+                bootorder.clear_next(ctl)
+                log.warn("could not pin this reboot to Dolby OS. If a bootable "
+                         "USB stick is attached, take it out now.")
+        except Exception as e:
+            log.warn("could not pin this reboot to Dolby OS (%s). If this unit "
+                     "restarts into a USB installer, take the stick out and "
+                     "boot it back - this run waits for it and carries on." % e)
         self._arm_payload(ctl)
         since = time.time()
         self._restart(ctl)
         if not self._back_up():
-            self.fail("the hub did not come back after the reboot")
+            self.fail(
+                "the hub did not come back after the reboot. If a bootable USB "
+                "stick is attached, take it out and start the unit again: this "
+                "is the first boot with Secure Boot off, so a stick that was "
+                "refused before now boots. The settings fix is written and "
+                "verified - running this again carries on from the module "
+                "rebuild.")
         # The same recovery as the first landing, because a reboot is not an
         # answer on its own: measured on K0005169, a reboot with the payload
         # stored ran nothing at all, and the run then waited 390 s on a unit
@@ -2613,6 +2679,15 @@ class Job:
         if getattr(self, "splashed", False):
             self.st.set(drew=False, drew_was={})
             return
+        # One cheap probe before a dozen 20-second ones. A run that ends by
+        # restarting the unit into a USB installer leaves nothing listening
+        # here, and this used to spend a `dapi.Session` per setting - each of
+        # which reopens and retries once - on a unit that will never answer.
+        if not dapi.reachable(self.host, timeout=3.0):
+            log.debug("the unit's control channel has gone, so its app settings "
+                      "are left as this tool set them; harmless on a unit that "
+                      "is booting something else")
+            return
         left = {}
         chan = dapi.Session(self.host, timeout=20.0)
         for name, value in was.items():
@@ -2645,7 +2720,20 @@ class Job:
             ctl.sh("printf '%%s' '%s' > %s" % (control.plain_switches(CDP_PORT), flag))
             log.ok("left the remote debugging port set, payload gone")
         elif existed:
-            ctl.sh("rm -f %s" % flag)
+            # Emptied, not deleted. On WAE 67 the launcher stats this file to
+            # decide whether its two servers listen on every interface or on
+            # localhost only, so deleting it takes the control channel off the
+            # network - and with it the mark, the splash screen and the unit's
+            # own log. Measured on K0005169 on 2026-12-09: the channel answered
+            # the uptime at 354 s, this ran at about 370 s, and every use of it
+            # from 553 s to the end of that run was refused.
+            #
+            # A file holding one space is inert: `wal-e` never parses a switch
+            # file that does not contain `remote-debugging-port`, so the
+            # browser gets nothing of ours and the debugging port still closes.
+            # The one visible effect is that X starts with a mouse cursor,
+            # which is what that same test decides.
+            ctl.sh("printf '%%s' '%s' > %s" % (control.CLEAR, flag))
         left = ctl.sh("cat %s 2>/dev/null" % flag, check=False).strip()
         if control.looks_like_payload(left):
             log.warn("the payload is still in %s" % flag)
@@ -2703,6 +2791,28 @@ class Job:
             log.ok("removed our files from the hub")
             self.step("rebooting so the firmware picks up the new settings")
             self._restart(ctl)
+            # A run that has just armed a one-shot removable boot has told the
+            # firmware to try a USB stick on exactly this restart. If there is
+            # a bootable one attached - which is the whole reason anybody asks
+            # for that - the unit boots it and Dolby OS does not come back, so
+            # waiting 420 s for tcp/22 and then warning about it describes a
+            # success as a failure. Reported on a friend's unit, 2026-12-09:
+            # the BIOS was written and verified, the unit rebooted into a
+            # CachyOS installer, and the run sat there looking stuck.
+            if getattr(self, "armed_usb_boot", False):
+                went = wait_until_down(self.host)
+                log.ok("the unit is restarting into whatever bootable USB stick "
+                       "is attached, which is what the boot order was set for"
+                       if went else
+                       "the unit was asked to restart into a USB stick")
+                log.info("so it will NOT come back on tcp/22 as Dolby OS, and "
+                         "this run does not wait for it to. Everything is "
+                         "written and read back already.")
+                log.info("take the stick out and restart it to get Dolby OS "
+                         "back; the splash screen comes up by itself on that "
+                         "boot.")
+                self.st.done("finish")
+                return
             if self._back_up():
                 log.ok("the hub is back up")
             # After the reboot, not before: the page is only in front of the
@@ -2740,6 +2850,7 @@ class Job:
             self.phase_root(ctl)
         # BIOS_CNTL can only be read through the staged C helper, so put it
         # there before anything looks at the lock bits
+        self._note_path_proven()
         facts = stage.bios_cntl(ctl)
         self.st.set(facts=facts)
         self.facts = facts
@@ -2794,6 +2905,18 @@ class Job:
 
     def _unlock(self):
         self.warn_if_it_cannot_write()
+        # Said before anything happens, because by the time it matters the run
+        # is ten minutes in. A run restarts the unit once in the middle, and
+        # that restart is the first boot of the unit's life with Secure Boot
+        # off - so a bootable USB stick that the firmware refused on every
+        # previous boot can start on that one, and the run then waits for a
+        # unit that has gone somewhere else.
+        if self.opt.boot_order:
+            log.info("if a bootable USB stick is plugged into this unit, take it "
+                     "out until this has finished: the restart in the middle is "
+                     "the first boot with Secure Boot off, so a stick can start "
+                     "on it. The last step points the NEXT boot at your stick "
+                     "on purpose.")
         self.identify()
         reboot = False
         done = False
@@ -2834,7 +2957,10 @@ class Job:
                 # pressing F11 does the same job.
                 from . import bootorder
                 try:
-                    bootorder.make_removable_first(ctl, self.st)
+                    # Remembered for the restart below, which is the one this
+                    # run must not expect the unit back from.
+                    self.armed_usb_boot = bool(
+                        bootorder.make_removable_first(ctl, self.st))
                 except Exception as e:
                     log.warn("the boot order was left alone (%s). The unit boots as it "
                              "did before; everything else is applied." % e)
@@ -2884,6 +3010,21 @@ class Job:
                 log.info("the module rebuild was skipped on this unit, so the "
                          "setup password could come back if its coin cell ever "
                          "dies; everything else is applied")
+            # What this run could not finish off the flash, gathered in one
+            # place rather than left as two warnings hundreds of lines apart.
+            # Both of these need the hub's control channel, and on K0005169 it
+            # stopped answering part way through the run, so both were lost
+            # and the ending said nothing about it.
+            missed = []
+            if getattr(self, "marked", None) is False:
+                missed.append("it will not show as unlocked in a `scan`")
+            if self.opt.boot_order and not getattr(self, "armed_usb_boot", False):
+                missed.append("the next boot was not pointed at a USB stick, so "
+                              "press F11 or attach a display to boot an installer")
+            if self.st.get("splash") is False:
+                missed.append("it comes up to Dolby's own screen, not this tool's")
+            for line in missed:
+                log.info("note: %s" % line)
             log.info("the unit's own untouched flash is kept at %s" % self.st.get("backup"))
             freed = self.st.prune_images()
             if freed:
@@ -2926,7 +3067,16 @@ class Job:
         if got == text:
             log.ok("this unit now says so itself, so a scan sees it without "
                    "logging in")
+            self.marked = True
         else:
+            # Said out loud, not in the debug log. On K0005169 this was
+            # refused, 150 s were spent waiting for a channel that never came
+            # back, and the run then printed PROCESS DONE without ever
+            # mentioning that the unit would not show as done in a scan.
+            self.marked = False
+            log.warn("this unit would not record that it was unlocked - its "
+                     "control channel never answered. The unlock is applied "
+                     "and verified; it just will not show as done in a scan.")
             log.debug("the unit did not take the mark (%r)" % got)
 
     def unmark(self):
@@ -3170,6 +3320,25 @@ def _switch_value(shown):
     body = [ln for ln in lines
             if not ln.lower().startswith("custom command line switches")]
     return " ".join(body).strip()
+
+
+def wait_until_down(host, timeout=120):
+    """Wait for the hub to stop answering tcp/22. True once it has.
+
+    For the one restart this tool does not expect the unit back from: the run
+    that armed a one-shot removable boot. Seeing it go is all the confirmation
+    there is, because what comes up next is the operator's installer and owes
+    us nothing.
+    """
+    start = time.time()
+    while time.time() - start < timeout:
+        if not identify.tcp_open(host, 22, timeout=2):
+            log.info("it went down after %.0fs" % (time.time() - start))
+            return True
+        time.sleep(3)
+    log.warn("it was still answering tcp/22 %ds after being asked to restart"
+             % timeout)
+    return False
 
 
 def wait_for_reboot(host, timeout=420):

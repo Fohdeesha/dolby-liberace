@@ -154,7 +154,12 @@ class Capture:
                      "pointed here" % ADDRESS)
             self._stop = True
             return False
-        self.was = was
+        # Only the first arming records what the unit had. A re-arm after a
+        # reboot goes through here again, and the values it would read are the
+        # ones this run set, or the ones the reboot reset - either way not the
+        # unit's own, and `close()` puts back whatever is in here.
+        if not self.was:
+            self.was = was
         for name in NOISY:
             if name not in self.was:
                 continue
@@ -188,21 +193,24 @@ class Capture:
         if self.chan is not None:
             self.chan.close()
             self.chan = None
-        ok = False
-        for name in NOISY:
-            if name not in self.was:
-                continue
-            for level in LEVELS:
-                if self._put(name, level):
-                    ok = True
-                    break
-        if self._put(ADDRESS, self.target):
-            self._put(ENABLE, True)
-            self._armed = True
-            ok = True
-        log.debug("the unit's log settings were %s after the restart"
-                  % ("put back" if ok else "not readable"))
-        return ok
+        # Not inline. This is called the instant tcp/22 answers, and
+        # core_services - which serves this channel - comes up minutes behind
+        # dropbear: measured on K0005169 on 2026-12-09, `back after 119s` and
+        # the first of these writes carry the same timestamp, and all 32 of
+        # them were refused in a row because the channel was not listening
+        # yet. Trying once at the worst possible moment and never again is why
+        # the second half of that run had its one witness turned off.
+        #
+        # So it goes back to the same waiting thread the first arming uses,
+        # which keeps asking until the channel answers.
+        self._armed = False
+        if self._thread is not None and self._thread.is_alive():
+            return False
+        self._thread = threading.Thread(target=self._keep_trying, daemon=True)
+        self._thread.start()
+        log.debug("the unit's log settings will be put back as soon as its "
+                  "control channel answers again")
+        return True
 
     def _keep_trying(self):
         """core_services comes up late; ask again until it is there.
@@ -264,6 +272,14 @@ class Capture:
         if self.listener is not None:
             self.listener.close()
             self.listener = None
+        # Nine settings, each through a session that reopens and retries once
+        # on failure - minutes of 20-second timeouts on a unit that has gone.
+        # A run that ends by restarting the unit into a USB installer is
+        # exactly that case, and it is the last thing before the banner.
+        if self.was and not dapi.reachable(self.host, timeout=3.0):
+            log.debug("the unit's control channel has gone, so its log settings "
+                      "are left turned up; a reboot resets them anyway")
+            self.was = {}
         for name, value in self.was.items():
             self._put(name, "" if value is None else value)
         self.was = {}

@@ -66,6 +66,19 @@ def make_removable_first(ctl, st, desc=DESC):
     return False
 
 
+def keep_this_os(ctl):
+    """Make the next boot come back to what the unit is running now.
+
+    For the reboot in the middle of a run, which is the first boot with Secure
+    Boot off and therefore the first one an attached USB stick can win.
+    """
+    stage.stage_helper(ctl, "bootvar.py")
+    out = _run(ctl, "keep-this-os")
+    for line in out.strip().splitlines():
+        log.info(line)
+    return "OK the next boot is" in out
+
+
 def clear_next(ctl):
     """Take the one-shot override away again."""
     stage.stage_helper(ctl, "bootvar.py")
