@@ -17,7 +17,8 @@ import importlib.util  # noqa: E402
 
 from liberace.engine import blobs, control, identify as ident  # noqa: E402
 from liberace.engine import cli as epsh  # noqa: E402
-from liberace.engine import job, peek, provision, pukey  # noqa: E402
+from liberace.engine import dapi, job, log as _log  # noqa: E402
+from liberace.engine import peek, provision, pukey  # noqa: E402
 from liberace.engine import stage as flash  # noqa: E402
 
 
@@ -450,6 +451,88 @@ def main(dumps):
           peek.glibc_version({"/lib/": "libc-2.9.so" + chr(9) + "1 MB"}), (2, 9))
     check("the listing it reads is one peek asks for",
           "/lib/" in peek.DEFAULT, True)
+
+    # A unit says for itself that this tool unlocked it, so a scan can tell
+    # a done one from a stock one with no credentials and no shell. The
+    # field is one of four the firmware publishes for a deployment to use
+    # as it likes: empty on a stock unit, no reboot to change, and it
+    # survives one - all measured on K0008009.
+    print("\nthe mark a unit carries once it is unlocked")
+    check("the field is one the firmware offers for this",
+          dapi.MARK_FIELD.startswith("Dvms.Custom.Parameter"), True)
+    mark = dapi.MARK_PREFIX + " 2026-12-08 0.1.42"
+    unit = {"host": "192.0.2.9", "model": "VPU9000", "serial": "K0000009",
+            "serial_id": 9, "mac": "00:d0:46:00:00:09", "ports": [443]}
+    check("a scan line says so when a unit is marked",
+          "ALREADY UNLOCKED (2026-12-08)" in ident.describe(
+              dict(unit, mark=mark)), True)
+    check("and says nothing about it when a unit is not",
+          "ALREADY UNLOCKED" in ident.describe(dict(unit)), False)
+    check("the date comes out on its own for a narrow column",
+          ident.mark_date(mark), "2026-12-08")
+    # That field belongs to whoever owns the unit. Something else in it is
+    # somebody else's data and must never read as "this one is done".
+    _was_read = dapi.read_mark
+    try:
+        dapi.read_mark = lambda host, timeout=6.0: "ACME asset 41277"
+        check("another deployment's value is not read as our mark",
+              ident.unlock_mark("192.0.2.9"), None)
+        dapi.read_mark = lambda host, timeout=6.0: mark
+        check("and ours is", ident.unlock_mark("192.0.2.9"), mark)
+        dapi.read_mark = lambda host, timeout=6.0: None
+        check("a unit that says nothing is not claimed either way",
+              ident.unlock_mark("192.0.2.9"), None)
+    finally:
+        dapi.read_mark = _was_read
+
+    # The hub answers a write before it applies it, and a connection opened
+    # straight afterwards is served the object list from before it - so one
+    # read back says the write failed when it did not. Measured on
+    # K0008009, where it cost a wrong conclusion about a cleared field.
+    class LaggingHub:
+        applied = ""
+        reads = 0
+
+        def __init__(self, host, timeout=8.0):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def set_value(self, name, value, must=True):
+            LaggingHub.pending = value
+
+        def value(self, name):
+            LaggingHub.reads += 1
+            if LaggingHub.reads == 1:
+                return LaggingHub.applied       # the stale snapshot
+            return LaggingHub.pending
+
+    _was_dapi, _was_sleep = dapi.Dapi, dapi.time.sleep
+    try:
+        dapi.Dapi = LaggingHub
+        dapi.time.sleep = lambda n: None
+        check("a write is believed once it reads back, not on the first try",
+              dapi.write_mark("192.0.2.9", mark), mark)
+        check("and the stale read alone was not taken as a failure",
+              LaggingHub.reads > 1, True)
+    finally:
+        dapi.Dapi, dapi.time.sleep = _was_dapi, _was_sleep
+
+    # The end of a run has to look like the end. What it used to finish on
+    # was a note about where the backup had been put.
+    said = []
+    _log.add_listener(lambda tag, body: said.append(body))
+    _log.banner("PROCESS DONE - BIOS UNLOCKED", "192.0.2.9  K0000009")
+    check("a banner is ruled above and below",
+          said[0].startswith("=") and said[-1].startswith("="), True)
+    check("the rule is as wide as the widest line it holds",
+          len(said[0]), len("PROCESS DONE - BIOS UNLOCKED") + 2)
+    check("and it says what happened",
+          any("PROCESS DONE - BIOS UNLOCKED" in l for l in said), True)
     # Being able to say which of these it was is the whole point: three of
     # them are the tool to fix and one is the unit.
     for mark in ("nopythondl", "gotpython", "nounpack", "ourpython",

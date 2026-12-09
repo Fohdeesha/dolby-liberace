@@ -190,7 +190,24 @@ def identify(host, want_cert=True):
 
     if out["is_hub"] and 22 in out["ports"]:
         out["ssh_banner"] = ssh_banner(host)
+    if out["is_hub"] and CONTROL_PORT in out["ports"]:
+        out["mark"] = unlock_mark(host)
     return out
+
+
+def unlock_mark(host, timeout=6.0):
+    """What a unit records about having been unlocked, or None.
+
+    Read with no credentials, which is the whole point: a scan can say
+    which units are already done without a shell session on any of them.
+    It is what the last run wrote, not a reading of the flash, so it is
+    shown to a person and never acted on.
+    """
+    from . import dapi
+    v = dapi.read_mark(host, timeout=timeout)
+    if not v or not v.startswith(dapi.MARK_PREFIX):
+        return None
+    return v
 
 
 def _ask_control_channel(host, timeout=6.0):
@@ -377,4 +394,13 @@ def describe(h):
     if h.get("mac"):
         bits.append(h["mac"] + (" (Dolby)" if is_dolby_mac(h["mac"]) else ""))
     bits.append("ports " + ",".join(str(p) for p in h.get("ports", [])))
+    if h.get("mark"):
+        bits.append("ALREADY UNLOCKED (%s)" % mark_date(h["mark"]))
     return "  ".join(bits)
+
+
+def mark_date(mark):
+    """The date out of a unit's mark, for somewhere narrow to print."""
+    from . import dapi
+    rest = (mark or "")[len(dapi.MARK_PREFIX):].strip()
+    return rest.split(" ")[0] if rest else "date unknown"

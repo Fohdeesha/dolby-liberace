@@ -106,6 +106,12 @@ def main():
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     check("the backups folder is ignored", ignored(state.BACKUPS), True)
+    # A backup is written beside the program now, not in a folder beside it,
+    # and run from this tree that is this folder. The directory pattern above
+    # does not cover a loose file, so 16 MB of somebody's firmware would sit
+    # in a public repository as an untracked file nobody had ignored.
+    check("and so is a backup written beside the program",
+          ignored("K0000009-original.bin"), True)
     check("a run log is ignored",
           ignored(os.path.basename(state.logfile_path(stamp))), True)
     check("a diagnosis is ignored", ignored(diagnose.NAME % stamp), True)
@@ -156,18 +162,36 @@ def main():
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
-    # A unit's own flash backup is the one file here that cannot be taken
-    # again, and every copy made before the rename is in the old folder.
+    # The executable, its logs and the backups go in one place: beside the
+    # program, not in a folder of its own beside it.
     beside = tempfile.mkdtemp(prefix="liberace-test-")
     try:
-        theirs = os.path.join(beside, "%s-backups" % state.WAS_CALLED[0])
-        os.makedirs(theirs)
         real_dir, real_cache = state.program_dir, state._backups
         state.program_dir = lambda: beside
         state._backups = None
         try:
-            check("backups already taken under the old name are still found",
-                  state.backups_dir(), theirs)
+            check("a backup is kept beside the program, not under it",
+                  state.backups_dir(), beside)
+            check("and so is a debug log",
+                  os.path.dirname(state.logfile_path("x")), beside)
+            # The one file here that cannot be fetched again. Older versions
+            # put it in a folder beside the program and under an older
+            # product name, and a unit whose state file is gone must not be
+            # read afresh and have that read called "original".
+            check("with no copy anywhere, nothing is claimed",
+                  state.existing_backup("K0000009"), None)
+            theirs = os.path.join(beside, "%s-backups" % state.WAS_CALLED[0])
+            os.makedirs(theirs)
+            old = os.path.join(theirs, "K0000009-original.bin")
+            with open(old, "wb") as f:
+                f.write(b"stock")
+            check("one taken under the old name is still found",
+                  state.existing_backup("K0000009"), old)
+            now = os.path.join(beside, "K0000009-original.bin")
+            with open(now, "wb") as f:
+                f.write(b"stock")
+            check("and the one beside the program wins once it exists",
+                  state.existing_backup("K0000009"), now)
         finally:
             state.program_dir, state._backups = real_dir, real_cache
     finally:

@@ -1392,7 +1392,16 @@ class Job:
         self.step("backing up the flash")
         stage.stage_tools(ctl, self.opt.flashrom)
         name = self.st.get("serial") or "hub"
-        dest = os.path.join(state.backups_dir(), "%s-original.bin" % name)
+        # Where this unit's own untouched flash already is, in the order that
+        # cannot be wrong: what this unit's state file says, then the places
+        # older versions put it - a folder beside the program, and that
+        # folder under an older product name. Only then is a new one taken.
+        # Getting this wrong means reading a unit that is no longer stock and
+        # filing that read as its original, which cannot be undone.
+        kept = self.st.get("backup")
+        dest = (kept if kept and os.path.exists(kept)
+                else state.existing_backup(name)
+                or os.path.join(state.backups_dir(), "%s-original.bin" % name))
         have_backup = os.path.exists(dest)
         target = self.st.file("current.bin") if have_backup else dest
         data, d1 = stage.read_flash(ctl, target,
@@ -2110,8 +2119,54 @@ class Job:
             freed = self.st.prune_images()
             if freed:
                 log.debug("cleared %s of working copies" % log.human(freed))
+            self.mark_unlocked()
+            log.banner("PROCESS DONE - BIOS UNLOCKED"
+                       if not facts.get("ble")
+                       else "PROCESS DONE - BIOS UNLOCKED ON THE NEXT BOOT",
+                       "%s  %s" % (self.host, self.st.get("serial") or ""))
             return True
         return False
+
+    # ---- what a later scan can see --------------------------------------
+    def mark_unlocked(self):
+        """Record on the unit itself that this tool unlocked it.
+
+        So a scan can tell a done unit from a stock one with no credentials
+        and no shell session. Written last, when every byte is already
+        verified, and a failure here never fails a run that worked.
+
+        Whatever the field held is kept in this unit's state file, because
+        `restore` puts back what was there rather than merely blanking it.
+        """
+        from .. import __version__
+        text = "%s %s %s" % (dapi.MARK_PREFIX, time.strftime("%Y-%m-%d"),
+                             __version__)
+        was = dapi.read_mark(self.host)
+        if was and not was.startswith(dapi.MARK_PREFIX):
+            log.info("%s held %r before this; it is kept in this unit's state "
+                     "file and `restore` puts it back"
+                     % (dapi.MARK_FIELD, was[:60]))
+            self.st.set(mark_was=was)
+        got = dapi.write_mark(self.host, text)
+        if got == text:
+            log.ok("this unit now says so itself, so a scan sees it without "
+                   "logging in")
+        else:
+            log.debug("the unit did not take the mark (%r)" % got)
+
+    def unmark(self):
+        """Put that field back the way it was, for a unit going back to stock.
+
+        A unit that says "unlocked" and is not is worse than one that says
+        nothing, so this is part of a restore rather than a tidy-up.
+        """
+        was = self.st.get("mark_was") or ""
+        got = dapi.write_mark(self.host, was)
+        if (got or "") == (was or ""):
+            log.ok("this unit no longer says it was unlocked")
+        else:
+            log.warn("this unit may still say it was unlocked (%s holds %r)"
+                     % (dapi.MARK_FIELD, got))
 
 
     # ---- reboot ---------------------------------------------------------
@@ -2270,6 +2325,9 @@ class Job:
             self.st.done("restore")
             # the unit is stock in NVRAM but still running with the old settings
             self.phase_finish(ctl, reboot=reboot)
+        self.unmark()
+        log.banner("PROCESS DONE - THIS UNIT IS BACK TO STOCK",
+                   "%s  %s" % (self.host, self.st.get("serial") or ""))
         return True
 
 

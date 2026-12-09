@@ -123,8 +123,14 @@ class App(tk.Tk):
             return
         self.rows[host] = res
         self.chosen.add(host)          # found means wanted, until unticked
+        # A unit this tool has already unlocked says so itself, with no
+        # credentials needed to ask it. Shown, never acted on: the unit is
+        # still ticked, and pressing the button on one already done writes
+        # nothing, because the flash is read before anything is written.
+        mark = res.get("mark")
+        doing = ("already unlocked %s" % identify.mark_date(mark)) if mark else "found"
         self.tree.insert("", "end", iid=host, values=(
-            TICK, host, res.get("model") or "?", res.get("serial") or "?", "found"))
+            TICK, host, res.get("model") or "?", res.get("serial") or "?", doing))
         self.go_btn.configure(state="normal")
 
     def _set(self, host, column, text):

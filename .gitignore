@@ -8,6 +8,10 @@ __pycache__/
 dolby-liber*-backups/
 dolby-liber*-*.log
 dolby-liber*-diagnosis-*.txt
+# A unit's own flash, which goes beside the program rather than in a folder
+# of its own beside it - so run from this tree, that is this folder. 16 MB of
+# somebody's firmware, and the directory pattern above does not cover it.
+*-original.bin
 
 # build output
 dist/

@@ -152,6 +152,21 @@ def fail(msg):
     _emit("   ", "XX  " + msg, C_ERR)
 
 
+def banner(*lines):
+    """An end nobody can miss, in the terminal, the log and the window.
+
+    The last thing a finished run said was a note about where the backup
+    had been put, which reads like the middle of something. Each line goes
+    through the same emit as everything else, so it reaches the log file
+    and the window pane in order with the rest.
+    """
+    width = max(len(s) for s in lines) + 2
+    _emit("", "=" * width, C_OK)
+    for s in lines:
+        _emit("", " " + s, C_OK)
+    _emit("", "=" * width, C_OK)
+
+
 def debug(msg):
     if VERBOSE:
         _emit("   ", "..  " + msg, C_DIM)

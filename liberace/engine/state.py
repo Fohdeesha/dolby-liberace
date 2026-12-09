@@ -73,21 +73,15 @@ def _writable(d):
 
 
 def backups_dir():
-    """Where a unit's untouched flash is kept. Beside the program if possible."""
+    """Where a unit's untouched flash is kept: beside the program itself.
+
+    Beside it, not in a folder of its own beside it. The executable, its logs
+    and the backups all sit in the one place the operator put the program.
+    """
     global _backups
     if _backups:
         return _backups
-    beside = os.path.join(program_dir(), BACKUPS)
-    # A unit's original flash is the one thing here that cannot be fetched
-    # again. Every copy taken before the rename is in a folder under the old
-    # name, so keep using that one where it exists rather than start an empty
-    # one beside it and leave `restore` unable to find a unit's own backup.
-    if not os.path.isdir(beside):
-        for old in WAS_CALLED:
-            theirs = os.path.join(program_dir(), "%s-backups" % old)
-            if os.path.isdir(theirs) and _writable(theirs):
-                _backups = theirs
-                return _backups
+    beside = program_dir()
     if _writable(beside):
         _backups = beside
         return _backups
@@ -98,6 +92,28 @@ def backups_dir():
              % (beside, fallback))
     _backups = fallback
     return _backups
+
+
+def existing_backup(name):
+    """A unit's untouched flash already kept here, wherever it was put.
+
+    Its original flash is the one file in this whole tool that cannot be
+    fetched again, and earlier versions put it in a folder beside the program
+    and under an older product name. Those are still looked in, so a unit
+    whose state file has been lost is never read afresh and that read called
+    "original" when the unit is no longer stock.
+    """
+    fname = "%s-original.bin" % name
+    here = os.path.join(backups_dir(), fname)
+    if os.path.exists(here):
+        return here
+    older = [BACKUPS] + ["%s-backups" % o for o in WAS_CALLED]
+    for folder in older:
+        was = os.path.join(program_dir(), folder, fname)
+        if os.path.exists(was):
+            return was
+    was = os.path.join(data_root(), "backups", fname)
+    return was if os.path.exists(was) else None
 
 
 def logfile_path(stamp=None):

@@ -547,6 +547,56 @@ def wait_reachable(host, timeout=180.0, probe=3.0, on_wait=None):
     return reachable(host, timeout=probe)
 
 
+# Where a unit records that this tool unlocked it. One of four free-text
+# fields the firmware publishes for a deployment to use as it likes:
+# writable and readable with no credentials, empty on a stock unit, and it
+# survives a reboot - all measured on K0008009. It exists so a scan can
+# tell a done unit from a stock one without logging in.
+#
+# Nothing this tool DOES is ever decided by it. `stockcheck` and the flash
+# itself stay the authority, because anyone on the network can write this
+# field: a forged or stale mark may mislead a person and must never be
+# able to change what the program does.
+MARK_FIELD = "Dvms.Custom.Parameter4"
+MARK_PREFIX = "dolby-liberace unlocked"
+
+
+def read_mark(host, timeout=8.0):
+    """What a unit says was done to it, or None."""
+    try:
+        with Dapi(host, timeout=timeout) as d:
+            return d.value(MARK_FIELD) or None
+    except Exception as e:
+        log.debug("%s: could not read %s: %s" % (host, MARK_FIELD, e))
+        return None
+
+
+def write_mark(host, text, timeout=8.0, tries=3):
+    """Record it and read it back. Returns what the unit holds after.
+
+    The hub applies a write a moment after it answers it, and a
+    connection opened straight afterwards is served the object list from
+    before it - so a single read back says the write failed when it did
+    not. Measured on K0008009; read more than once before believing it.
+    """
+    try:
+        with Dapi(host, timeout=timeout) as d:
+            d.set_value(MARK_FIELD, text)
+    except Exception as e:
+        log.debug("%s: %s would not take a mark: %s"
+                  % (host, MARK_FIELD, e))
+        return None
+    want = text or None
+    got = None
+    for i in range(tries):
+        if i:
+            time.sleep(2.0)
+        got = read_mark(host, timeout=timeout)
+        if got == want:
+            return got
+    return got
+
+
 def reachable(host, timeout=3.0):
     """Is the control channel listening? Cheap enough to check before using."""
     s = socket.socket()
