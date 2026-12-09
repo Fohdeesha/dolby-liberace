@@ -1753,12 +1753,27 @@ class Job:
                 if wait_until_down(self.host, timeout=self.GOING_DOWN, quiet=True):
                     log.ok("the unit is restarting")
                 return True
+        # Last, and the one that works when everything else has gone: the
+        # shell the hub falls back to when core_services is not serving epsh.
+        # It answers with no password, offers exactly `help`, `?`, `reboot`
+        # and `quit`, and that `reboot` restarts the unit. Measured on
+        # K0008009 on 2026-12-09, on a unit with no epsh, no agent and a
+        # control channel that accepted `rebootDevice` and ignored it.
+        if cli.local_reboot(self.host):
+            log.ok("restart asked for through the unit's own local shell")
+            if wait_until_down(self.host, timeout=self.GOING_DOWN, quiet=True):
+                log.ok("the unit is restarting")
+                self.restart_works = True
+                return True
+            log.warn("even the local shell's `reboot` did not take it down")
         if asked:
             # Nothing left that can be asked from here. Said plainly, because
             # the alternative is a 420 s wait and a second attempt that does
             # the same thing.
-            log.fail("this unit will not restart on request and there is no "
-                     "agent on it to ask.")
+            log.fail("this unit will not restart on any route there is: its "
+                     "control channel, its agent and its own local shell.")
+            log.warn("pull its power for ten seconds and plug it back in. "
+                     "Nothing has been written to the unit.")
             return False
         return False
 

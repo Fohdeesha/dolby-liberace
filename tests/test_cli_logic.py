@@ -21,6 +21,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import inspect as _inspect
+
 from liberace.engine import cli, log  # noqa: E402
 
 FAILED = []
@@ -276,6 +278,52 @@ def main():
           "never asked for a CLI password" in got, True)
     check("and does not blame held sessions",
           "shell slots are all held" in got, False)
+
+    # The hub says what is wrong in as many words, and offers the cure.
+    print("")
+    print("local mode is recognised, not retried")
+
+    class _Local(_Dead):
+        def __init__(self):
+            _Dead.__init__(self)
+            self.said = False
+
+        def recv(self, n):
+            if self.said:
+                raise _socket.timeout()
+            self.said = True
+            return (b"Shell server not available. Running in local mode."
+                    b"\r\nDolby> ")
+
+    sess = cli.Session("h", "pw", attempts=4)
+    was = (sess._spawn, cli.time.sleep)
+    tries = []
+    try:
+        cli.time.sleep = lambda n: None
+
+        def spawn():
+            tries.append(1)
+            sess.ch = _Local()
+            sess.transport = _Local()
+        sess._spawn = spawn
+        try:
+            sess.open()
+            got = "no exception"
+        except cli.LocalMode as e:
+            got = str(e)
+        except Exception as e:
+            got = "%s: %s" % (type(e).__name__, e)
+    finally:
+        (sess._spawn, cli.time.sleep) = was
+    check("it is its own kind of failure", "shell server is not running" in got, True)
+    check("and it is not retried four times", len(tries), 1)
+    check("LocalMode is still a CliError",
+          issubclass(cli.LocalMode, cli.CliError), True)
+    src = _inspect.getsource(cli.local_reboot)
+    check("the recovery types reboot at that shell",
+          'b"reboot' in src, True)
+    check("and it is the only command it sends",
+          src.count("sendall("), 1)
 
     print("")
     if FAILED:

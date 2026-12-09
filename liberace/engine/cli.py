@@ -39,6 +39,22 @@ TERM_COLS = 4000
 TERM_ROWS = 50
 
 PROMPT = "DolbyCli>"
+# What the hub's shell says when `core_services` - which serves epsh - is not
+# answering it. It drops to a shell of its own with one useful command in it:
+#
+#     Shell server not available. Running in local mode.
+#     Dolby> help
+#     help         Display this text.
+#     ?            Synonym for `help'.
+#     reboot       Reboot the device.
+#     quit         Exit shell.
+#
+# Measured on K0008009 on 2026-12-09, on a unit whose core_services had been
+# restarted and come back unable to serve anything: no password prompt, no
+# epsh, `rebootDevice` over the control channel accepted and ignored - and
+# this shell sitting there offering the one thing that mends all of it.
+LOCAL_MODE = "Shell server not available"
+LOCAL_PROMPT = "Dolby>"
 # Any menu's prompt: a short word ending in '>' on its own at the end. The hub
 # has more than one - `cli-config` opens `cli-config>` - and a unit left in one
 # used to fail the run with a message about passwords.
@@ -109,6 +125,15 @@ class NoPrompt(CliError):
     epsh holds a session for about three minutes after a disconnect and caps how
     many may exist at once, and every further attempt adds another one, so
     retrying hard makes this worse rather than better.
+    """
+
+
+class LocalMode(NoPrompt):
+    """The unit's shell server is not running, so epsh is not there at all.
+
+    Nothing about this gets better by trying again: there is no password
+    prompt to reach and no session slot to wait for. The unit has to be
+    restarted, and its own local shell will do that.
     """
 
 
@@ -319,6 +344,17 @@ class Session:
         for attempt in range(1, self.attempts + 1):
             self._spawn()
             pre = self._read_until(marker=PW_PROMPT, quiet=6.0, total=45)
+            if LOCAL_MODE in pre:
+                # Said in as many words by the unit. Retrying is 645 s spent
+                # on a shell that is not there.
+                self._close_channel()
+                raise LocalMode(
+                    "this unit's shell server is not running: its CLI answered "
+                    "%r and dropped to a local shell with nothing in it but "
+                    "`reboot`. epsh is served by core_services, so nothing "
+                    "needing a shell can work until the unit is restarted - "
+                    "which that local shell can do."
+                    % pre.strip().splitlines()[0][:80])
             if "assword" not in pre:
                 self._close_channel()
                 no_password += 1
@@ -708,3 +744,60 @@ def candidate_passwords(explicit=None, password_file=None):
         if pw not in out:
             out.append(pw)
     return out
+
+
+def local_reboot(host, port=22, user="admin", timeout=60.0):
+    """Restart a unit through the local shell its CLI falls back to.
+
+    The last way in when everything else has gone: the control channel accepts
+    `rebootDevice` and does nothing, epsh is not being served, and there is no
+    agent on the unit to ask. The shell the hub offers instead has exactly one
+    command that is worth anything, and it is the one that mends all of it.
+
+    Returns True when `reboot` was typed at that shell.
+    """
+    _shim()
+    sock = t = ch = None
+    try:
+        sock = socket.create_connection((host, port), timeout=20)
+        t = paramiko.Transport(sock)
+        t.start_client(timeout=25)
+        try:
+            t.auth_none(user)
+        except paramiko.BadAuthenticationType:
+            t.auth_password(user, "")
+        ch = t.open_session(timeout=25)
+        ch.get_pty(term="vt100", width=TERM_COLS, height=TERM_ROWS)
+        ch.invoke_shell()
+        ch.settimeout(1.0)
+        seen = ""
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                chunk = ch.recv(65536)
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+            if not chunk:
+                break
+            seen += chunk.decode("utf-8", "replace")
+            if LOCAL_PROMPT in seen or PW_PROMPT in seen:
+                break
+        if LOCAL_MODE not in seen and LOCAL_PROMPT not in seen:
+            log.debug("no local shell on %s: %r" % (host, seen[-120:]))
+            return False
+        log.info("its CLI is in local mode, whose one command is `reboot`")
+        ch.sendall(b"reboot\n")
+        time.sleep(2)
+        return True
+    except Exception as e:
+        log.debug("could not reach %s's local shell: %s" % (host, e))
+        return False
+    finally:
+        for thing in (ch, t):
+            try:
+                if thing is not None:
+                    thing.close()
+            except Exception:
+                pass

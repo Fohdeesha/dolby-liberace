@@ -1352,6 +1352,14 @@ def a_restart_is_checked_not_announced():
     pr = _i.getsource(job.Job.phase_root)
     check("and the run sits the hold out instead of stopping",
           "if not self._restart(ctl):" in pr and "continue" in pr, True)
+    # The last route, and the one that mends a unit nothing else can reach:
+    # the shell the hub falls back to when core_services is not serving epsh
+    # offers `reboot` and nothing else, and it works.
+    check("the unit's own local shell is the last route tried",
+          src.index("ctl.sh(") < src.index("cli.local_reboot(self.host)"), True)
+    check("and a reboot that came from it counts as working",
+          src.rindex("self.restart_works = True")
+          > src.index("cli.local_reboot(self.host)"), True)
 
     # behaviour, not just shape
     j = job.Job.__new__(job.Job)
@@ -1380,7 +1388,13 @@ def a_restart_is_checked_not_announced():
         # is not there spends the whole timeout and raises out of a caller
         # that is handling CliError.
         empty = Ctl(None)
-        check("but not before an agent has checked in", j._restart(empty), False)
+        was_local = job.cli.local_reboot
+        job.cli.local_reboot = lambda *a, **k: False
+        try:
+            check("but not before an agent has checked in",
+                  j._restart(empty), False)
+        finally:
+            job.cli.local_reboot = was_local
         check("and nothing was queued for it", empty.cmds, [])
         check("and with neither it says no", j._restart(None), False)
     finally:
