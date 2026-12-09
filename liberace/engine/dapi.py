@@ -49,6 +49,19 @@ INVOKE = 6
 SET_PROPERTY = 9
 RESPONSE = 10
 
+# The only calls whose silence means success. Everything else answers, and a
+# call that got no answer is a call sent down a socket that had gone - which
+# `Session` exists to retry and never saw, because nothing raised. Measured on
+# K0008009 by a second audit pass: a `--syslog` run restarted the hub's GUI,
+# which is the process serving this channel, and the first `setParameter` of
+# the seven that put its settings back went into the dead socket and
+# "succeeded". The unit kept the log address for the rest of the day.
+NO_REPLY_IS_FINE = frozenset((
+    "rebootDevice", "factoryResetDevice", "factoryResetDeviceNextboot",
+    "restartProcess", "restartWale", "restartTale", "startWale", "startTale",
+    "killWale", "killTale", "restart", "wake", "sleep",
+))
+
 # never sent, whoever asks
 FORBIDDEN = frozenset((
     "factoryReset", "factoryResetDevice", "factoryResetDeviceNextboot",
@@ -312,9 +325,11 @@ class Dapi:
         try:
             return self._recv(mid, timeout=10).get("data")
         except DapiError:
-            # a call that restarts the unit never answers, which is not an error
             self._note_dead("%s.%s" % (obj, name))
-            return None
+            if name in NO_REPLY_IS_FINE:
+                # these really do take the unit or the channel down
+                return None
+            raise
 
     # ---- parameters -----------------------------------------------------
     @staticmethod
@@ -378,9 +393,18 @@ class Dapi:
         if p.get("changeable") is False and must:
             raise DapiError("this hub says %s cannot be changed" % real)
         rc = self.call("configuration", "setParameter", [real, value])
-        if must and rc not in (0, None):
+        if must and rc != 0:
             raise DapiError("the hub refused %s (%s)" % (real, _rc(rc)))
         return rc
+
+    def read_back(self, name):
+        """What the hub holds for this setting, asked afresh.
+
+        The object model is built when a connection opens, so the only way to
+        see a value this connection has changed is a new one.
+        """
+        with Dapi(self.host, port=self.port, timeout=self.timeout) as d:
+            return d.value(name)
 
     def changeable(self, name):
         """Whether this setting can be written.
@@ -495,6 +519,36 @@ class Session:
 
     def set_value(self, name, value, must=True):
         return self._try("set_value", name, value, must=must)
+
+    def set_and_confirm(self, name, value, tries=2):
+        """Write a setting and read it back on a fresh connection.
+
+        `setParameter` answers 0 to values it then throws away: measured on
+        K0008009, every one of DETRC, TRACE, DEBUG, INFO_VERBOSE3 and
+        INFO_VERBOSE1 replied 0 and the hub logged `Validation of parameter
+        Logging.Level.WAE failed, error is Invalid Enum value` - so every
+        `--syslog` capture this tool has ever taken was at the unit's default
+        levels while the run said it had turned them up. A reply is not a
+        result; only a read-back is, and it has to be on a new connection
+        because the object model is built when one opens.
+
+        Returns True when the hub holds the value afterwards.
+        """
+        for i in range(tries):
+            try:
+                self.set_value(name, value, must=False)
+            except Exception as e:
+                log.debug("%s = %r: %s" % (name, value, e))
+            try:
+                got = self._live().read_back(name)
+            except Exception as e:
+                log.debug("could not read %s back: %s" % (name, e))
+                return False
+            if got == value or str(got) == str(value):
+                return True
+            log.debug("%s reads back %r, not %r (try %d of %d)"
+                      % (name, got, value, i + 1, tries))
+        return False
 
     def call(self, obj, method, args=None):
         return self._try("call", obj, method, args)

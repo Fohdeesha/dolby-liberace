@@ -1525,6 +1525,69 @@ def stock_means_on_everywhere():
 
 
 
+def the_splash_is_proved_not_claimed():
+    """K0005169 had the files, the settings and no splash screen.
+
+    Its hub log, from the run that reported success:
+
+        WALE - Failed to load URL http://127.0.0.1:8080/splash/index.html
+               ERR_ABORTED
+        App status: FAIL_INTERNAL
+
+    Nothing on WAE 67 serves /usr/dolby/data/dcp on 127.0.0.1:8080, and the
+    tool said "shows the splash screen ... on this boot and every one after
+    it" on the strength of two byte counts.
+    """
+    print("")
+    print("the splash screen is proved, not claimed")
+    from liberace.engine import splash as _s
+
+    # the unit is asked to fetch its own page
+    class Ctl:
+        def __init__(self, body):
+            self.body = body
+            self.asked = []
+
+        def sh(self, cmd, **kw):
+            self.asked.append(cmd)
+            return self.body
+
+    good = Ctl("<html>...DVH-SPLASH...</html>")
+    check("a page that comes back is served", _s.served(good)[0], True)
+    check("and it was fetched from the unit itself",
+          _s.URL in good.asked[0], True)
+    check("more than one downloader is tried",
+          good.asked[0].count("||") >= 3, True)
+    check("a page that does not is not", _s.served(Ctl(""))[0], False)
+    check("nor is somebody else's error page",
+          _s.served(Ctl("404 Not Found"))[0], False)
+
+    class Dead:
+        def sh(self, cmd, **kw):
+            raise RuntimeError("the hub went away")
+
+    check("and a unit that cannot be asked is neither", _s.served(Dead())[0], None)
+
+    src = _i2.getsource(_s.leave)
+    check("a unit that cannot serve it gets the file url instead",
+          "url = FILE_URL" in src, True)
+    check("the app status decides what is claimed",
+          'status == "SUCCESS"' in src and 'status == "FAIL_INTERNAL"' in src,
+          True)
+    check("FAIL_INTERNAL is reported as a failure, not a success",
+          src.index('status == "FAIL_INTERNAL"') < src.index("The screen stays as it was"),
+          True)
+    check("and the claim is only made under SUCCESS",
+          src.index('status == "SUCCESS"')
+          < src.index("on this boot and every one after"), True)
+    check("with the app's own word in it",
+          "its app reports " in src, True)
+    point = _i2.getsource(_s.point)
+    check("its three settings are confirmed, not assumed",
+          "set_and_confirm" in point, True)
+
+
+
 def main():
     writers()
     no_agent()
@@ -1552,6 +1615,7 @@ def main():
     a_restart_is_checked_not_announced()
     no_variable_is_written_over_a_rewritten_chip()
     stock_means_on_everywhere()
+    the_splash_is_proved_not_claimed()
     # What the front door does with its arguments. Nothing here starts a run:
     # it checks only which command the arguments resolve to.
     print("\nthe front door")

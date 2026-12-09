@@ -427,8 +427,7 @@ def the_log_settings_cannot_be_put_back_on_after_the_run():
     closing = _i.getsource(_sl.Capture.close)
     check("and the close waits for that thread", "t.join(" in closing, True)
     check("before putting anything back",
-          closing.index("t.join(") < closing.index("for name, value in self.was"),
-          True)
+          closing.index("t.join(") < closing.index("self._set_back("), True)
 
     # And the ending has to describe what happened, not what the flag says.
     out = _i.getsource(_sl.Capture.__exit__)
@@ -473,6 +472,13 @@ def the_log_settings_cannot_be_put_back_on_after_the_run():
             self.wrote.append((n, v))
             return 0
 
+        def set_and_confirm(self, n, v, tries=2):
+            # the real one writes and reads back; this one accepts anything
+            # the fake hub would hold, which is every level
+            self.wrote.append((n, v))
+            self.held[n] = v
+            return True
+
         def close(self):
             pass
 
@@ -498,6 +504,21 @@ def the_log_settings_cannot_be_put_back_on_after_the_run():
           "a reboot resets them anyway" in closing, False)
     check("it says what is really left behind",
           "the address it does not" in closing, True)
+    # Enable before Address: a lost write then leaves the unit quiet rather
+    # than streaming somewhere it should not.
+    check("the enable is turned off before the address changes",
+          "for name in (ENABLE, ADDRESS):" in closing, True)
+    check("and every setting put back is confirmed",
+          "set_and_confirm" in _i.getsource(_sl.Capture._set_back), True)
+    # The levels were never actually raised: setParameter answers 0 to a value
+    # it throws away, so the walk stopped at DETRC on a hub that has no DETRC.
+    arming = _i.getsource(_sl.Capture._arm)
+    check("the levels are confirmed, not assumed",
+          "self.chan.set_and_confirm(name, level)" in arming, True)
+    check("and the ladder carries the names this firmware really has",
+          "VERBOSE1" in _sl.LEVELS, True)
+    check("and a unit that takes none of them is said so",
+          "would not take any of the louder log " in arming, True)
 
 
 

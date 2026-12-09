@@ -53,6 +53,14 @@ from . import blobs, dapi, log
 DIR = "/usr/dolby/data/dcp/splash"
 IMAGE = "splash.jpg"
 URL = "http://127.0.0.1:8080/splash/index.html"
+# The same page opened directly, for a firmware whose own web server does not
+# serve that folder. A `file://` page cannot open the websocket below, so it
+# cannot bring itself to the front - but on a unit whose launcher draws the app
+# full screen anyway, being drawn is the whole of it.
+FILE_URL = "file://" + DIR + "/index.html"
+# A string that is in our page and in nothing else, so fetching the URL from
+# the unit itself says whether the unit can really serve it.
+MARKER = "DVH-SPLASH"
 
 SETUP_DONE = "Device.SetupCompleted"
 APP_URL = "Dvms.HubApp.Url"
@@ -189,6 +197,50 @@ def image_bytes():
         return f.read()
 
 
+def served(ctl, url=URL):
+    """Can the unit itself fetch the page? (True/False, what it said).
+
+    The one thing nobody checked. `put` copied the files, `point` set the
+    settings, and the run said "this unit shows the splash screen ... on this
+    boot and every one after it" on the strength of two byte counts. On
+    K0005169 - WAE 67 - all of that was true and the hub's own log said
+
+        WALE - Failed to load URL http://127.0.0.1:8080/splash/index.html
+               ERR_ABORTED
+        App status: FAIL_INTERNAL
+
+    twice: the files were there, the settings took, and nothing on that
+    firmware serves `/usr/dolby/data/dcp` on 127.0.0.1:8080. Asking the unit
+    to fetch its own URL settles it in one command.
+    """
+    cmd = (" || ".join("%s %s 2>/dev/null" % (w, url) for w in (
+        "busybox wget -T4 -qO-", "/bin/busybox wget -T4 -qO-",
+        "wget -T4 -qO-", "/usr/bin/wget -T4 -qO-", "curl -sk")))
+    try:
+        out = ctl.sh(cmd, timeout=90, check=False) or ""
+    except Exception as e:
+        return None, "%s: %s" % (e.__class__.__name__, e)
+    if MARKER in out:
+        return True, "%d bytes" % len(out)
+    return False, (out.strip()[:120] or "nothing came back")
+
+
+def drawing(host, timeout=25.0):
+    """What the hub says its app is doing, or None.
+
+    `SUCCESS` once the page has loaded; `FAIL_INTERNAL` is what the launcher
+    reports when it has given up on a URL that will not load, which is what
+    K0005169 logged twice after this tool told its operator the splash screen
+    was installed.
+    """
+    try:
+        with dapi.Dapi(host, timeout=timeout) as d:
+            return d.value("Device.App.Status")
+    except Exception as e:
+        log.debug("could not read the app status: %s" % e)
+        return None
+
+
 def put(ctl):
     """Put the picture and its page where the hub will serve them.
 
@@ -224,7 +276,7 @@ def ours(value):
     return bool(text) and (text == URL or "/splash/" in text or "/oob" in text)
 
 
-def point(host, st=None):
+def point(host, st=None, url=URL):
     """Tell the unit to draw the page, remembering what it drew before.
 
     What it had is kept so a restore can put it back: a unit returned to
@@ -246,9 +298,11 @@ def point(host, st=None):
                     continue
                 was[name] = now
             st.set(splash_was=was)
-        for name, value in ((SETUP_DONE, True), (APP_URL, URL), (OOB_URL, URL)):
-            chan.set_value(name, value)
-        for method, args in (("setUrl", [URL]), ("setOobUrl", [URL])):
+        for name, value in ((SETUP_DONE, True), (APP_URL, url), (OOB_URL, url)):
+            if not chan.set_and_confirm(name, value):
+                log.warn("this unit would not take %s = %r, so the picture is "
+                         "not what it will draw" % (name, value))
+        for method, args in (("setUrl", [url]), ("setOobUrl", [url])):
             try:
                 chan.call("appManager", method, args)
             except Exception as e:
@@ -341,6 +395,10 @@ def leave(ctl, host, st=None, revive=None):
     at it is a setting, and a setting needs that channel. On K0005169 the
     channel was refused by the time this ran and the splash screen was the
     third thing in one run to be lost to it.
+
+    Nothing here is claimed any more without evidence. The unit is asked to
+    fetch its own page before the app is pointed at it, and asked what its app
+    is doing afterwards.
     """
     why = None
     try:
@@ -350,8 +408,6 @@ def leave(ctl, host, st=None, revive=None):
             except Exception as e:
                 log.debug("could not mend the control channel: %s" % e)
         why = put(ctl)
-        if why is None:
-            point(host, st)
     except Exception as e:
         why = "%s: %s" % (e.__class__.__name__, e)
     if why is not None:
@@ -359,6 +415,48 @@ def leave(ctl, host, st=None, revive=None):
         log.info("it is unlocked all the same, and comes up to Dolby's own "
                  "screen instead")
         return False
-    log.ok("this unit shows the splash screen instead of Dolby's setup page, "
-           "on this boot and every one after it")
+
+    url = URL
+    ok, said = served(ctl)
+    if ok is False:
+        log.warn("this unit's own web server does not serve %s (%s), so the "
+                 "page cannot load from there - on WAE 67 nothing serves "
+                 "/usr/dolby/data/dcp at all" % (URL, said))
+        log.info("pointing its app straight at the file instead; the picture "
+                 "shows, but it cannot bring itself to the front the way the "
+                 "served page does")
+        url = FILE_URL
+    elif ok is None:
+        log.debug("could not ask the unit to fetch its own page (%s)" % said)
+
+    try:
+        point(host, st, url=url)
+    except Exception as e:
+        log.warn("no splash screen on this unit: %s: %s"
+                 % (e.__class__.__name__, e))
+        return False
+
+    # And what the unit makes of it. SUCCESS once the page has loaded;
+    # FAIL_INTERNAL is the launcher giving up on a URL that will not.
+    status = None
+    for _ in range(6):
+        time.sleep(2.5)
+        status = drawing(host)
+        if status in ("SUCCESS", "FAIL_INTERNAL"):
+            break
+    if status == "SUCCESS":
+        log.ok("this unit shows the splash screen instead of Dolby's setup "
+               "page, on this boot and every one after it (its app reports "
+               "SUCCESS on %s)" % url)
+        return True
+    if status == "FAIL_INTERNAL":
+        log.warn("the picture and the settings are on this unit and its app "
+                 "will not load the page: it reports FAIL_INTERNAL for %s. "
+                 "The screen stays as it was." % url)
+        return False
+    log.ok("the splash screen's picture, page and settings are on this unit "
+           "(%s)" % url)
+    log.info("its app reports %r rather than SUCCESS, so whether the screen "
+             "really changed is not something this run can see"
+             % (status or "nothing"))
     return True

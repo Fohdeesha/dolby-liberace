@@ -33,8 +33,13 @@ ADDRESS = "Logging.RemoteSyslog.Address"
 ENABLE = "Logging.RemoteSyslog.Enable"
 
 # Loudest first: the hub takes whichever of these its own firmware knows, and
-# the enum has changed between builds.
-LEVELS = ("DETRC", "TRACE", "DEBUG", "INFO_VERBOSE3", "INFO_VERBOSE1", "INFO")
+# the enum has changed between builds. Every one of them is *tried* and only a
+# read-back decides - `setParameter` answers 0 to a value it then throws away,
+# so for every release until now this walk stopped at `DETRC`, logged "turned
+# up to DETRC", and left the unit at its default level. Measured on K0008009:
+# of these names it accepts only `INFO`; `VERBOSE1` is the loudest it has.
+LEVELS = ("DETRC", "TRACE", "DEBUG", "INFO_VERBOSE3", "INFO_VERBOSE1",
+          "VERBOSE3", "VERBOSE1", "INFO")
 
 # The parts worth turning up for a unit whose app will not start. WALE is the
 # browser, WAE its engine, UI the launcher, Dev the device layer.
@@ -168,6 +173,17 @@ class Capture:
             log.debug("%s = %r: %s" % (name, value, e))
             return False
 
+    def _set_back(self, name, value):
+        """Put one setting back and make sure it really went back."""
+        want = "" if value is None else value
+        try:
+            if self.chan is None:
+                self.chan = dapi.Session(self.host, timeout=20.0)
+            return bool(self.chan.set_and_confirm(name, want))
+        except Exception as e:
+            log.debug("%s = %r: %s" % (name, want, e))
+            return False
+
     def _arm(self):
         """Tell the unit where to send its log. True once it has taken it."""
         # Checked at every step, not only at the top: `close()` can land while
@@ -211,21 +227,33 @@ class Capture:
                 if ENABLE in was:
                     was[ENABLE] = False
             self.was = was
+        raised = []
         for name in NOISY:
             if name not in self.was:
                 continue
             for level in LEVELS:
-                if self._put(name, level):
+                if self.chan.set_and_confirm(name, level):
                     log.debug("%s turned up to %s (was %r)"
                               % (name, level, self.was[name]))
+                    raised.append(level)
                     break
+            else:
+                log.debug("%s would take none of %s" % (name, ", ".join(LEVELS)))
+        if self.loud and not self._armed:
+            if raised:
+                log.info("the unit's log levels are up to %s"
+                         % ", ".join(sorted(set(raised))))
+            else:
+                log.info("this unit would not take any of the louder log "
+                         "levels, so its log comes at whatever it was set to")
         if self._stop:
             return False
-        if not self._put(ADDRESS, self.target):
+        if not self.chan.set_and_confirm(ADDRESS, self.target):
             log.debug("the unit would not take %s as its log address yet"
                       % self.target)
             return False
-        self._put(ENABLE, True)
+        if not self.chan.set_and_confirm(ENABLE, True):
+            log.debug("the unit took the log address and not the enable")
         self._armed = True
         if self.loud:
             log.ok("the unit's own log is coming to %s and goes into this run's "
@@ -276,7 +304,7 @@ class Capture:
         while not self._stop and not self._armed:
             if self._arm():
                 return
-            if not said and self.loud:
+            if not said and self.loud and not self._stop:
                 said = True
                 log.info("the unit's control channel is not up yet, so its log "
                          "cannot be redirected - still trying, and the log "
@@ -352,9 +380,23 @@ class Capture:
                      "reboot resets the levels; the address it does not. Any "
                      "later run with --syslog puts both back." % self.target)
             self.was = {}
-        for name, value in self.was.items():
-            self._put(name, "" if value is None else value)
+        # `Enable` first, then `Address`: turning it off before the address
+        # changes means a lost write leaves the unit quiet rather than
+        # streaming somewhere. And every one is confirmed, because a write
+        # down a socket that has gone used to report success (B7).
+        left = []
+        for name in (ENABLE, ADDRESS):
+            if name in self.was:
+                value = self.was.pop(name)
+                if not self._set_back(name, value):
+                    left.append(name)
+        for name, value in list(self.was.items()):
+            if not self._set_back(name, value):
+                left.append(name)
         self.was = {}
+        if left:
+            log.warn("this unit would not take back %s, so it is left as this "
+                     "run set it" % ", ".join(sorted(left)))
         if self.chan is not None:
             self.chan.close()
             self.chan = None
