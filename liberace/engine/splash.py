@@ -213,10 +213,39 @@ def put(ctl):
     return None
 
 
-def point(host):
-    """Tell the unit to draw the page."""
+# What Dolby's own firmware points its app at, for a unit going back to
+# stock with no record of what it had. Read off both firmware generations.
+STOCK_URL = "http://app.console.dolbyvoice.com/index.html"
+
+
+def ours(value):
+    """Is this app URL one this tool left behind rather than the unit's own?"""
+    text = str(value or "")
+    return bool(text) and (text == URL or "/splash/" in text or "/oob" in text)
+
+
+def point(host, st=None):
+    """Tell the unit to draw the page, remembering what it drew before.
+
+    What it had is kept so a restore can put it back: a unit returned to
+    stock and still showing this tool's picture is the same mistake as one
+    that says "unlocked" and is not.
+    """
     chan = dapi.Session(host, timeout=25.0)
     try:
+        if st is not None:
+            was = dict(st.get("splash_was") or {})
+            for name in (SETUP_DONE, APP_URL, OOB_URL):
+                if name in was:
+                    continue
+                try:
+                    now = chan.value(name)
+                except Exception:
+                    continue
+                if name != SETUP_DONE and ours(now):
+                    continue
+                was[name] = now
+            st.set(splash_was=was)
         for name, value in ((SETUP_DONE, True), (APP_URL, URL), (OOB_URL, URL)):
             chan.set_value(name, value)
         for method, args in (("setUrl", [URL]), ("setOobUrl", [URL])):
@@ -255,13 +284,62 @@ def bring_forward(host, tries=6, gap=5.0):
     return False
 
 
-def leave(ctl, host):
+def take_away(ctl, host, st=None):
+    """Remove the picture and point the app back. Never raises.
+
+    Part of a restore rather than a tidy-up: the one thing worse than a unit
+    that still shows Dolby's screen is one that is back to stock and shows
+    this tool's picture instead.
+    """
+    try:
+        ctl.sh("rm -rf %s" % DIR, timeout=60, check=False)
+    except Exception as e:
+        log.debug("could not remove %s: %s" % (DIR, e))
+    was = dict((st.get("splash_was") or {})) if st is not None else {}
+    try:
+        chan = dapi.Session(host, timeout=20.0)
+    except Exception as e:
+        log.debug("no control channel to put the app back with: %s" % e)
+        return False
+    left = {}
+    try:
+        for name in (APP_URL, OOB_URL, SETUP_DONE):
+            if name in was:
+                value = was[name]
+            elif name == SETUP_DONE:
+                continue
+            else:
+                value = STOCK_URL if name == APP_URL else ""
+            try:
+                chan.set_value(name, "" if value is None else value)
+            except Exception as e:
+                left[name] = value
+                log.debug("%s stayed as this tool set it: %s" % (name, e))
+        for method, args in (("setUrl", [was.get(APP_URL) or STOCK_URL]),
+                             ("setOobUrl", [was.get(OOB_URL) or ""])):
+            try:
+                chan.call("appManager", method, args)
+            except Exception as e:
+                log.debug("appManager.%s: %s" % (method, e))
+    finally:
+        chan.close()
+    if st is not None:
+        st.set(splash_was={}, splash=False)
+    if left:
+        log.warn("this unit may still be pointing at this tool's page (%s)"
+                 % ", ".join(sorted(left)))
+        return False
+    log.ok("the splash screen is off this unit and its app points where it did")
+    return True
+
+
+def leave(ctl, host, st=None):
     """Leave the unit showing the picture. Never raises, never fails a run."""
     why = None
     try:
         why = put(ctl)
         if why is None:
-            point(host)
+            point(host, st)
     except Exception as e:
         why = "%s: %s" % (e.__class__.__name__, e)
     if why is not None:

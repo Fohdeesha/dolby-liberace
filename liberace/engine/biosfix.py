@@ -38,6 +38,14 @@ STOCK_ADMIN_HASH = bytes.fromhex("3350a1792864de2eb4d4452044b7bdefc826e4d5")
 AMITSE_GUID = "B1DA0ADF-4F77-4070-A88E-BFFE1C60529A"
 SETUP_GUID = "899407D7-99FE-43D8-9A21-79EC328CAC21"
 
+# The length each record has on the firmware this tool was built against, and
+# which it has to have for the offsets inside it to mean anything. A record
+# that matches by name and not by length is a different build's, and the one
+# thing that must never happen then is editing it anyway: the bytes at those
+# offsets would be something else entirely. It is skipped and counted, because
+# skipping it in silence is what made an untouched unit read as already fixed.
+RECORD_LENGTHS = {"Setup": 0x104F, "AMITSESetup": 0x8D, "SecureBootSetup": 7}
+
 # Variables that hold TPM state. Nothing here may be modified: the rootfs key for the
 # eMMC lives in the TPM's own NV (index 0x1d01b72) and a clear would destroy it.
 TPM_VARS = ("TPMPERBIOSFLAGS", "AMITCGPPIVAR", "TpmServFlags", "TcgInternalSyncFlag")
@@ -105,7 +113,10 @@ def find_nvram_stores(img):
 def patch_nvram(img, keep_bios_lock, keep_pk):
     counts = {"AMITSESetup": 0, "SecureBootSetup": 0, "Setup.BiosLock": 0,
               "stock_hash_cleared": 0, "PK.invalidated": 0, "FactoryKeyProvision": 0,
-              "PK.entries": 0, "PK.valid": 0}
+              "PK.entries": 0, "PK.valid": 0,
+              # records this build lays out differently, which the fix cannot
+              # reach into and does not pretend to have
+              "other_length": 0}
     log = []
     touched = set()
 
@@ -169,6 +180,19 @@ def patch_nvram(img, keep_bios_lock, keep_pk):
                         log.append(f"Setup entry {e:#x}: BIOS Lock {img[ds + 0x8E2]} -> 0")
                     put(ds + 0x8E2, 0)
                     counts["Setup.BiosLock"] += 1
+                elif dlen != RECORD_LENGTHS.get(name):
+                    # Named right, a different size: the offsets this fix
+                    # edits point at something else inside it, so nothing in
+                    # it is touched. Not a verdict on its own - this unit has
+                    # a six-byte `Setup` beside its two real ones - but it is
+                    # the explanation when a whole kind is missing.
+                    counts["other_length"] += 1
+                    counts["%s.other_length" % name] = (
+                        counts.get("%s.other_length" % name, 0) + 1)
+                    log.append(
+                        f"{name} entry {e:#x} is {dlen} bytes, not the "
+                        f"{RECORD_LENGTHS[name]} this fix edits, so nothing in "
+                        f"it was changed")
 
     stores = find_nvram_stores(img)
     if not stores:

@@ -50,6 +50,7 @@ Process should take a little less than 10 minutes. Next to the exe/binary you ra
 - Updates CPU microcode 0xC2 (2017) to 0xF0 (2021)
 - Sets a one-shot USB-first boot preference, so the next boot is your desired USB drive (OS installer etc)
 - Replaces Dolby's "connect your conference phone" screen with our splash, on every boot, scaled to fit whatever display you have
+- Has the unit record that it was unlocked, so a later `scan` says which boxes are done without logging into any of them
 
 It saves the unit's own 16 MB BIOS beside the program before writing anything
 and reads every byte back off the chip afterwards to verify the run. It never touches the ME, the
@@ -106,7 +107,7 @@ On `unlock`, which is the one you'll run:
 | `--password PW` | a CLI password to try, if the unit isn't on the factory one |
 | `--serial K000xxxx` | the serial, if its certificate can't be read |
 | `--fetch WAY` | make the hub download one particular way (`busybox`, `wget`, `shell`, `curl`, `python`). It tries all of them by itself, so this is only for finding out which ones a unit can do |
-| `--flag-path PATH` | where the unit keeps the browser's switch file. It reads that off the unit itself, so this is only for a firmware that will not say |
+| `--flag-path PATH` | where the unit keeps the browser's switch file. It works that out from the web engine the unit reports and from the unit's own launcher script, so this is only for a firmware that will not say |
 | `--bring-python` | send the Python it carries even to a unit that has one. A firmware with none gets it anyway |
 
 `--debug` and `--log FILE` work on every command. `scan` takes `--subnet
@@ -128,7 +129,7 @@ you want to check it yourself
 
     for f in tests/test_*.py; do python -I "$f"; done
 
-Ten suites, no hardware or network. One that needs a unit:
+Eleven suites, no hardware or network. One that needs a unit:
 
     python -I tests/cycle.py HOST REFERENCE.bin 3
 

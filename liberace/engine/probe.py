@@ -328,6 +328,19 @@ def look_around(host, passwords):
     return got
 
 
+def _wae(host):
+    """Which web engine this unit runs, with no credentials. None if it will
+    not say."""
+    try:
+        if not dapi.reachable(host, timeout=3.0):
+            return None
+        with dapi.Dapi(host, timeout=10.0) as d:
+            return d.value("Device.WAEVersion")
+    except Exception as e:
+        log.debug("could not read the web engine version: %s" % e)
+        return None
+
+
 def _scratch():
     """Where a run's own temporary files go: never the user's temp folder.
 
@@ -490,8 +503,11 @@ def run(host, passwords, seconds=75, out=None, only=None, fresh=True):
     seen = {}
     looked = False
     # The path the payload has to be written to. Taken from the unit itself
-    # the moment it will say, rather than assumed for every round.
-    flag = control.FLAG_PATH
+    # the moment it will say, rather than assumed for every round - and the
+    # unit says which web engine it runs before anything is armed, which is
+    # the whole question: each generation's wal-e reads a different file, and
+    # a round pointed at the other one means nothing at all.
+    flag = control.flag_path_for_wae(_wae(host)) or control.FLAG_PATH
     with syslog.Capture(host, on_line=lines.append, loud=True) as cap:
         # A serve directory of its own: `Control` falls back to the working
         # directory, which once left the page it serves sitting in the repo.

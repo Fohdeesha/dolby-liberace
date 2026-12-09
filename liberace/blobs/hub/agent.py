@@ -89,6 +89,9 @@ def msr(index, cpu=0):
         return struct.unpack("<Q", f.read(8))[0]
 
 
+_PYTHON_CMD = []
+
+
 def python_cmd():
     """How to start this interpreter again, as a shell command.
 
@@ -99,8 +102,12 @@ def python_cmd():
     have, and anything that starts another copy has to do the same.
 
     Every candidate is tried rather than reasoned about, because the answer
-    decides whether the writer runs at all.
+    decides whether the writer runs at all - and worked out once, because it
+    cannot change while this process lives and `facts()` is asked by the
+    check-in, by every liveness probe and before every BIOS_CNTL read.
     """
+    if _PYTHON_CMD:
+        return _PYTHON_CMD[0]
     exe = sys.executable or "python3"
     tries = []
     try:
@@ -120,9 +127,11 @@ def python_cmd():
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             p.communicate()
             if p.returncode == 0:
+                _PYTHON_CMD.append(cmd)
                 return cmd
         except Exception:
             continue
+    _PYTHON_CMD.append("python3")
     return "python3"
 
 
@@ -420,6 +429,14 @@ if __name__ == "__main__":
     if "--foreground" not in sys.argv:
         daemonise()
     if not claim_slot():
+        # Another agent of this run already holds the slot. Said out loud:
+        # exiting quietly looks, from off the unit, exactly like a payload
+        # that cannot run, and the run then waits out its whole patience and
+        # reports the agent as starting and dying.
+        try:
+            get("/m/agentlive", timeout=10)
+        except Exception:
+            pass
         sys.exit(0)
     try:
         serve()

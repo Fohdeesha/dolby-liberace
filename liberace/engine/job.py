@@ -250,6 +250,15 @@ class Job:
         self.last_payload = None
         # a download the walk has fallen back to, over the option
         self.fetch_override = None
+        # the unit's own log, while --syslog is collecting it, so the levels
+        # can be put back after a restart takes them away
+        self._hublog = None
+        # what the hub had done for us when the payload was last written, and
+        # which browser was holding the debugging port at that moment. Both
+        # are counted for the whole run, so a second attempt needs the line
+        # drawn where it began.
+        self._progress_was = (0, 0, 0, 0)
+        self._browser_was = None
 
     # ---- small helpers --------------------------------------------------
     def step(self, name):
@@ -515,7 +524,18 @@ class Job:
                 # nothing - so the other known path is the cheapest thing
                 # left to try, and it needs nothing from the unit.
                 if self.hint in (None, "children") and others:
-                    nxt = others.pop(0)
+                    known = control.flag_path_for_wae(self.st.get("wae"))
+                    if known and known == self.flag_path:
+                        # That walk is for a firmware nobody has seen. This
+                        # unit has named its own web engine, and which file
+                        # each generation's wal-e reads was taken out of the
+                        # binaries - so arming the other one would be
+                        # replacing an answer with a guess.
+                        log.info("this unit's web engine is %s, which reads %s "
+                                 "- the path is right, so the silence is "
+                                 "something else" % (self.st.get("wae"), known))
+                        others = []
+                    nxt = others.pop(0) if others else self.flag_path
                     while others and nxt == self.flag_path:
                         nxt = others.pop(0)
                     if nxt != self.flag_path:
@@ -568,7 +588,7 @@ class Job:
                 except dapi.DapiError as de:
                     log.fail("the restart failed: %s" % de)
                     break
-                if not wait_for_reboot(self.host):
+                if not self._back_up():
                     log.warn("it did not come back on tcp/22 in time")
                 self._wait_until_ready()
                 self.st.set(cli_closed_at=None)
@@ -617,7 +637,14 @@ class Job:
     # that epsh belongs to is still starting - so waiting on the port is what
     # made a fresh reboot look like it still had its slots full. The uptime is
     # readable over the control channel for nothing, which beats guessing.
-    READY_UPTIME = 120
+    #
+    # Measured on K0008009 on 2026-12-09, which nobody had done: tcp/22
+    # answered 46 s after the restart was asked for, and epsh gave a prompt in
+    # 1.3 s at 48 s of uptime and 1.1 s at 75 s. This was 120, which cost a
+    # cold run up to 72 s of silence - 70 s of K0005169's 11:58 run. 60 keeps
+    # a little margin, and being early costs one session attempt rather than
+    # the run: the quick ladder tries again 20 s later.
+    READY_UPTIME = 60
 
     # How long a control channel that is actively refusing gets before the
     # run stops waiting for it. Long enough to cover core_services coming up
@@ -669,10 +696,20 @@ class Job:
                 log.info("the hub has been up %ds, which is long enough to take a "
                          "shell session" % up)
                 return True
-            if up is not None and not said:
-                log.info("the hub has been up %ds; waiting until %ds before asking it "
-                         "for a shell" % (up, self.READY_UPTIME))
-                said = True
+            if up is not None:
+                # Worked out from here rather than asked again. The hub builds
+                # its object model when a connection opens and pushes changes
+                # as messages this client skips, so asking the same channel
+                # again answers with the number it had at the start - for
+                # ever (measured on K0008009 on 2026-12-09, including after a
+                # fresh INIT on the same socket). The uptime advances with the
+                # clock, so one read says exactly how long is left.
+                left = min(self.READY_UPTIME - up, limit - (time.time() - start))
+                if left > 0:
+                    log.info("the hub has been up %ds; waiting %ds more before "
+                             "asking it for a shell" % (up, left))
+                    time.sleep(left + 1)
+                return True
             time.sleep(5)
         if said:
             log.warn("it never reported being up %ds; trying anyway"
@@ -683,7 +720,7 @@ class Job:
         return False
 
 
-    def _login(self):
+    def _login(self, quick=None):
         """A logged-in CLI session, setting the password ourselves if we must.
 
         A unit whose fleet changed `Authentication.Local.Admin` used to be a
@@ -700,7 +737,8 @@ class Job:
         # in under a minute and is the cure anyway. So fail fast and let
         # phase_root restart it. Without the channel, the long ladder is all
         # there is.
-        quick = dapi.reachable(self.host)
+        if quick is None:
+            quick = dapi.reachable(self.host)
         tries, ladder = (2, (20, 30)) if quick else (None, None)
         if quick:
             log.debug("the control channel is there, so the shell gets two quick tries "
@@ -774,8 +812,8 @@ class Job:
         self.st.set(serial=serial, serial_id=sid)
         return sid
 
-    def _session(self):
-        session, password = self._login()
+    def _session(self, quick=None):
+        session, password = self._login(quick=quick)
         session.on_close = lambda: self.st.set(cli_closed_at=time.time())
         self.st.set(cli_password=password)
         return session
@@ -807,104 +845,161 @@ class Job:
             log.info("turning developer mode on")
             sess.run("system poweruser devtools enable", total=40, require=False)
 
+    def _store_switch(self, ctl, sess, pay):
+        """Write the payload into the switch file and check what was stored.
+
+        Everything here is on an open session, and the read-back is also what
+        makes the launcher run it: measured twice, with the wait set to 150 s
+        and to 60 s, the agent's first fetch landed 3.3 s and 5.7 s after this
+        command - following the command, not the switch being set and not the
+        restart.
+        """
+        self._progress_was = ctl_progress(ctl)
+        out = sess.run("devtools set-cmdline-switch %s" % cli.quote_arg(pay),
+                       total=self.SET_WAIT, require=False)
+        if out.strip():
+            log.debug("set-cmdline-switch said: %s" % out.strip()[:200])
+        self.st.set(payload_set=True)
+        self.asked_for_an_agent = False
+        stored = None
+        try:
+            stored = _switch_value(sess.run("devtools show-cmdline-switch",
+                                            total=self.READ_WAIT,
+                                            require=False))
+        except cli.CliError as e:
+            log.debug("could not read the switch back: %s" % e)
+        if stored is None:
+            # Worth a second session rather than a shrug: on one unit this
+            # read failed every single run, and nothing else says whether
+            # the hub stored what it was given.
+            log.info("could not read the payload back; trying once more on a "
+                     "fresh session")
+            stored = self._read_switch_again()
+            if stored is None:
+                log.warn("still could not read the payload back, so carrying "
+                         "on without knowing whether it was stored whole")
+        verdict = readback_verdict(pay, stored)
+        if verdict == "whole":
+            log.ok("the payload read back whole (%d characters)" % len(stored))
+        elif verdict == "shown":
+            log.ok("the payload read back as far as this command shows (%d of "
+                   "%d characters; it does not display the rest)"
+                   % (len(stored), len(pay)))
+        elif verdict == "short":
+            # A session one reply behind hands back the previous command's
+            # output, which reads exactly like a truncated file - measured
+            # on K0005169, whose CLI took over 30 s to answer. So this is
+            # read again on a session that has sent nothing yet before a
+            # run is stopped over it.
+            again = self._read_switch_again()
+            if readback_verdict(pay, again) in ("whole", "shown"):
+                log.ok("it reads back whole on a fresh session (%d "
+                       "characters), so the first read was the session "
+                       "being behind rather than the file" % len(again))
+            else:
+                self.fail(
+                    "the hub kept only %d of the payload's %d characters "
+                    "and dropped the rest, which removes the part that "
+                    "hands the process back to the GUI. Nothing has been "
+                    "written to the unit." % (len(stored), len(pay)))
+        elif verdict == "empty":
+            log.warn("the hub says it has no command-line switch set at all, "
+                     "right after being given one. Carrying on, because the "
+                     "unit itself is the only thing that can settle it")
+        elif verdict == "other":
+            # One more read on a fresh session before giving up on the
+            # run. A slow unit's CLI hands back the previous command's
+            # output - `system netstat -> h5bcb32` on K0005169 - and that
+            # reads exactly like a hub that stored the wrong thing, while
+            # the file itself is fine. A second session cannot be one
+            # reply behind, because it has sent nothing yet.
+            log.warn("the hub read back something that is not the payload; "
+                     "reading it again on a fresh session before giving up")
+            again = self._read_switch_again()
+            if readback_verdict(pay, again) in ("whole", "shown"):
+                log.ok("it reads back right on a fresh session (%d "
+                       "characters), so the first read was the session "
+                       "being behind rather than the file" % len(again))
+            else:
+                log.fail("the hub stored something other than the payload")
+                log.fail("  wanted: %s" % pay)
+                log.fail("  stored: %s" % stored)
+                if again is not None and again != stored:
+                    log.fail("  and on a second read: %s" % again)
+                self.fail("not going on")
+        return verdict
+
+    def _early_look(self, ctl, since):
+        """(what the browser is doing, a switch file this unit names instead).
+
+        Asked while the CLI session is still open, because the one silence
+        another write can mend - a payload pointing its shell at a file this
+        firmware does not have - was being found after the session closed, and
+        writing again then cost the hold epsh puts on a slot it has used:
+        about 90 s, measured, for a write already paid for.
+
+        Everything here is read over the browser's own debugging port: no
+        root, nothing executed, nothing changed on the unit.
+        """
+        where = self._browser_took_it(ctl, since)
+        if where != "live" or self._landed(ctl, since):
+            return where, None
+        if ctl.wait_hello(timeout=self.QUIET_BEFORE_ASKING, since=since,
+                          hint_after=self.QUIET_BEFORE_ASKING + 1):
+            return "ran", None
+        if ctl.gave_up or self._ran_since(ctl):
+            return where, None
+        # Kept for the waiting machine, which asks the same question once the
+        # session has closed: on a wrong path the browser has no page to read
+        # a file with, and asking twice is four identical refusals in the log
+        # for one answer.
+        self._launcher_said = self._path_from_launcher(ctl)
+        return where, self._launcher_said[0]
+
     def _cli_set_payload(self, ctl, pay, shape="renderer"):
         """Set the one thing only the CLI can set, then wait for root."""
         since = time.time()
         self._wait_out_last_session()
+        # What is behind the debugging port before anything is written. A run
+        # given up half way leaves the browser holding that port with an
+        # earlier command line on it, and from off the unit that answers
+        # exactly like the one that has just read this run's file.
+        self._browser_was = control.browser_id(self.host, CDP_PORT)
+        if self._browser_was:
+            log.debug("a browser already answers tcp/%d, so only a different "
+                      "one proves this run's switch was read" % CDP_PORT)
+        where = None
+        looked = False
+        self._launcher_said = None
         with self._session() as sess:
             log.ok("logged into the CLI")
-            # the switch restarts the GUI too, and the agent checking in is the
-            # proof it was stored, so its reply is not waited for either
-            out = sess.run("devtools set-cmdline-switch %s" % cli.quote_arg(pay),
-                           total=self.SET_WAIT, require=False)
-            if out.strip():
-                log.debug("set-cmdline-switch said: %s" % out.strip()[:200])
-            self.st.set(payload_set=True)
-            self.asked_for_an_agent = False
-            # Either the GUI restarts and runs this within a minute or it is
-            # not going to on its own, so the first wait is short and a
-            # restart - which does make it take effect - is the next move
-            # rather than the last resort.
-            # Read it straight back. This checks the hub stored what we sent,
-            # and it is also what makes the GUI run it: measured twice, with
-            # the wait set to 150 s and to 60 s, the agent's first fetch landed
-            # 3.3 s and 5.7 s after this command - following the command, not
-            # the switch being set and not the restart. Doing it here instead
-            # of after the wait means the wait is spent on an agent already on
-            # its way, and a payload stored wrong is caught before the wait
-            # rather than after it.
-            stored = None
-            try:
-                stored = _switch_value(sess.run("devtools show-cmdline-switch",
-                                                total=self.READ_WAIT,
-                                                require=False))
-            except cli.CliError as e:
-                log.debug("could not read the switch back: %s" % e)
-            if stored is None:
-                # Worth a second session rather than a shrug: on one unit this
-                # read failed every single run, and nothing else says whether
-                # the hub stored what it was given.
-                log.info("could not read the payload back; trying once more on a "
-                         "fresh session")
-                try:
-                    with self._session() as s2:
-                        stored = _switch_value(
-                            s2.run("devtools show-cmdline-switch",
-                                   total=self.READ_WAIT, require=False))
-                except cli.CliError as e:
-                    log.warn("still could not read the payload back (%s), so "
-                             "carrying on without knowing whether it was stored "
-                             "whole" % e)
-            verdict = readback_verdict(pay, stored)
-            if verdict == "whole":
-                log.ok("the payload read back whole (%d characters)" % len(stored))
-            elif verdict == "shown":
-                log.ok("the payload read back as far as this command shows (%d of "
-                       "%d characters; it does not display the rest)"
-                       % (len(stored), len(pay)))
-            elif verdict == "short":
-                # A session one reply behind hands back the previous command's
-                # output, which reads exactly like a truncated file - measured
-                # on K0005169, whose CLI took over 30 s to answer. So this is
-                # read again on a session that has sent nothing yet before a
-                # run is stopped over it.
-                again = self._read_switch_again()
-                if readback_verdict(pay, again) in ("whole", "shown"):
-                    log.ok("it reads back whole on a fresh session (%d "
-                           "characters), so the first read was the session "
-                           "being behind rather than the file" % len(again))
-                else:
-                    self.fail(
-                        "the hub kept only %d of the payload's %d characters "
-                        "and dropped the rest, which removes the part that "
-                        "hands the process back to the GUI. Nothing has been "
-                        "written to the unit." % (len(stored), len(pay)))
-            elif verdict == "empty":
-                log.warn("the hub says it has no command-line switch set at all, "
-                         "right after being given one. Carrying on, because the "
-                         "unit itself is the only thing that can settle it")
-            elif verdict == "other":
-                # One more read on a fresh session before giving up on the
-                # run. A slow unit's CLI hands back the previous command's
-                # output - `system netstat -> h5bcb32` on K0005169 - and that
-                # reads exactly like a hub that stored the wrong thing, while
-                # the file itself is fine. A second session cannot be one
-                # reply behind, because it has sent nothing yet.
-                log.warn("the hub read back something that is not the payload; "
-                         "reading it again on a fresh session before giving up")
-                again = self._read_switch_again()
-                verdict = readback_verdict(pay, again)
-                if verdict in ("whole", "shown"):
-                    log.ok("it reads back right on a fresh session (%d "
-                           "characters), so the first read was the session "
-                           "being behind rather than the file" % len(again))
-                else:
-                    log.fail("the hub stored something other than the payload")
-                    log.fail("  wanted: %s" % pay)
-                    log.fail("  stored: %s" % stored)
-                    if again is not None and again != stored:
-                        log.fail("  and on a second read: %s" % again)
-                    self.fail("not going on")
+            for round_no in (1, 2):
+                self._store_switch(ctl, sess, pay)
+                if round_no > 1:
+                    # Nothing is going to make the browser read this one by
+                    # itself: the launcher restarts it when the CLI is logged
+                    # into, and that happened before the first write. So it
+                    # is asked, which costs one call and saves the whole
+                    # browser wait twice over.
+                    self._restart_browser(self._browser_was)
+                where, named = self._early_look(ctl, since)
+                looked = True
+                if not named or round_no == 2:
+                    break
+                was = self.flag_path
+                self.flag_found = named
+                self.st.set(flag_path=named)
+                log.warn("the payload told its shell to run %s, and this unit "
+                         "keeps that file at %s - so writing it again with "
+                         "that path, on the session already open" % (was, named))
+                ctl.forget_marks()
+                self._browser_was = control.browser_id(self.host, CDP_PORT)
+                since = time.time()
+                pay = ctl.payload(cdp_port=0 if self.opt.no_cdp else CDP_PORT,
+                                  gui=GUI_BINARY, shape=shape, flag_path=named,
+                                  fetch=self.fetch)
+                self.last_payload = pay
+                where, looked = None, False
 
         # The session is closed here on purpose. epsh keeps a slot for about
         # three minutes after one is used and allows only a few at once, and
@@ -913,7 +1008,7 @@ class Job:
         # makes the next session harder to get. A session that was still open
         # while the hub restarted its GUI has been seen to hold a slot until
         # the unit was power-cycled.
-        facts = self._await_root(ctl, since)
+        facts = self._await_root(ctl, since, where=where, looked=looked)
         if not facts:
             why = self._why_no_agent(ctl)
             if (self.hint in ("shape", "children")
@@ -955,26 +1050,52 @@ class Job:
     # silence past this is a payload that is not going to run as it stands.
     QUIET_BEFORE_ASKING = 30
 
-    def _browser_took_it(self, ctl, since, limit=None):
-        """Wait until the hub's browser answers on the debugging port.
+    def _ran_since(self, ctl, unknown=False):
+        """Has anything of ours run since the payload was last written?
+
+        The counters are kept for the whole run - they are what answers the
+        firewall question - so a second attempt was reading the first one's
+        fetches as its own and skipping the one thing that mends it. A run
+        starts with the snapshot at nothing-has-happened, which is true, and
+        `unknown` is only for a caller reached without one.
+        """
+        was = getattr(self, "_progress_was", None)
+        if was is None:
+            return unknown
+        return ctl_progress(ctl) != was
+
+    def _browser_took_it(self, ctl, since, limit=None, stale=False):
+        """Wait until a browser that was not there before answers the port.
 
         That port is in the payload and nothing else on the unit opens it, so
-        a browser answering there is the browser saying it read the switch
-        file. Returns "ran" when something of ours has already run (better
-        news still), "live", or None.
+        a *new* browser answering there is the browser saying it read the
+        switch file. The one that was already there says nothing: it is
+        running an earlier command line, and on K0005169 it was there at the
+        start of two runs, answering `/json/new` with an HTTP 500.
+
+        Returns "ran" when something of ours has already run (better news
+        still), "live", or None.
         """
         limit = self.BROWSER_WAIT if limit is None else limit
+        was = None if stale else getattr(self, "_browser_was", None)
         start = time.time()
         said = False
+        held = 0
         while time.time() - start < limit:
-            if self._landed(ctl, since) or ctl.script_fetches or ctl.stages:
+            if self._landed(ctl, since) or self._ran_since(ctl):
                 return "ran"
-            which = control.browser_answers(self.host, CDP_PORT)
-            if which:
+            which = control.browser_id(self.host, CDP_PORT)
+            if which and which != was:
                 log.ok("the hub's browser is running our command line (tcp/%d "
-                       "answers as %s), so the switch has taken effect"
-                       % (CDP_PORT, which))
+                       "answers as a browser that was not there before), so "
+                       "the switch has taken effect" % CDP_PORT)
                 return "live"
+            if which:
+                held += 3
+                if held == 21:
+                    log.info("the browser on tcp/%d is the one that was already "
+                             "there, so it has an earlier command line - "
+                             "waiting for the launcher to replace it" % CDP_PORT)
             if not said and time.time() - start > 20:
                 said = True
                 log.info("waiting for its browser to come back with the switch "
@@ -1024,7 +1145,7 @@ class Job:
             return None, read_any
         return named, read_any
 
-    def _restart_browser(self):
+    def _restart_browser(self, stale=None):
         """Start the hub's browser again, which is what re-reads the switch file.
 
         One call over the unit's own control channel: no shell session, no
@@ -1034,12 +1155,17 @@ class Job:
         CLI login and the switch was written 3.2 s in. Half a second the other
         way and that browser reads the file as it was.
 
-        Only ever asked for when no browser answers the debugging port: on
-        WAE 67 a restart asked for while one is coming up leaves two of them
-        fighting over that port, and the live one then has none.
+        Only ever asked for when no browser worth having answers the
+        debugging port: on WAE 67 a restart asked for while one is coming up
+        leaves two of them fighting over that port, and the live one then has
+        none. `stale` is the browser that was there before the switch was
+        written, if one was: that one is running an earlier command line, and
+        replacing it is the whole point.
         """
-        if control.browser_answers(self.host, CDP_PORT):
-            log.debug("a browser already answers, so it is left alone")
+        now = control.browser_id(self.host, CDP_PORT)
+        if now and (stale is None or now != stale):
+            log.debug("a browser that was not there before already answers, so "
+                      "it is left alone")
             return False
         if not dapi.reachable(self.host, timeout=3.0):
             log.debug("no control channel, so the browser cannot be restarted")
@@ -1054,7 +1180,7 @@ class Job:
                  "switch file")
         return True
 
-    def _await_root(self, ctl, since):
+    def _await_root(self, ctl, since, where=None, looked=False, rebooted=False):
         """Wait for the payload to land root, mending what can be mended.
 
         Four things can be wrong once the payload is stored, and each has its
@@ -1068,30 +1194,37 @@ class Job:
           it ran and said why it stopped          stop waiting, say so
 
         The unit is only restarted when nothing of ours has ever run and a
-        browser restart has already been tried. A reboot was the second move
-        here, and on K0005169 it threw away a payload that had demonstrably
-        run and then waited 390 s on a unit that was never going to answer.
+        browser restart has already been tried - and a restart is not the end
+        of this either. On K0005169 a reboot with the payload stored ran
+        nothing at all, and the run then waited 390 s on a unit that had
+        already said everything it was going to, so the whole of this runs
+        again once it is back.
         """
-        where = self._browser_took_it(ctl, since)
         if where is None:
-            log.warn("its browser has not come back with our switch, so either "
-                     "the launcher restarted it before the file was written or "
-                     "it did not read the file")
-            if self._restart_browser():
-                where = self._browser_took_it(ctl, since)
+            where = self._browser_took_it(ctl, since)
+            if where is None:
+                log.warn("its browser has not come back with our switch, so either "
+                         "the launcher restarted it before the file was written or "
+                         "it did not read the file")
+                if self._restart_browser(getattr(self, "_browser_was", None)):
+                    where = self._browser_took_it(ctl, since)
         if self._landed(ctl, since):
             return ctl.facts
         if where == "live":
             # A live browser with our port open and nothing run yet is the one
             # state where reading the unit's own files is both possible and
             # worth the ten seconds.
-            facts = ctl.wait_hello(timeout=self.QUIET_BEFORE_ASKING,
-                                   since=since,
-                                   hint_after=self.QUIET_BEFORE_ASKING + 1)
-            if facts:
-                return facts
-            if not ctl.gave_up and not ctl.script_fetches:
-                named, read_any = self._path_from_launcher(ctl)
+            if not looked:
+                facts = ctl.wait_hello(timeout=self.QUIET_BEFORE_ASKING,
+                                       since=since,
+                                       hint_after=self.QUIET_BEFORE_ASKING + 1)
+                if facts:
+                    return facts
+            if not ctl.gave_up and not self._ran_since(ctl):
+                if looked and getattr(self, "_launcher_said", None) is not None:
+                    named, read_any = self._launcher_said
+                else:
+                    named, read_any = self._path_from_launcher(ctl)
                 if not named and not read_any and not control.has_page(
                         self.host, CDP_PORT):
                     # The switch reached the browser - it opened the port we
@@ -1137,7 +1270,7 @@ class Job:
         # restart its browser, and a run that never needed it should not pay
         # that - which is every run on a unit whose GPU process takes the
         # payload.
-        if not ctl.script_fetches and not control.has_page(self.host, CDP_PORT):
+        if not self._ran_since(ctl) and not control.has_page(self.host, CDP_PORT):
             self._make_it_draw(ctl)
             facts = ctl.wait_hello(timeout=self.PAYLOAD_WAIT, since=since)
             if facts:
@@ -1149,6 +1282,10 @@ class Job:
         facts = ctl.wait_hello(timeout=15, since=since)
         if facts:
             return facts
+        if rebooted:
+            log.info("the unit has already been restarted once in this "
+                     "attempt, so there is nothing left for another one to do")
+            return None
         if ctl.reached_us():
             # The hub has opened a connection to this computer, so the network
             # is not the problem and a reboot would set the same payload going
@@ -1162,7 +1299,7 @@ class Job:
                  "restarting the unit so it starts with it in place")
         if not self._restart():
             return None
-        if not wait_for_reboot(self.host):
+        if not self._back_up():
             log.warn("it did not come back on tcp/22 in time")
         # An agent that checked in between asking for the restart and the unit
         # going down is already dead. Seen on 2026-12-05: the GUI ran the
@@ -1170,13 +1307,11 @@ class Job:
         # agent's pid was taken as the live one. Only one that arrives after
         # the unit is back counts.
         since = time.time()
+        self._progress_was = ctl_progress(ctl)
+        self._browser_was = None
+        ctl.forget_marks()
         self._wait_until_ready()
-        where = self._browser_took_it(ctl, since)
-        if where is None:
-            log.warn("after the restart its browser still has no debugging "
-                     "port, so the switch file it read is not the one this run "
-                     "wrote")
-        return ctl.wait_hello(timeout=self.opt.wait, since=since)
+        return self._await_root(ctl, since, rebooted=True)
 
     def _read_switch_again(self):
         """Read the switch file back on a session that has sent nothing yet.
@@ -1186,7 +1321,11 @@ class Job:
         that stored the wrong thing or stored half of it.
         """
         try:
-            with self._session() as sess:
+            # Bounded on purpose: this is the middle of a run that has
+            # another way on - it can restart the unit, and it has another
+            # path to arm - so it does not sit out epsh's full ladder, which
+            # is 645 s four times over.
+            with self._session(quick=True) as sess:
                 return _switch_value(sess.run("devtools show-cmdline-switch",
                                               total=self.READ_WAIT,
                                               require=False))
@@ -1203,6 +1342,20 @@ class Job:
         that dies after doing its job costs one reconnect instead of the run.
         """
         self.step("CLI: developer mode and the root payload")
+        # The step before this one may well have rebooted the unit, and
+        # dropbear answers long before epsh will serve a session. Asking the
+        # uptime costs nothing and returns at once on a unit that has been up
+        # a while; not asking costs two session attempts.
+        self._wait_until_ready()
+        if not self.st.get("wae"):
+            # Which web engine this is decides where the payload points its
+            # shell, and it is asked in the same connection as the serial -
+            # which on a unit that has just been powered on is refused.
+            # K0005169's control channel was unreachable for the first 20 s
+            # of its own log, and a unit identified in that window had the
+            # other generation's path armed on it. The wait above has just
+            # read the uptime over that channel, so by here it answers.
+            self._learn_wae()
         pay = ctl.payload(cdp_port=0 if self.opt.no_cdp else CDP_PORT,
                           gui=GUI_BINARY, shape=shape, flag_path=self.flag_path,
                           fetch=self.fetch)
@@ -1210,11 +1363,6 @@ class Job:
         if shape != control.SHAPE_ORDER[0]:
             log.info("trying the %s way into the browser this time" % shape)
         log.debug("payload: %s" % pay)
-        # The step before this one may well have rebooted the unit, and
-        # dropbear answers long before epsh will serve a session. Asking the
-        # uptime costs nothing and returns at once on a unit that has been up
-        # a while; not asking costs two session attempts.
-        self._wait_until_ready()
 
         for round_no in range(1, rounds + 1):
             # The payload may still be armed from an earlier step, in which
@@ -1369,6 +1517,12 @@ class Job:
                       "and %d came back" % (self.flag_path, len(pay), len(back)))
         self.st.set(payload_set=True)
         self.asked_for_an_agent = False
+        # A fresh payload is a fresh attempt: what the last one's script said
+        # about itself, and what the hub had fetched by then, are not answers
+        # to this one.
+        ctl.forget_marks()
+        self._progress_was = ctl_progress(ctl)
+        self._browser_was = None
         log.ok("payload put back so the agent returns after the reboot")
         return True
 
@@ -1404,7 +1558,7 @@ class Job:
         so this sets an empty one instead.
         """
         try:
-            with self._session() as sess:
+            with self._session(quick=True) as sess:
                 # A space, not an empty argument: epsh answers an empty one
                 # by writing the word `<string>` into the file (measured).
                 sess.run("devtools set-cmdline-switch %s"
@@ -1625,7 +1779,14 @@ class Job:
         # there was nothing on the unit to run it with. Read before the
         # fetch count, because "downloaded but never checked in" is true
         # of every one of these and explains none of them.
-        said = [st for st, _ in getattr(ctl, "stages", [])]
+        # Only this attempt's marks. They are kept for the whole run, so a
+        # second attempt's silence was being explained with the first one's -
+        # and the snapshot taken when the payload was written already says how
+        # many there were by then.
+        was = getattr(self, "_progress_was", None)
+        from_ = was[2] if was else 0
+        told = dict((st, why) for st, why in getattr(ctl, "stages", [])[from_:])
+        said = list(told)
         for stage, why in (
                 ("noagent",
                  "the payload's shell ran on the unit and could not download "
@@ -1646,7 +1807,18 @@ class Job:
         ):
             if stage in said:
                 self.hint = "python"
+                if told.get(stage):
+                    # The unit's own words for it, carried back with the
+                    # marker. On this firmware the browser has no page to
+                    # read the file with, so this is the only account of it.
+                    log.warn("the unit said: %s" % told[stage][:300])
                 return why
+        if "agentlive" in said and self.opt.fresh_payload:
+            self.hint = "agent"
+            return ("an agent of this run is already running on the unit and "
+                    "holding its slot, so the one the payload just started "
+                    "stood down. Run this again without --fresh-payload and it "
+                    "uses the one that is there.")
         if ctl.agent_fetches:
             self.hint = "agent"
             return ("the hub downloaded the agent %d times but it never checked in, so it "
@@ -1767,8 +1939,42 @@ class Job:
         for line in lines:
             log.info(line)
         log.info("counts: %s" % json.dumps(counts, sort_keys=True))
+        # What the fix could not reach on this firmware: a kind of record it
+        # found none of at the length it edits. Said before anything is
+        # written, because an empty patch on a unit whose records are laid out
+        # differently reads exactly like a unit that is already done. Keyed on
+        # what was found rather than on what was skipped - this unit has a
+        # six-byte entry named `Setup` beside its two real ones, and every
+        # chain's later links carry no name at all.
+        missing = [n for n, got in
+                   (("Setup", counts.get("Setup.BiosLock")
+                     or self.opt.keep_bios_lock),
+                    ("AMITSESetup", counts.get("AMITSESetup")),
+                    ("SecureBootSetup", counts.get("SecureBootSetup")))
+                   if not got]
+        self.st.set(fix_missing=missing)
+        if missing:
+            log.fail("this unit's firmware lays out %s differently from the "
+                     "build this fix was written against, so nothing inside "
+                     "%s was read or changed"
+                     % (" and ".join(missing),
+                        "them" if len(missing) > 1 else "it"))
+            log.warn("that means %s"
+                     % " and ".join(
+                         {"Setup": "BIOS Lock is still set in NVRAM",
+                          "AMITSESetup": "any BIOS password is still set",
+                          "SecureBootSetup":
+                              "Attempt Secure Boot and Factory Key Provision "
+                              "are still set"}[n] for n in missing))
+            log.info("the offsets inside those records are build-specific and "
+                     "have to be read out of this unit's own dump, which is "
+                     "kept beside this program. Everything else below is "
+                     "still applied.")
         if not patch:
-            log.ok("the chip already has everything the fix wants")
+            log.ok("the chip already has everything the fix wants"
+                   if not missing else
+                   "there is nothing left to change in the records this fix "
+                   "can read")
         name = self.st.get("serial") or "hub"
         path = self.st.file("%s-nvfix.bin" % name)
         with open(path, "wb") as f:
@@ -1824,6 +2030,13 @@ class Job:
             programmed, already, failed, cycles = stage.parse_spi_result(out)
             log.info("the writer programmed %d, found %d already done, failed on %d, "
                      "using %d write cycles" % (programmed, already, failed, cycles))
+            if not programmed and not already and failed:
+                log.fail("not one write cycle reached the chip. On a unit with "
+                         "BIOS Lock on that means the firmware's own write "
+                         "window never opened - the lines above say whether "
+                         "SmiFlash's write-enable SMI ran at all - and with "
+                         "the lock on there is no other way into the BIOS "
+                         "region from the operating system.")
         elif writer == "afu":
             out = stage.afu_patch(ctl, patch)
             for line in out.strip().splitlines():
@@ -1867,12 +2080,72 @@ class Job:
         for line in out.strip().splitlines():
             log.info(line)
             parts = line.strip().split()
-            if len(parts) >= 2 and parts[0] in ("BOOTGUARD", "JEDEC", "ERASEBLOCK"):
+            if len(parts) >= 2 and parts[0] in self.BOARD_KEYS:
                 got[parts[0].lower()] = parts[1]
         self.st.set(board=got)
         return got
 
+    # The machine-readable lines `board.py check` prints, and what each one
+    # decides. Everything here is read off this board rather than assumed
+    # from the one this was developed against.
+    BOARD_KEYS = ("BOOTGUARD", "JEDEC", "DENSITY", "ERASEBLOCK", "FLOCKDN",
+                  "DESCLOCK", "PROTECTED", "PROTECTEDBIOS", "BIOSWINDOW",
+                  "FLASH")
+
+    def board_blocks_a_write(self, board):
+        """A sentence saying why this board cannot be written, or None.
+
+        Each of these is a write that would change no bytes while every layer
+        above reported success, which is the one failure this tool must never
+        have: a protected range drops the cycle, and an erase larger than
+        4 KB takes away bytes nothing has a copy of.
+        """
+        if board.get("protectedbios"):
+            return ("this board has %s covering the BIOS region, so every "
+                    "write cycle inside it is dropped whatever BIOS_CNTL "
+                    "says. A unit locked down like this needs a programmer."
+                    % board["protectedbios"])
+        block = board.get("eraseblock")
+        if block:
+            try:
+                n = int(block, 0)
+            except ValueError:
+                n = None
+            if n and n != 0x1000:
+                return ("this board's flash erases in %#x byte blocks, and "
+                        "every erase here is written as 4 KB - so an erase "
+                        "would take away bytes nothing has a copy of"
+                        % n)
+        density = board.get("density")
+        if density:
+            try:
+                n = int(density, 0)
+            except ValueError:
+                n = None
+            if n and n != stage.FLASH_SIZE:
+                return ("this board's flash part is %d MiB and every offset "
+                        "here is for a 16 MiB part" % (n >> 20))
+        return None
+
     # ---- full mode: the DXE modules -------------------------------------
+    def _no_full(self, why):
+        """Say why the module rebuild is being skipped, and carry on.
+
+        It used to end the run, which on a unit whose NVRAM fix is written and
+        verified means no tidy-up, no boot order, no mark and an agent left
+        polling - for the sake of the half of the fix that only stops the
+        setup password coming back when the coin cell dies. Everything that
+        would leave a unit unsafe to restart still raises.
+        """
+        log.warn("the deeper fix is not being applied to this unit: %s" % why)
+        log.ok("the NVRAM fix is written and verified, and that is what "
+               "unlocks it - no BIOS password, Secure Boot off, BIOS Lock off")
+        log.info("the module rebuild only stops the setup password coming back "
+                 "if the coin cell ever dies, and `--mode nvram` skips it "
+                 "without this message")
+        self.st.set(full_skipped=why)
+        return "skipped"
+
     def phase_full(self, ctl, facts):
         """Rebuild the two DXE modules so the fix cannot come back.
 
@@ -1892,11 +2165,14 @@ class Job:
         Nothing is rebooted until every written byte has been read back.
         """
         board = self.check_board(ctl)
+        why = self.board_blocks_a_write(board)
+        if why:
+            return self._no_full(why)
         bg = board.get("bootguard")
         if bg != "off":
-            self.fail("full mode needs Boot Guard to be off and this board says %s. "
-                      "The NVRAM fix is already applied and is enough to boot anything; "
-                      "run again without full mode." % (bg or "unknown"))
+            return self._no_full(
+                "full mode needs Boot Guard to be off and this board says %s."
+                % (bg or "unknown"))
         log.ok("Boot Guard is off, so the DXE volume is not hash-checked")
 
         self.step("building the full-mode image from this unit's own flash")
@@ -1906,7 +2182,12 @@ class Job:
         # constants here used to say - but a build that moved it would have
         # had the old window erased and rewritten, the old window verified,
         # and success reported while the rebuilt modules went nowhere.
-        vol_lo, vol_end = biosfix.dxe_volume_range(data)
+        volume = biosfix.dxe_volume_range(data)
+        if not volume:
+            return self._no_full("this unit's flash has no firmware volume "
+                                 "above %#x, so there is no DXE volume to "
+                                 "rebuild." % 0xA00000)
+        vol_lo, vol_end = volume
         try:
             img, _, _, lines, rng = biosfix.compute_full_patch(
                 data, self.opt.keep_bios_lock, self.opt.keep_pk)
@@ -1916,15 +2197,17 @@ class Job:
             self.st.done("full")
             return True
         except biosfix.FixError as e:
-            self.fail("full mode cannot be built for this unit: %s" % e)
+            return self._no_full("full mode cannot be built for this unit's "
+                                 "firmware: %s" % e)
         for line in lines:
             log.debug(line)
         log.ok("module changes land in %#x-%#x, %s"
                % (rng[0], rng[1], log.human(rng[1] - rng[0] + 1)))
         if not (vol_lo <= rng[0] <= rng[1] < vol_end):
-            self.fail("the rebuilt modules changed bytes outside this unit's "
-                      "DXE volume (%#x-%#x against %#x-%#x), so nothing is "
-                      "being written" % (rng[0], rng[1], vol_lo, vol_end))
+            return self._no_full(
+                "the rebuilt modules changed bytes outside this unit's DXE "
+                "volume (%#x-%#x against %#x-%#x), so nothing is being written"
+                % (rng[0], rng[1], vol_lo, vol_end))
         path = self.st.file("%s-fullfix.bin" % (self.st.get("serial") or "hub"))
         with open(path, "wb") as f:
             f.write(img)
@@ -1932,7 +2215,7 @@ class Job:
 
         if not self.ask("erase and rewrite the DXE volume of %s? This is the one write "
                         "that needs an erase." % self.host):
-            self.fail("not writing the DXE volume; the NVRAM fix is already applied")
+            return self._no_full("nothing said yes to erasing the DXE volume.")
 
         self.step("writing the DXE volume")
         out = stage.write_region(ctl, img, "dxe", vol_lo, vol_end - 1)
@@ -1986,22 +2269,37 @@ class Job:
         """
         if not facts.get("ble"):
             return facts
+        if "Setup" in (self.st.get("fix_missing") or []):
+            # A reboot cannot clear a lock that was never cleared in NVRAM,
+            # and the register is the one thing here that does not depend on
+            # the layout - so say it now rather than spend a reboot finding
+            # out.
+            self.fail(
+                "BIOS Lock is on in hardware and this unit's Setup record is "
+                "not the layout this fix knows, so it was never cleared in "
+                "NVRAM and a reboot would not change that. Everything this "
+                "fix could reach is applied and verified. Send this unit's own "
+                "dump - %s - and the offset for this firmware build can be "
+                "found in it." % self.st.get("backup"))
         self.step("rebooting so BIOS Lock is off in hardware before %s is written" % what)
         self._arm_payload(ctl)
         since = time.time()
         self._restart(ctl)
-        if not wait_for_reboot(self.host):
+        if not self._back_up():
             self.fail("the hub did not come back after the reboot")
-        got = ctl.wait_hello(timeout=self.opt.wait, since=since)
-        if not got and not ctl.gave_up:
-            # The payload is in the switch file and the browser has not run
-            # it. Measured on K0005169: a reboot with the payload stored ran
-            # nothing at all, where a browser restart runs it in seconds - so
-            # ask for the thing the reboot was for rather than give up with
-            # the NVRAM fix applied and the lock still latched.
-            self._wait_until_ready()
-            if self._restart_browser():
-                got = ctl.wait_hello(timeout=self.opt.wait, since=since)
+        # The same recovery as the first landing, because a reboot is not an
+        # answer on its own: measured on K0005169, a reboot with the payload
+        # stored ran nothing at all, and the run then waited 390 s on a unit
+        # that had already said everything it was going to. `rebooted` keeps
+        # it from restarting the unit again.
+        self._wait_until_ready()
+        try:
+            got = self._await_root(ctl, since, rebooted=True)
+        except JobError as e:
+            # Not the end of this run: the NVRAM fix is written and verified
+            # by here, and the CLI landing below is what follows a verdict.
+            log.warn("after the reboot: %s" % e)
+            got = None
         if not got:
             log.warn("the agent did not come back by itself after the reboot, "
                      "so the CLI lands one the way the first one was landed")
@@ -2328,14 +2626,24 @@ class Job:
                  % (CDP_PORT, "closed" if self.opt.keep_cdp else "open"))
         return True
 
-    def phase_finish(self, ctl, reboot=False):
-        """Leave the hub tidy: our files gone, the agent stopped."""
+    def phase_finish(self, ctl, reboot=False, leave_splash=True):
+        """Leave the hub tidy: our files gone, the agent stopped.
+
+        `leave_splash` off is for a unit going back to stock: this tool's
+        picture is taken away with everything else, because a restored unit
+        still showing it is the same mistake as one that says "unlocked" and
+        is not.
+        """
         self.step("tidying up")
         self.clear_payload(ctl)
         # Last, with the payload gone and every written byte already verified.
         # Guarded inside: a unit that is unlocked but still shows Dolby's
         # screen is a disappointment, not a failed run.
-        self.splashed = bool(splash.leave(ctl, self.host))
+        if leave_splash:
+            self.splashed = bool(splash.leave(ctl, self.host, self.st))
+        else:
+            splash.take_away(ctl, self.host, self.st)
+            self.splashed = False
         self.st.set(splash=self.splashed)
         if reboot:
             ctl.sh("rm -rf %s %s" % (stage.HUB_DIR, " ".join(HUB_LEFTOVERS)),
@@ -2343,7 +2651,7 @@ class Job:
             log.ok("removed our files from the hub")
             self.step("rebooting so the firmware picks up the new settings")
             self._restart(ctl)
-            if wait_for_reboot(self.host):
+            if self._back_up():
                 log.ok("the hub is back up")
             # After the reboot, not before: the page is only in front of the
             # launcher's own screen once the browser it is told to raise has
@@ -2399,7 +2707,24 @@ class Job:
         # Kept as well as logged, so a run that gives up can read back the
         # lines that say why instead of leaving them in a 200 KB file.
         self.hub_lines = []
-        return syslog.Capture(self.host, on_line=self._hub_line)
+        self._hublog = syslog.Capture(self.host, on_line=self._hub_line)
+        return self._hublog
+
+    def _back_up(self, timeout=420):
+        """Wait for the unit to come back, and put its log settings back.
+
+        A reboot takes the log levels with it - measured on K0005169, whose
+        modules all announced INFO again when it came back - so everything
+        this tool does after a restart was happening with the one witness to
+        why turned off. Every wait for a reboot in a run goes through here.
+        """
+        got = wait_for_reboot(self.host, timeout=timeout)
+        if getattr(self, "_hublog", None) is not None:
+            try:
+                self._hublog.rearm()
+            except Exception as e:
+                log.debug("could not put the unit's log settings back: %s" % e)
+        return got
 
     def _hub_line(self, line):
         """One line of the unit's own log: into the run's log, and kept."""
@@ -2439,7 +2764,12 @@ class Job:
                     "the firmware" if self.opt.mode == "full" else "the microcode")
 
             if done and self.opt.mode == "full":
-                done = self.phase_full(ctl, facts)
+                # "skipped" is a full mode this board cannot have, not a
+                # failure: the NVRAM fix is already written and verified, and
+                # everything after this - the microcode, the boot order, the
+                # tidy-up, the mark - is still worth doing.
+                got = self.phase_full(ctl, facts)
+                done = bool(got)
 
             if done and self.opt.microcode:
                 done = self.phase_microcode(ctl, facts)
@@ -2461,6 +2791,18 @@ class Job:
             # an installer, so reboot it rather than leave that to be remembered
             reboot = (self.opt.reboot if self.opt.reboot is not None
                       else bool(done and facts.get("ble")))
+            # Before the reboot, not after it. Everything is written and
+            # verified by here, and the channel this is written over is the
+            # one that takes minutes to come back: a unit that arrived with
+            # BIOS Lock on - which is every unit this tool is for - gets
+            # restarted at the end, and the mark was then written into a
+            # refused connection and lost on every single one of them.
+            #
+            # And not at all on a unit where part of the fix could not be
+            # reached: a unit that says it was unlocked and is not is worse
+            # than one that says nothing.
+            if done and not self.st.get("fix_missing"):
+                self.mark_unlocked()
             if done and not self.opt.keep_agent:
                 self.phase_finish(ctl, reboot=reboot)
             elif done:
@@ -2473,19 +2815,29 @@ class Job:
             # mode and the microcode both need - the unit is already running
             # with the fix, and saying otherwise sends people to reboot a box
             # that has nothing left to pick up.
-            if facts.get("ble"):
+            if self.st.get("fix_missing"):
+                log.warn("part of the fix could not be reached on this "
+                         "firmware (%s), so this unit is NOT unlocked and it "
+                         "has not been marked as if it were"
+                         % ", ".join(self.st.get("fix_missing")))
+            elif facts.get("ble"):
                 log.ok("no BIOS password, Secure Boot off, BIOS Lock off after the "
                        "next boot")
                 if not reboot:
                     log.info("reboot it for the firmware to pick that up")
             else:
                 log.ok("no BIOS password, Secure Boot off, BIOS Lock off, in effect now")
+            if self.st.get("full_skipped"):
+                log.info("the module rebuild was skipped on this unit, so the "
+                         "setup password could come back if its coin cell ever "
+                         "dies; everything else is applied")
             log.info("the unit's own untouched flash is kept at %s" % self.st.get("backup"))
             freed = self.st.prune_images()
             if freed:
                 log.debug("cleared %s of working copies" % log.human(freed))
-            self.mark_unlocked()
-            log.banner("PROCESS DONE - BIOS UNLOCKED"
+            log.banner("PART DONE - THIS FIRMWARE NEEDS A LOOK"
+                       if self.st.get("fix_missing")
+                       else "PROCESS DONE - BIOS UNLOCKED"
                        if not facts.get("ble")
                        else "PROCESS DONE - BIOS UNLOCKED ON THE NEXT BOOT",
                        "%s  %s" % (self.host, self.st.get("serial") or ""))
@@ -2493,6 +2845,11 @@ class Job:
         return False
 
     # ---- what a later scan can see --------------------------------------
+    # How long to wait for the control channel before giving up on marking a
+    # unit. core_services comes up minutes after tcp/22 does, and a run that
+    # has just restarted the unit has nothing else left to do.
+    MARK_WAIT = 150
+
     def mark_unlocked(self):
         """Record on the unit itself that this tool unlocked it.
 
@@ -2512,7 +2869,7 @@ class Job:
                      "file and `restore` puts it back"
                      % (dapi.MARK_FIELD, was[:60]))
             self.st.set(mark_was=was)
-        got = dapi.write_mark(self.host, text)
+        got = dapi.write_mark(self.host, text, wait=self.MARK_WAIT)
         if got == text:
             log.ok("this unit now says so itself, so a scan sees it without "
                    "logging in")
@@ -2526,7 +2883,7 @@ class Job:
         nothing, so this is part of a restore rather than a tidy-up.
         """
         was = self.st.get("mark_was") or ""
-        got = dapi.write_mark(self.host, was)
+        got = dapi.write_mark(self.host, was, wait=self.MARK_WAIT)
         if (got or "") == (was or ""):
             log.ok("this unit no longer says it was unlocked")
         else:
@@ -2627,7 +2984,7 @@ class Job:
                     self.fail("could not clear BIOS Lock, so the restore cannot write")
                 self.step("rebooting so the hardware picks the lock up")
                 self._restart(ctl)
-                if not wait_for_reboot(self.host):
+                if not self._back_up():
                     self.fail("the unit did not come back after the reboot")
                 self._wait_until_ready()
                 facts = self.root(ctl)
@@ -2688,12 +3045,32 @@ class Job:
             restore.print_stock_facts(after)
             self.st.set(restored_sha=stage.sha(back), stock_facts=after)
             self.st.done("restore")
+            # Before the reboot, for the same reason the mark goes on before
+            # it: the channel this is written over takes minutes to come back,
+            # and a unit that went on saying it was unlocked when it is not is
+            # the worst thing a restore could leave.
+            self.unmark()
             # the unit is stock in NVRAM but still running with the old settings
-            self.phase_finish(ctl, reboot=reboot)
-        self.unmark()
+            self.phase_finish(ctl, reboot=reboot, leave_splash=False)
         log.banner("PROCESS DONE - THIS UNIT IS BACK TO STOCK",
                    "%s  %s" % (self.host, self.st.get("serial") or ""))
         return True
+
+
+def ctl_progress(ctl):
+    """What the hub has done for us so far, as one comparable tuple.
+
+    Through a function rather than straight off the object so a fake control
+    server in a test, and an agent from a build before this, both answer
+    something rather than raising.
+    """
+    try:
+        return ctl.progress()
+    except AttributeError:
+        return (getattr(ctl, "script_fetches", 0),
+                getattr(ctl, "agent_fetches", 0),
+                len(getattr(ctl, "stages", ())),
+                getattr(ctl, "python_fetches", 0))
 
 
 def _reached_how(ctl):

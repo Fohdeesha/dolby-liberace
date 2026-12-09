@@ -349,6 +349,10 @@ STAGE_SAYS = {
                      % BROWSER_BINARY,
         "nopython": "no Python on this hub at all, so the one this tool "
                     "carries is being sent instead",
+        "agentlive": "an agent of this run is already on the unit and holding "
+                     "its slot, so this one stood down - one at a time is the "
+                     "rule, because the browser starts the payload over and "
+                     "over",
     }
 
 
@@ -411,13 +415,26 @@ def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY,
         # A marker has no body worth keeping, so it cannot be tested for size;
         # reaching the server is the whole point of it.
         "hit() { get /tmp/.k \"$1\" >/dev/null 2>&1; rm -f /tmp/.k; }",
+        # What the firmware said, safe to put in a URL. Everything but
+        # letters, digits and `._-` becomes an underscore, newlines included,
+        # so one line of it travels in the marker's own query string. On the
+        # firmware this exists for the browser has no page to read the file
+        # with - the payload's switches leave it with no zygote - so this is
+        # the only account of why its interpreter would not start.
+        "why() { tr -c 'A-Za-z0-9._-' '_' < \"$1\" 2>/dev/null | cut -c1-160; }",
         "hit /m/here",
         # The switch ends by exec'ing the browser binary, which has only ever
         # been checked on one firmware. If that path is wrong the subprocess
         # dies after this script instead of becoming the renderer it was meant
         # to be, and the browser may stop spawning them.
         "[ -x %s ] || hit /m/nobrowser" % browser,
-        "get %s /a || hit /m/noagent" % agent_path,
+        # Into a name of its own and then moved, which is atomic: the
+        # browser starts its GPU process and its renderers together, every
+        # one of them runs this script, and they were all writing this one
+        # path at once and then running whatever it had become.
+        "A=%s.$$" % agent_path,
+        "if get $A /a 2>>%s; then mv -f $A %s; else rm -f $A;"
+        " hit /m/noagent?$(why %s); fi" % (ERR_PATH, agent_path, ERR_PATH),
         "hit /m/fetched",
     ]
     if not bring_python:
@@ -478,8 +495,8 @@ def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY,
         "    if $LD $T/python/bin/python3.11 -c \"\" 2>%s; then" % PY_ERR,
         "      rm -rf %s; mv $T %s" % (PY_DIR, PY_DIR),
         "    else",
-        "      [ -f $T/python/bin/python3.11 ] && hit /m/pythonbroke"
-        " || hit /m/nounpack",
+        "      [ -f $T/python/bin/python3.11 ] && hit /m/pythonbroke?$(why %s)"
+        " || hit /m/nounpack?$(why %s)" % (PY_ERR, PY_ERR),
         "      rm -rf $T; rmdir %s; exit 1" % PY_LOCK,
         "    fi",
         "  else",
@@ -489,10 +506,12 @@ def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY,
         "    [ -x %s ] || { rmdir %s 2>/dev/null; exit 0; }" % (PY_BIN, PY_LOCK),
         "  fi",
         "fi",
-        "[ -x %s ] || { hit /m/nounpack; exit 1; }" % PY_BIN,
+        "[ -x %s ] || { hit /m/nounpack?$(why %s); exit 1; }" % (PY_BIN, PY_ERR),
         "hit /m/ourpython",
-        "$LD %s %s && exit 0" % (PY_BIN, agent_path),
-        "hit /m/pythonbroke",
+        # The agent's own stderr to the same file, so a marker that says it
+        # would not start arrives with the reason it would not.
+        "$LD %s %s 2>%s && exit 0" % (PY_BIN, agent_path, PY_ERR),
+        "hit /m/pythonbroke?$(why %s)" % PY_ERR,
         "",
     ]
     return "\n".join(out)
@@ -773,6 +792,33 @@ def browser_answers(host, cdp_port=9222, timeout=5.0):
         return None
 
 
+def browser_id(host, cdp_port=9222, timeout=5.0):
+    """Which browser process is behind the debugging port, or None.
+
+    The uuid in the browser's own debugger websocket URL, which is new for
+    every browser process. It is the only thing that separates the browser
+    that has just read the switch file this run wrote from one an earlier run
+    left holding that port - and the second answers every other question
+    identically while running a command line from another run.
+    """
+    import json as _json
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("http://%s:%d/json/version" % (host, cdp_port),
+                                    timeout=timeout) as f:
+            got = _json.loads(f.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    ws = got.get("webSocketDebuggerUrl") or ""
+    if "/devtools/browser/" in ws:
+        return ws.rsplit("/", 1)[-1] or None
+    # A build that names no browser websocket still answers this, and then
+    # the version string is all there is to go on. Better than nothing: it
+    # at least changes when the firmware does.
+    return got.get("Browser") or None
+
+
 def has_page(host, cdp_port=9222, timeout=5.0):
     """Does the hub's browser have any page open?
 
@@ -954,7 +1000,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.ctl.note("%s fetched the script - the payload is running" % peer)
             self._send(self.ctl.run_script(), "text/plain")
         elif path.startswith("/m/"):
-            self.ctl.mark(peer, path)
+            # The whole request, not just the path: a marker carries the
+            # unit's own words for why it stopped in its query string, and on
+            # the firmware that needs them there is nothing else able to read
+            # the file they came from.
+            self.ctl.mark(peer, path, self.path)
             self._send("ok")
         elif path == "/oob":
             # Something for an un-set-up hub to draw. Drawing it is the whole
@@ -1078,9 +1128,10 @@ class Control:
         self.page_marks = []
         # how far the payload's own script got, as it reports each step
         self.stages = []
-        # the mark that said the script had stopped trying, if one came, and
-        # when the last mark that meant progress arrived
+        # the mark that said the script had stopped trying, if one came, when
+        # it came, and when the last mark that meant progress arrived
         self.gave_up = None
+        self.gave_up_at = None
         self.last_progress = None
         # whether the long speech about opening a port has been said. It is
         # the same speech every time and a run does several waits, so saying
@@ -1205,6 +1256,13 @@ class Control:
     # K0008009 that whole sequence took 38 s, and a unit slower than that one
     # must not have the wait run out underneath it.
     PROGRESS_GRACE = 180
+    # And how far it may be pushed out in total. A unit whose browser restarts
+    # the renderer every few seconds runs the script again every time and
+    # sends the same progress mark again, so following the marks alone follows
+    # them for ever - that unit's own log calls it "Rendering Process has
+    # terminated". Twice the grace is more than any real sequence has taken
+    # and is still an end.
+    PROGRESS_CEILING = 2 * PROGRESS_GRACE
 
     def wait_hello(self, timeout=240, since=None, hint_after=None):
         """Block until the agent checks in. Returns its facts, or None.
@@ -1229,12 +1287,18 @@ class Control:
             # after that mark, so waiting on is time spent on a decision
             # already made - and the caller's next move (restart the browser,
             # restart the unit) cannot mend what this says is wrong.
-            if self.gave_up:
+            #
+            # Only a mark from this attempt, though. It used to be believed
+            # for the rest of the run, so a reboot, a re-arm or another shape
+            # all began with the answer already decided and returned at once.
+            if self.gave_up and (since is None or self.gave_up_at is None
+                                 or self.gave_up_at > since):
                 util.warn("the hub says it gave up (%s), so there is nothing "
                           "left to wait for" % self.gave_up)
                 return None
             if self.last_progress is not None:
-                end = self.last_progress + self.PROGRESS_GRACE
+                end = min(self.last_progress + self.PROGRESS_GRACE,
+                          started + timeout + self.PROGRESS_CEILING)
                 if end > deadline:
                     deadline = end
                     if not stretched:
@@ -1268,6 +1332,28 @@ class Control:
             time.sleep(1.0)
         return None
 
+    def forget_marks(self):
+        """Start listening afresh, because the payload has been armed again.
+
+        The counters stay - they answer the firewall question for the whole
+        run - but what the script last said about itself belongs to the
+        payload that said it.
+        """
+        with self._lock:
+            self.gave_up = self.gave_up_at = None
+            self.last_progress = None
+
+    def progress(self):
+        """What the hub has fetched and said so far, as one comparable tuple.
+
+        Taken before a payload is written and compared after it, because all
+        three are counted for the whole run: a second attempt would otherwise
+        read the first one's fetches as its own and skip the one thing that
+        mends it.
+        """
+        return (self.script_fetches, self.agent_fetches, len(self.stages),
+                self.python_fetches)
+
     def reached_us(self):
         """Has the hub opened any connection to this computer at all?
 
@@ -1277,11 +1363,14 @@ class Control:
         return bool(self.agent_fetches or self.oob_fetches or self.script_fetches
                     or self.stages or self.page_marks)
 
-    def mark(self, peer, path):
-        """A stage mark from the payload: /m/<stage>.
+    def mark(self, peer, path, full=None):
+        """A stage mark from the payload: /m/<stage>[?what the unit said].
 
         Only sent once, after the agent is downloaded. Its value is that it
-        arrives at all: the hub ran our script and reached this machine.
+        arrives at all: the hub ran our script and reached this machine - and
+        for the marks that mean something stopped, the query string carries
+        the firmware's own sentence about it, with everything but letters,
+        digits and `._-` turned into underscores on the way.
         """
         meaning = STAGE_SAYS
         page = {
@@ -1294,21 +1383,36 @@ class Control:
                   "it. The trace file in /tmp is what tells those apart",
         }
         stage = path.strip("/").split("/")[-1]
+        detail = ""
+        if full and "?" in full:
+            detail = full.split("?", 1)[1][:300].strip()
         with self._lock:
             if stage in page:
                 first = stage not in self.page_marks
                 self.page_marks.append(stage)
             else:
                 first = stage not in [s for s, _ in self.stages]
-                self.stages.append((stage, ""))
+                self.stages.append((stage, detail))
                 if stage in PROGRESS_STAGES:
                     self.last_progress = time.time()
+                    # The browser starts its GPU process and its renderers
+                    # together and every one of them runs the script, so one
+                    # of them giving up says nothing about the one that is
+                    # getting somewhere. A mark that means progress is proof
+                    # the script has not stopped, whatever was said before.
+                    if self.gave_up:
+                        util.debug("%s arrived after %s, so something is still "
+                                   "working on it" % (stage, self.gave_up))
+                        self.gave_up = self.gave_up_at = None
                 if stage in TERMINAL_STAGES:
                     self.gave_up = stage
+                    self.gave_up_at = time.time()
         if not first:
             return
         say = util.fail if stage == "nopython" else util.ok
         say("the hub says: %s" % (page.get(stage) or meaning.get(stage, stage)))
+        if detail:
+            util.warn("and in its own words: %s" % detail)
 
     def page_please(self, host, cdp_port=9222):
         """Ask the browser itself for a page. Changes nothing on the unit.

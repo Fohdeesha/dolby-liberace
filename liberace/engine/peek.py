@@ -475,7 +475,8 @@ def pull(host, passwords, paths, outdir, port=8399):
                 except Exception:
                     pass
     finally:
-        _put_back(host, passwords, was)
+        _put_back(host, passwords, was,
+                  quick=dapi.reachable(host, timeout=3.0))
     return got
 
 
@@ -570,7 +571,12 @@ def _put_back(host, passwords, was, quick=False):
 
     log.step("putting this unit back")
     cleared = False
-    for n in range(CLEAR_TRIES):
+    # Five attempts with a 45 s gap after each, every one its own login
+    # ladder, is twenty minutes - which is fine for a command a person is
+    # watching and is not fine in the middle of a run that has already failed
+    # and can restart the unit to clear what the waiting is for.
+    tries = 2 if quick else CLEAR_TRIES
+    for n in range(tries):
         try:
             session, _pw = cli.login(
                 host, passwords,
@@ -596,10 +602,10 @@ def _put_back(host, passwords, was, quick=False):
                     pass
         except Exception as e:
             log.debug("clearing the switches (%d of %d): %s"
-                      % (n + 1, CLEAR_TRIES, str(e)[:120]))
+                      % (n + 1, tries, str(e)[:120]))
         if cleared:
             break
-        if n + 1 < CLEAR_TRIES:
+        if n + 1 < tries:
             log.info("the hub is still holding the session this command used; "
                      "waiting %ds for it to expire" % CLEAR_GAP)
             time.sleep(CLEAR_GAP)
@@ -726,14 +732,14 @@ def run(host, passwords, paths=None, cmdline=True, find=True, quick=False):
                 got["switch_file"] = named
                 remember(host, named)
                 log.ok("this unit's switch file is %s" % named)
-                if named != control.FLAG_PATH:
-                    log.warn("that is NOT where this tool puts it (%s), which is "
-                             "why nothing it writes there is ever read"
-                             % control.FLAG_PATH)
-                    log.info("run the unlock again with --flag-path %s" % named)
+                if named in control.FLAG_PATHS:
+                    log.info("which is one of the two this tool knows, and it "
+                             "is now recorded for this unit - an unlock reads "
+                             "it from here and needs no --flag-path")
                 else:
-                    log.info("which is where this tool puts it, so the switch "
-                             "file is not the problem on this unit")
+                    log.warn("that is a path this tool has not seen before; it "
+                             "is recorded for this unit, and `--flag-path %s` "
+                             "forces it" % named)
             elif find:
                 try:
                     got["switch_file"] = find_switch_file(host, passwords, cdp=cdp)
@@ -888,7 +894,12 @@ def find_switch_file(host, passwords, cdp=None):
     mark = "dvhfind%s" % uuid.uuid4().hex[:10]
     log.step("finding where this unit keeps its switch file")
     try:
-        session, _pw = cli.login(host, passwords)
+        # Bounded: the unit answering its control channel can be restarted,
+        # which clears a wedged shell quicker than epsh's own hold expires.
+        quick = dapi.reachable(host, timeout=3.0)
+        session, _pw = cli.login(host, passwords,
+                                 attempts=BORROW_TRIES if quick else None,
+                                 backoff=BORROW_BACKOFF if quick else None)
         try:
             session.run("devtools set-cmdline-switch %s"
                         % cli.quote_arg("%s --%s" % (control.plain_switches(PORT), mark)),

@@ -141,6 +141,14 @@ def helpers_use_the_interpreter_that_is_there():
     src = open(blobs.path("hub", "agent.py"), encoding="utf-8").read()
     check("and the agent reports it in its facts",
           'f["python"] = python_cmd()' in src, True)
+    # Worked out once: `facts()` is asked by the check-in, by every liveness
+    # probe and before every BIOS_CNTL read, and each one was running up to
+    # five interpreters to answer the same question.
+    import time as _t
+    t0 = _t.time()
+    again = agent.python_cmd()
+    check("and the same answer comes back", again, cmd)
+    check("without running an interpreter again", (_t.time() - t0) < 0.02, True)
 
     # Structural, because this was eight call sites and one of them was the
     # writer: nothing may hard-code the interpreter's name again.
@@ -157,8 +165,236 @@ def helpers_use_the_interpreter_that_is_there():
     check("no helper is started as python3 any more", bad, [])
 
 
+def _job_source():
+    return open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "liberace", "engine", "job.py"),
+        encoding="utf-8").read()
+
+
+def marks_can_be_taken_back():
+    '''A mark that says the script gave up belongs to the payload that said it.
+
+    It was set once and never cleared, so a reboot, a re-arm or a second
+    shape all started with the answer already decided - and the browser
+    starts its GPU process and its renderers together, every one of them
+    runs the script, so one of them failing to download the agent said "gave
+    up" while another was getting on with it.'''
+    print("\na mark that says the script gave up")
+    c = control.Control.__new__(control.Control)
+    c.stages, c.page_marks = [], []
+    c.gave_up = c.gave_up_at = c.last_progress = None
+    c._lock = threading.Lock()
+    c.mark("1.2.3.4", "/m/noagent")
+    check("a terminal mark stops a wait", c.gave_up, "noagent")
+    check("and says when it arrived", c.gave_up_at is not None, True)
+    c.mark("1.2.3.4", "/m/fetched")
+    check("a mark that means progress takes it back", c.gave_up, None)
+    check("and clears the time with it", c.gave_up_at, None)
+
+    c.hello_at = None
+    c.hinted = False
+    c.agent_fetches = c.oob_fetches = c.script_fetches = c.python_fetches = 0
+    c.mark("1.2.3.4", "/m/nounpack")
+    # no progress mark standing, or the wait below follows that one for
+    # three minutes - which is its job, and is the recovery gate's to check
+    c.last_progress = None
+    when = c.gave_up_at
+    check("a wait that began after the mark does not end on it",
+          c.wait_hello(timeout=0.3, since=when + 5), None)
+    check("the mark is still there", c.gave_up, "nounpack")
+    c.forget_marks()
+    check("and arming again forgets it", c.gave_up, None)
+
+
+def a_restart_replaces_the_old_browser():
+    '''The restart exists for the browser running an earlier command line.
+
+    It used to refuse whenever anything answered the debugging port, which is
+    exactly the state a half-finished run leaves - so the one call that makes
+    the launcher read the file this run wrote was never made.'''
+    print("\nthe browser restart replaces the one that was already there")
+
+    j = job.Job.__new__(job.Job)
+    j.host = "192.0.2.9"
+    j._browser_was = "old-one"
+    asked = []
+    was = (control.browser_id, job.dapi.reachable, job.dapi.Dapi)
+
+    class FakeDapiCall:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *e):
+            return False
+
+        def call(self, obj, method, args=None):
+            asked.append((obj, method))
+    try:
+        job.dapi.reachable = lambda *a, **k: True
+        job.dapi.Dapi = FakeDapiCall
+        control.browser_id = lambda *a, **k: "old-one"
+        check("the old browser is replaced", j._restart_browser("old-one"), True)
+        check("by one call over the control channel", asked,
+              [("appManager", "restartWale")])
+        del asked[:]
+        control.browser_id = lambda *a, **k: "a-new-one"
+        check("a browser that was not there before is left alone",
+              j._restart_browser("old-one"), False)
+        check("and nothing was asked for", asked, [])
+        check("after a reboot, any browser at all is left alone",
+              j._restart_browser(), False)
+        control.browser_id = lambda *a, **k: None
+        check("and with nothing answering, one is asked for",
+              j._restart_browser(), True)
+    finally:
+        (control.browser_id, job.dapi.reachable, job.dapi.Dapi) = was
+
+
+def the_path_a_unit_names_is_not_overruled():
+    '''The walk over both known paths is for a firmware nobody has seen.
+
+    Which file each generation's wal-e reads was taken out of the binaries, so
+    a unit that names its own web engine has answered the question - and
+    arming the other one over that is replacing an answer with a guess, as
+    well as spending the run's remaining attempts on it.'''
+    print("\na path the unit's own web engine names is not overruled")
+    check("67 names its own", control.flag_path_for_wae("67-3396.14"),
+          control.CEF_INIT)
+    check("72 names its own", control.flag_path_for_wae("72-3626.33"),
+          control.FLAG_PATH)
+    check("and phase_root asks before arming the other one",
+          "known = control.flag_path_for_wae(self.st.get(" in _job_source(), True)
+
+
+def a_restore_takes_the_splash_away():
+    '''A unit back to stock must not be left showing this tool's picture.
+
+    `phase_finish` installed the splash on every path, including the one a
+    restore ends on - so a unit returned to stock pointed its app at a page
+    this tool had put on it, which is the same mistake as a unit that says
+    "unlocked" and is not.'''
+    print("\na restore takes the splash away")
+    from liberace.engine import splash
+    check("the splash knows its own URLs", splash.ours(splash.URL), True)
+    check("and a unit's own is not one of them",
+          splash.ours(splash.STOCK_URL), False)
+    check("nor is nothing at all", splash.ours(""), False)
+    check("there is a way to take it away", hasattr(splash, "take_away"), True)
+    src = _job_source()
+    check("and a restore asks for it", "leave_splash=False" in src, True)
+    check("while an unlock still leaves one",
+          "splash.leave(ctl, self.host" in src, True)
+
+
+def the_mark_goes_on_before_the_reboot():
+    '''The mark was written into a control channel that was not up yet.
+
+    tcp/22 answers about 35 s after a restart and core_services minutes
+    later, and the mark went on after the run's final reboot - so every unit
+    that arrived with BIOS Lock on, which is every unit this tool is for, was
+    left unmarked.'''
+    print("\nthe mark goes on before the final reboot")
+    src = _job_source()
+    check("it is written before the reboot",
+          src.index("self.mark_unlocked()")
+          < src.index("self.phase_finish(ctl, reboot=reboot)"), True)
+    check("and only once", src.count("self.mark_unlocked()"), 1)
+    # and not at all on a unit where part of the fix could not be reached
+    check("and not on a unit the fix could not finish",
+          'if done and not self.st.get("fix_missing"):' in src, True)
+    check("and it waits for the channel when it has to",
+          "wait=self.MARK_WAIT" in src, True)
+
+    waited = []
+    was = (dapi.reachable, dapi.wait_reachable)
+    try:
+        dapi.reachable = lambda *a, **k: False
+        dapi.wait_reachable = (lambda h, timeout=0, **k:
+                               waited.append(timeout) or False)
+        check("a refused channel is waited for rather than written into",
+              dapi.write_mark("192.0.2.9", "x", wait=99), None)
+        check("for as long as it was given", waited, [99])
+    finally:
+        (dapi.reachable, dapi.wait_reachable) = was
+
+
+def another_build_is_not_already_fixed():
+    '''An empty patch means "already done" only where the fix could read it all.
+
+    The three records the fix edits are found by name and edited by length:
+    `Setup` at 0x104f with BIOS Lock at 0x8e2, `AMITSESetup` at 0x8d,
+    `SecureBootSetup` at 7. Those are this firmware build's, and a record that
+    matched by name and not by length was skipped in silence - so on another
+    build the patch came back empty, the write reported "already has every
+    byte the fix wants", the banner said BIOS UNLOCKED and the unit recorded
+    that this tool unlocked it, with BIOS Lock still on. K0005169's BIOS is a
+    2.1.3.32 build nobody has looked inside.'''
+    print("\na firmware laid out differently is not already fixed")
+    from liberace.engine import biosfix, restore
+    check("the lengths the fix knows are written down once",
+          sorted(biosfix.RECORD_LENGTHS), ["AMITSESetup", "SecureBootSetup",
+                                           "Setup"])
+    base = {"bios_lock_on": 0, "attempt_secure_boot_on": 0,
+            "factory_key_provision_on": 0, "password_set": 0,
+            "stock_admin_hash": 0, "pk_entries": 2, "pk_valid": 0,
+            "stores": 2}
+    was = (restore.read_settings, biosfix.compute_nvram_patch)
+    try:
+        biosfix.compute_nvram_patch = lambda img, *a, **k: (img, [], {}, [])
+        restore.read_settings = lambda img: dict(
+            base, setup_records=2, securebootsetup_records=2,
+            amitse_records=2, other_length={})
+        f = restore.stock_facts(b"")
+        check("an empty patch on a unit the fix could read is fixed",
+              f["fixed"], True)
+        # the dangerous one: the fix found no record of a kind it edits, so
+        # the patch is empty because it could not look, not because there is
+        # nothing left to do
+        restore.read_settings = lambda img: dict(
+            base, setup_records=0, securebootsetup_records=2,
+            amitse_records=2, other_length={"Setup": set([0x1052])})
+        f = restore.stock_facts(b"")
+        check("and on one whose Setup it never found, it is not",
+              f["fixed"], False)
+        check("which is said with the length that was there instead",
+              f["other_length"], {"Setup": [0x1052]})
+        # and the entries this unit really has beside the ones the fix edits -
+        # a six-byte `Setup` on K0008009 - are not a verdict on their own
+        restore.read_settings = lambda img: dict(
+            base, setup_records=2, securebootsetup_records=2,
+            amitse_records=2, other_length={"Setup": set([6])})
+        check("an odd entry beside the real ones is not one",
+              restore.stock_facts(b"")["fixed"], True)
+    finally:
+        (restore.read_settings, biosfix.compute_nvram_patch) = was
+
+    src = _job_source()
+    check("a record of another length is counted, not edited",
+          "counts[\"other_length\"] += 1"
+          in open(os.path.join(os.path.dirname(os.path.dirname(
+              os.path.abspath(__file__))), "liberace", "engine",
+              "biosfix.py"), encoding="utf-8").read(), True)
+    check("the run records what it could not reach",
+          "self.st.set(fix_missing=missing)" in src, True)
+    check("and does not mark a unit it could not finish",
+          "if done and not self.st.get(\"fix_missing\"):" in src, True)
+    check("nor claim it in the banner",
+          "PART DONE - THIS FIRMWARE NEEDS A LOOK" in src, True)
+    check("and a reboot is not spent on a lock that was never cleared",
+          "a reboot would not change that" in src, True)
+
+
 def main(dumps):
     helpers_use_the_interpreter_that_is_there()
+    marks_can_be_taken_back()
+    a_restart_replaces_the_old_browser()
+    the_path_a_unit_names_is_not_overruled()
+    a_restore_takes_the_splash_away()
+    the_mark_goes_on_before_the_reboot()
+    another_build_is_not_already_fixed()
     marks_that_end_a_wait()
     a_timed_out_job_is_dropped()
 
@@ -538,8 +774,18 @@ def main(dumps):
     check("and is moved into place only once it has been seen to run",
           sc.index('-c ""') < sc.index("mv $T %s" % control.PY_DIR), True)
     check("a torn unpack is told apart from one that will not run",
-          "[ -f $T/python/bin/python3.11 ] && hit /m/pythonbroke"
-          " || hit /m/nounpack" in sc, True)
+          "[ -f $T/python/bin/python3.11 ] && hit /m/pythonbroke?"
+          " || hit /m/nounpack?" in sc.replace("$(why %s)" % control.PY_ERR, ""),
+          True)
+    # The firmware's own sentence about it, carried in the marker: on the unit
+    # that needs the interpreter this tool sends, its browser has no page to
+    # read the file with, so this is the only account of why it would not run.
+    check("and the firmware's own words come back with the marker",
+          sc.count("$(why %s)" % control.PY_ERR), 4)
+    check("the agent's own stderr goes to the same file",
+          "/tmp/.dvh-agent 2>%s" % control.PY_ERR in sc, True)
+    check("and nothing but letters, digits and ._- travels in a URL",
+          "tr -c 'A-Za-z0-9._-' '_'" in sc, True)
     forced = control.run_script("10.0.0.1", 8399, bring_python=True)
     check("forced, it does not look for the unit own Python",
           "command -v $p" in forced, False)
@@ -697,11 +943,21 @@ def main(dumps):
 
     print("\nthe script the switch fetches, where length does not matter")
     sc = control.run_script("10.0.0.1", 8399)
-    for piece in ("/m/here", "http://10.0.0.1:8399", "get /tmp/.dvh-agent /a",
+    for piece in ("/m/here", "http://10.0.0.1:8399", "get $A /a",
                   "/m/fetched", "/m/nopython", "python3", "command -v"):
         if piece not in sc:
             FAILED.append("script missing %s" % piece)
     print("  ok    script fetches the agent, marks its progress, hunts a python")
+    # The browser starts its GPU process and its renderers together and every
+    # one of them runs this script - three of each, measured on K0008009 on
+    # 2026-12-09 - so they were all writing the one agent path at the same
+    # moment and then running whatever that file had become.
+    check("the agent is downloaded to a name of its own",
+          "A=/tmp/.dvh-agent.$$" in sc, True)
+    check("and moved into place, which is atomic",
+          "mv -f $A /tmp/.dvh-agent" in sc, True)
+    check("so nothing ever writes the path it is run from",
+          "get /tmp/.dvh-agent /a" in sc, False)
     # Every download in the script went through `busybox wget` as well,
     # including the first marker, so a unit without it could not even say it
     # had got there.

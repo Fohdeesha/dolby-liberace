@@ -175,6 +175,35 @@ class Capture:
                    % (self.target, self.listener.port))
         return True
 
+    def rearm(self):
+        """Put the levels and the address back, because a reboot took them.
+
+        Measured on K0005169: a run turned WALE, WAE, UI, Dev and Shl up to
+        DETRC, restarted the unit, and every module announced INFO again when
+        it came back - so the 400 s that run spent waiting for an agent that
+        never arrived were spent with the one witness to why turned off.
+        """
+        if self._stop or self.listener is None or not self.target:
+            return False
+        if self.chan is not None:
+            self.chan.close()
+            self.chan = None
+        ok = False
+        for name in NOISY:
+            if name not in self.was:
+                continue
+            for level in LEVELS:
+                if self._put(name, level):
+                    ok = True
+                    break
+        if self._put(ADDRESS, self.target):
+            self._put(ENABLE, True)
+            self._armed = True
+            ok = True
+        log.debug("the unit's log settings were %s after the restart"
+                  % ("put back" if ok else "not readable"))
+        return ok
+
     def _keep_trying(self):
         """core_services comes up late; ask again until it is there.
 

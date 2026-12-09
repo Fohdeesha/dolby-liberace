@@ -17,6 +17,7 @@ usage: python -I tests/test_job_logic.py
 import os
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -590,15 +591,26 @@ class WaitingCtl:
         self.page_marks = []
         self.stages = []
         self.gave_up = None
+        self.gave_up_at = None
         self.last_progress = None
         self.waits = []
         self.pages_asked = 0
+        self.forgotten = 0
         for k, v in kw.items():
             setattr(self, k, v)
 
     def reached_us(self):
         return bool(self.agent_fetches or self.oob_fetches or self.script_fetches
                     or self.stages or self.page_marks)
+
+    def progress(self):
+        return (self.script_fetches, self.agent_fetches, len(self.stages),
+                self.python_fetches)
+
+    def forget_marks(self):
+        self.forgotten += 1
+        self.gave_up = self.gave_up_at = None
+        self.last_progress = None
 
     def wait_hello(self, timeout=240, since=None, hint_after=None):
         self.waits.append(timeout)
@@ -648,11 +660,15 @@ def recovers_instead_of_waiting():
         j._make_it_draw = lambda *a, **k: j.restarts.append("draw")
         j._wait_until_ready = lambda *a, **k: True
         # The real wait polls the browser for 90 s; here the answer is
-        # already decided by what browser_answers is made to say.
+        # already decided by what browser_id is made to say.
         j.BROWSER_WAIT = 0.2
+        # Where this attempt began: the fetch counters are for the whole run,
+        # so the waiting machine compares them against this.
+        j._progress_was = (0, 0, 0, 0)
+        j._browser_was = None
         return j
 
-    was = (job.control.browser_answers, job.control.has_page, job.peek.read_now,
+    was = (job.control.browser_id, job.control.has_page, job.peek.read_now,
            job.identify.tcp_open, job.dapi.reachable, job.wait_for_reboot)
     try:
         job.identify.tcp_open = lambda *a, **k: True
@@ -663,7 +679,7 @@ def recovers_instead_of_waiting():
 
         # 1. the payload ran and stopped. A reboot runs the same thing again
         #    for the same answer a minute later.
-        job.control.browser_answers = lambda *a, **k: None
+        job.control.browser_id = lambda *a, **k: None
         j = fresh()
         ctl = WaitingCtl(script_fetches=1, stages=[("here", ""), ("fetched", "")])
         got = j._await_root(ctl, since=0)
@@ -693,7 +709,7 @@ def recovers_instead_of_waiting():
         #    somewhere else: asked, not waited out.
         vh = ("  if [ -r " + chr(34) + "/usr/dolby/data/cef_init" + chr(34)
               + " ]; then" + chr(10))
-        job.control.browser_answers = lambda *a, **k: "Chrome/72.0.3626.81"
+        job.control.browser_id = lambda *a, **k: "a-browser-that-is-new"
         job.peek.read_now = lambda *a, **k: {"/etc/init.d/vh-gui": vh}
         j = fresh()
         ctl = WaitingCtl()
@@ -729,7 +745,7 @@ def recovers_instead_of_waiting():
         check("the unit is the last resort, not the second move",
               j.restarts, ["unit"])
     finally:
-        (job.control.browser_answers, job.control.has_page, job.peek.read_now,
+        (job.control.browser_id, job.control.has_page, job.peek.read_now,
          job.identify.tcp_open, job.dapi.reachable, job.wait_for_reboot) = was
 
 
@@ -808,30 +824,40 @@ def the_path_follows_the_web_engine():
 def the_reboot_a_locked_unit_needs():
     '''The one reboot in the middle of a run must not be able to end it.
 
-    By then the NVRAM fix is written and the hardware lock is still latched,
-    so the run has done the hard part and has the rest to do. On K0005169 a
-    reboot with the payload stored ran nothing at all - the browser restart
-    that the reboot was for is what runs it, and the CLI is behind that.'''
+    By then the NVRAM fix is written and verified and the hardware lock is
+    still latched, so the run has done the hard part and has the rest to do.
+    On K0005169 a reboot with the payload stored ran nothing at all, and the
+    run then waited 390 s on a unit that had already said everything it was
+    going to - so the whole recovery runs again once it is back, and a verdict
+    that recovery reaches is not the end of the run either: the CLI landing is
+    what follows one.'''
     print("the reboot a locked unit needs")
 
     class FakeOpt:
         wait = 1
         keep_payload = False
 
-    def fresh(browser_back=False, cli_lands=True):
+    def fresh(back=None, raises=False, cli_lands=True):
         j = job.Job.__new__(job.Job)
         j.host = "192.0.2.9"
         j.opt = FakeOpt()
         j.st = FakeState()
         j.on_step = None
         j.did = []
+        j._progress_was = (0, 0, 0, 0)
+        j._browser_was = None
         j._arm_payload = lambda *a, **k: j.did.append("arm")
         j._restart = lambda *a, **k: j.did.append("reboot") or True
         j._wait_until_ready = lambda *a, **k: True
-        j._restart_browser = lambda *a, **k: (j.did.append("browser")
-                                              or browser_back)
         j.report_facts = lambda *a, **k: None
         j.clear_payload = lambda *a, **k: True
+
+        def await_root(ctl, since, **kw):
+            j.did.append("recover%s" % ("" if kw.get("rebooted") else "!"))
+            if raises:
+                raise job.JobError("its browser cannot start a child")
+            return back
+        j._await_root = await_root
 
         def phase_root(ctl):
             j.did.append("cli")
@@ -842,18 +868,6 @@ def the_reboot_a_locked_unit_needs():
         return j
 
     class RebootCtl(WaitingCtl):
-        def __init__(self, back_after=None, **kw):
-            WaitingCtl.__init__(self, **kw)
-            self.back_after = back_after
-            self.waited = 0
-
-        def wait_hello(self, timeout=240, since=None, hint_after=None):
-            self.waited += 1
-            self.waits.append(timeout)
-            if self.back_after and self.waited >= self.back_after:
-                return {"uid": 0, "pid": 9}
-            return None
-
         def alive(self):
             return True
 
@@ -862,33 +876,146 @@ def the_reboot_a_locked_unit_needs():
         job.wait_for_reboot = lambda *a, **k: True
         job.stage.bios_cntl = lambda ctl: {"ble": 0, "bios_cntl": 0x88}
 
-        # the ordinary case: it comes back by itself
+        # a unit that was never locked needs none of this
         j = fresh()
-        j.unlock_hardware(RebootCtl(back_after=1), {"ble": 1})
-        check("an agent that comes back needs no mending", j.did,
-              ["arm", "reboot"])
+        j.unlock_hardware(RebootCtl(), {"ble": 0})
+        check("a unit with the lock already off is not rebooted for it",
+              j.did, [])
 
-        # it does not, and a browser restart brings it
-        j = fresh(browser_back=True)
-        j.unlock_hardware(RebootCtl(back_after=2), {"ble": 1})
-        check("otherwise the browser is asked to read the file again",
-              j.did, ["arm", "reboot", "browser"])
-
-        # nor that: the CLI lands one, which is how the first one landed
-        j = fresh(browser_back=True)
+        # the ordinary case: the recovery brings it back
+        j = fresh(back={"uid": 0, "pid": 9})
         j.unlock_hardware(RebootCtl(), {"ble": 1})
-        check("and the CLI is behind that", j.did,
-              ["arm", "reboot", "browser", "cli"])
-        check("rather than the run ending with the fix applied and the lock on",
-              True, True)
+        check("the payload is armed, the unit restarted, and the recovery run",
+              j.did, ["arm", "reboot", "recover"])
 
-        # and a unit that said it gave up is not asked twice
+        # it does not, so the CLI lands one the way the first one landed
         j = fresh()
-        j.unlock_hardware(RebootCtl(gave_up="nounpack"), {"ble": 1})
-        check("a unit that said it gave up skips the browser restart",
-              j.did, ["arm", "reboot", "cli"])
+        j.unlock_hardware(RebootCtl(), {"ble": 1})
+        check("and the CLI is behind it", j.did,
+              ["arm", "reboot", "recover", "cli"])
+
+        # and a verdict the recovery reaches is not the end of the run
+        j = fresh(raises=True)
+        j.unlock_hardware(RebootCtl(), {"ble": 1})
+        check("a verdict from the recovery does not end the run",
+              j.did, ["arm", "reboot", "recover", "cli"])
+        check("rather than stopping with the fix applied and the lock on",
+              True, True)
     finally:
         (job.wait_for_reboot, job.stage.bios_cntl) = was
+
+
+def only_a_new_browser_is_proof():
+    '''The debugging port is in the payload, so an old browser answers too.
+
+    A run given up half way leaves the browser holding that port with an
+    earlier command line on it - K0005169 answered /json/new with an HTTP 500
+    at the start of two runs - and from off the unit that is indistinguishable
+    from the browser that has just read this run's file. Reading it as proof
+    sent the walk off to arm the other generation's path over a correct one.'''
+    print("only a browser that was not there before is proof")
+
+    class FakeOpt:
+        no_cdp = False
+        wait = 10
+
+    j = job.Job.__new__(job.Job)
+    j.host = "192.0.2.9"
+    j.opt = FakeOpt()
+    j.st = FakeState()
+    j.BROWSER_WAIT = 0.6
+    j._progress_was = (0, 0, 0, 0)
+    j._browser_was = "old-one"
+    ctl = WaitingCtl()
+    ctl.hello_at = None
+    was = job.control.browser_id
+    try:
+        job.control.browser_id = lambda *a, **k: "old-one"
+        check("the browser that was already there is not proof",
+              j._browser_took_it(ctl, time.time()), None)
+        job.control.browser_id = lambda *a, **k: "a-new-one"
+        check("one that was not there is",
+              j._browser_took_it(ctl, time.time()), "live")
+        j._browser_was = None
+        job.control.browser_id = lambda *a, **k: "any-browser"
+        check("and with none there before, any of them is",
+              j._browser_took_it(ctl, time.time()), "live")
+    finally:
+        job.control.browser_id = was
+
+
+def what_ran_is_counted_per_attempt():
+    '''The fetch counters are for the whole run, and were read as this attempt's.
+
+    A second attempt - another shape, another path, after a reboot - read the
+    first one's fetches as its own and answered "something of ours has already
+    run", which skips every cure there is.'''
+    print("what ran is counted per attempt")
+    j = job.Job.__new__(job.Job)
+    ctl = WaitingCtl()
+    ctl.script_fetches = 2
+    ctl.agent_fetches = 1
+    ctl.stages = [("here", "")]
+    ctl.python_fetches = 0
+    check("with no snapshot at all, nothing of ours has run",
+          j._ran_since(ctl), False)
+    check("and a caller that wants the other answer asks for it",
+          j._ran_since(ctl, unknown=True), True)
+    j._progress_was = job.ctl_progress(ctl)
+    check("nothing new means nothing of ours ran", j._ran_since(ctl), False)
+    ctl.script_fetches += 1
+    check("and a fetch since then means it did", j._ran_since(ctl), True)
+
+
+def the_uptime_wait_is_not_a_frozen_number():
+    '''The hub answers one connection with the model it had when it opened.
+
+    Measured on K0008009 with the unit 195 s up: `value` answered 195, then
+    195 again six seconds later, then 195 after a fresh INIT on the same
+    socket. So 0.1.43's "one channel for the whole wait" - which replaced a
+    connection every five seconds, for good reasons - could never see the
+    uptime advance: a unit already past the threshold returned at once, which
+    hid it, and a unit that had just booted waited the whole 300 s limit in
+    silence. That is the state this wait exists for.'''
+    print("the wait for a unit to be up long enough")
+
+    class Frozen:
+        '''a channel that answers with the uptime it had when it opened'''
+
+        def __init__(self, up):
+            self.up = up
+            self.asked = 0
+
+        def value(self, name):
+            self.asked += 1
+            return self.up
+
+        def close(self):
+            pass
+
+    j = job.Job.__new__(job.Job)
+    j.host = "192.0.2.9"
+    slept = []
+    was = (time.sleep, job.identify.tcp_open)
+    try:
+        time.sleep = lambda n: slept.append(n)
+        job.identify.tcp_open = lambda *a, **k: True
+
+        chan = Frozen(job.Job.READY_UPTIME + 5)
+        check("a unit already up long enough returns at once",
+              j._poll_until_ready(chan, time.time(), 300, False, 0), True)
+        check("after one read", chan.asked, 1)
+        check("and no waiting", slept, [])
+
+        del slept[:]
+        chan = Frozen(job.Job.READY_UPTIME - 20)
+        check("a unit that has just booted still returns",
+              j._poll_until_ready(chan, time.time(), 300, False, 0), True)
+        check("after one read of a number that never changes", chan.asked, 1)
+        check("having waited out what was left rather than polling it",
+              20 <= sum(slept) <= 22, True)
+    finally:
+        (time.sleep, job.identify.tcp_open) = was
 
 
 def main():
@@ -902,6 +1029,9 @@ def main():
     draws()
     page_marks()
     the_path_follows_the_web_engine()
+    only_a_new_browser_is_proof()
+    the_uptime_wait_is_not_a_frozen_number()
+    what_ran_is_counted_per_attempt()
     recovers_instead_of_waiting()
     the_reboot_a_locked_unit_needs()
     probes_for_an_agent_quickly()

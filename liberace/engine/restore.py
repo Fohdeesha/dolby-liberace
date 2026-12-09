@@ -86,7 +86,10 @@ def read_settings(image):
            "securebootsetup_records": 0, "attempt_secure_boot_on": 0,
            "factory_key_provision_on": 0,
            "amitse_records": 0, "password_set": 0, "stock_admin_hash": 0,
-           "pk_entries": 0, "pk_valid": 0}
+           "pk_entries": 0, "pk_valid": 0,
+           # records named right and laid out differently: another firmware
+           # build, whose offsets this tool does not know
+           "other_length": {}}
     stores = biosfix.find_nvram_stores(img)
 
     def walk_range(lo, hi):
@@ -125,6 +128,10 @@ def read_settings(image):
                         out["password_set"] += 1
                         if biosfix.STOCK_ADMIN_HASH in body:
                             out["stock_admin_hash"] += 1
+                elif enm and dlen != biosfix.RECORD_LENGTHS.get(enm):
+                    # Only entries that name themselves: every chain's later
+                    # links carry no name of their own and inherit the head's.
+                    out["other_length"].setdefault(enm, set()).add(dlen)
 
     for vo, lo, hi in stores:
         walk_range(lo, hi)
@@ -142,7 +149,17 @@ def stock_facts(image):
     facts = read_settings(image)
     _, patch, _, _ = biosfix.compute_nvram_patch(image)
     facts["bytes_the_fix_would_change"] = len(patch)
-    facts["fixed"] = len(patch) == 0
+    # An empty patch means "nothing left to change" only where the fix found
+    # the records it edits. On a firmware that lays them out differently it
+    # finds none of them, the patch comes back empty, and a unit nothing was
+    # done to reads as already fixed - which is the one wrong answer this
+    # whole function exists to avoid.
+    facts["other_length"] = dict(
+        (k, sorted(v)) for k, v in (facts.get("other_length") or {}).items())
+    facts["records_found"] = bool(facts["setup_records"]
+                                  and facts["securebootsetup_records"]
+                                  and facts["amitse_records"])
+    facts["fixed"] = len(patch) == 0 and facts["records_found"]
     facts["stock"] = bool(facts["bios_lock_on"]
                           and facts["attempt_secure_boot_on"]
                           and facts["factory_key_provision_on"]
@@ -164,6 +181,20 @@ def print_stock_facts(f):
     util.info("Platform Key entries         %d, still valid %d"
               % (f["pk_entries"], f["pk_valid"]))
     util.info("bytes the fix would change   %d" % f["bytes_the_fix_would_change"])
+    if not f.get("records_found", True):
+        for name, count in (("Setup", f["setup_records"]),
+                            ("SecureBootSetup", f["securebootsetup_records"]),
+                            ("AMITSESetup", f["amitse_records"])):
+            if count:
+                continue
+            other = (f.get("other_length") or {}).get(name)
+            util.fail("no %s record of the %d bytes this fix edits%s - so "
+                      "nothing inside it was read, and this unit is NOT fixed "
+                      "whatever the byte count above says"
+                      % (name, biosfix.RECORD_LENGTHS[name],
+                         "" if not other else
+                         ", only %s bytes"
+                         % " and ".join(str(n) for n in other)))
     if f["stock"]:
         util.ok("this unit is stock: Secure Boot on, stock password, BIOS Lock on")
     elif f["fixed"]:

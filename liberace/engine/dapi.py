@@ -574,14 +574,27 @@ def read_mark(host, timeout=8.0):
         return None
 
 
-def write_mark(host, text, timeout=8.0, tries=3):
+def write_mark(host, text, timeout=8.0, tries=3, wait=0.0):
     """Record it and read it back. Returns what the unit holds after.
 
     The hub applies a write a moment after it answers it, and a
     connection opened straight afterwards is served the object list from
     before it - so a single read back says the write failed when it did
     not. Measured on K0008009; read more than once before believing it.
+
+    `wait` is how long to wait for the control channel before trying at all.
+    A run that has just restarted the unit is served tcp/22 in about 35 s and
+    core_services minutes later, and this was then written into a refused
+    connection and quietly lost - on every unit that arrived with BIOS Lock
+    on, which is every unit this tool is for.
     """
+    if wait and not reachable(host, timeout=3.0):
+        log.info("waiting up to %ds for the unit's control channel, so it can "
+                 "be marked" % int(wait))
+        if not wait_reachable(host, timeout=wait):
+            log.debug("%s: no control channel, so %s was not written"
+                      % (host, MARK_FIELD))
+            return None
     try:
         with Dapi(host, timeout=timeout) as d:
             d.set_value(MARK_FIELD, text)

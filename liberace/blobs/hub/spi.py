@@ -51,6 +51,12 @@ FGO = 1 << 16
 CYCLE_READ = 0 << 17
 CYCLE_WRITE = 2 << 17
 CYCLE_ERASE = 3 << 17
+# The two read cycles the controller offers besides a plain read. Sunrise
+# Point's hardware sequencer takes the flash operation in the same field, so
+# the part can be asked what it is and what it can erase without any help
+# from the descriptor - which is what this tool used to assume instead.
+CYCLE_RDID = 6 << 17
+CYCLE_SFDP = 5 << 17
 
 REGIONS = ("Descriptor", "BIOS", "ME", "GbE", "Platform Data")
 
@@ -282,6 +288,58 @@ class Spi:
         for i in range(0, n, 4):
             out += struct.pack("<I", self.rd(FDATA0 + i))
         return bytes(out[:n])
+
+    def cycle(self, kind, addr, n):
+        """One read-shaped cycle, returning n bytes. Nothing is written."""
+        self.clear_status()
+        self.wr(FADDR, addr & 0x07FFFFFF)
+        self.wr(HSFSTS_CTL, FGO | kind | ((n - 1) << 24))
+        ok, status = self.wait()
+        if not ok:
+            raise IOError("cycle %#x at 0x%06x failed, HSFSTS_CTL=0x%08x"
+                          % (kind >> 17, addr, status))
+        out = bytearray()
+        for i in range(0, n, 4):
+            out += struct.pack("<I", self.rd(FDATA0 + i))
+        return bytes(out[:n])
+
+    def jedec_id(self):
+        """The three JEDEC id bytes, read from the part itself.
+
+        The controller's own RDID cycle, which is what flashrom uses on this
+        generation. Needs no descriptor and changes nothing.
+        """
+        return self.cycle(CYCLE_RDID, 0, 3)
+
+    def sfdp(self, addr=0, n=64):
+        """The part's SFDP bytes. Raises when the part has no SFDP."""
+        got = self.cycle(CYCLE_SFDP, addr, n)
+        if addr == 0 and got[:4] != b"SFDP":
+            raise IOError("this part answered the SFDP cycle with %r, not a "
+                          "parameter table" % got[:4])
+        return got
+
+    def protected_ranges(self):
+        """[(n, base, limit, write-protected, read-protected)] that are set.
+
+        PR0-PR4 override everything else, including a BIOSWE this tool has
+        just set: a cycle inside a protected range is dropped and reports a
+        plain failure, which looks exactly like a chipset that blocked the
+        write for some other reason. Empty on every unit seen so far.
+        """
+        out = []
+        for i in range(5):
+            v = self.rd(PR0 + 4 * i)
+            if not v:
+                continue
+            out.append((i, (v & 0x7FFF) << 12, (((v >> 16) & 0x7FFF) << 12) | 0xFFF,
+                        bool(v & (1 << 31)), bool(v & (1 << 15))))
+        return out
+
+    def bios_window(self):
+        """(base, limit) of the BIOS region, from the controller."""
+        bfp = self.rd(BFPREG)
+        return (bfp & 0x7FFF) << 12, (((bfp >> 16) & 0x7FFF) << 12) | 0xFFF
 
     def program(self, addr, data):
         """One write cycle. Returns (ok, status). Nothing is erased."""
