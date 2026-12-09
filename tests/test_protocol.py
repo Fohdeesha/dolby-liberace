@@ -10,6 +10,8 @@ usage: python -I tests/test_protocol.py [path-to-a-16MB-dump ...]
 import os
 import struct
 import sys
+import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -48,7 +50,118 @@ def check(name, got, want):
         FAILED.append(name)
 
 
+def marks_that_end_a_wait():
+    '''A mark that means the script stopped has to end the wait.
+
+    Measured on K0005169: the hub said it had no interpreter 169 s into the
+    run, and the run went on waiting for an agent for another 534 s - and
+    restarted the unit in the middle of it. Nothing arrives after one of
+    these marks, so the wait is dead time and the restart is worse.'''
+    print("marks that mean the payload has stopped")
+
+    def bare():
+        c = control.Control.__new__(control.Control)
+        c._lock = threading.Lock()
+        c.stages = []
+        c.page_marks = []
+        c.gave_up = None
+        c.last_progress = None
+        c.hinted = False
+        c.hello_at = None
+        c.facts = None
+        c.agent_fetches = c.oob_fetches = c.script_fetches = 0
+        c.python_fetches = 0
+        return c
+
+    c = bare()
+    c.mark("10.0.0.1", "/m/here")
+    check("a mark that means progress is not giving up", c.gave_up, None)
+    c.mark("10.0.0.1", "/m/nounpack")
+    check("one that means it stopped is", c.gave_up, "nounpack")
+    t0 = time.time()
+    check("and the wait ends there", c.wait_hello(timeout=20), None)
+    check("without sitting out the timeout", time.time() - t0 < 5, True)
+
+    # The other half: ten megabytes of interpreter, thirty unpacked into a
+    # tmpfs and then started, which takes longer than any fixed patience. A
+    # mark that says the slow part is happening has to extend the wait rather
+    # than let it run out underneath it.
+    c2 = bare()
+    c2.PROGRESS_GRACE = 4
+    c2.mark("10.0.0.1", "/m/gotpython")
+    check("a progress mark is remembered", bool(c2.last_progress), True)
+    t0 = time.time()
+    c2.wait_hello(timeout=1)
+    check("and the wait follows it, not the clock", time.time() - t0 >= 3, True)
+
+
+def a_timed_out_job_is_dropped():
+    '''A job nobody is waiting for must not be handed to a late agent.
+
+    `call` used to leave the job in the queue when it timed out, so an agent
+    that turned up afterwards was given a command minutes after the run had
+    given up on it, with nothing reading the result.'''
+    print("a job that timed out")
+    c = control.Control.__new__(control.Control)
+    c._lock = threading.Lock()
+    c._queue = []
+    c._results = {}
+    c._next_id = 1
+    c.runid = "abc"
+    try:
+        c.call("sh", timeout=0.4, cmd="true")
+    except TimeoutError:
+        pass
+    check("is not left for the next agent to pick up", c._queue, [])
+    check("so a late agent is given nothing", c.take_job("10.0.0.1", "abc"), "")
+
+
+def helpers_use_the_interpreter_that_is_there():
+    '''A firmware with no Python runs the agent under the one this tool carries.
+
+    Everything else that runs on the hub was started as `python3`, which on
+    that firmware is not a command at all - so such a unit would get root,
+    read its flash, and fail on the write, which is the whole point of the
+    run. The agent says what works and the tool uses that.'''
+    print("the interpreter the hub's helpers run under")
+    c = control.Control.__new__(control.Control)
+    c.python = "python3"
+    check("python3 until the hub says otherwise", c.python, "python3")
+    c.note_python({"uid": 0})
+    check("a hub that says nothing changes nothing", c.python, "python3")
+    c.note_python({"python": "/lib/ld-linux-x86-64.so.2 /tmp/.dvhpy/python/bin/python3.11"})
+    check("and what it says is what helpers are started with",
+          c.python.endswith("python3.11"), True)
+
+    agent = _hub_module("agent.py")
+    cmd = agent.python_cmd()
+    check("the agent works out a command that runs", bool(cmd), True)
+    # `facts()` itself calls os.getuid, which this suite also runs on
+    # Windows, so the fact that it reports it is read out of the source.
+    src = open(blobs.path("hub", "agent.py"), encoding="utf-8").read()
+    check("and the agent reports it in its facts",
+          'f["python"] = python_cmd()' in src, True)
+
+    # Structural, because this was eight call sites and one of them was the
+    # writer: nothing may hard-code the interpreter's name again.
+    import re as _re
+    bad = []
+    here = os.path.dirname(os.path.abspath(__file__))
+    eng = os.path.join(os.path.dirname(here), "liberace", "engine")
+    for name in sorted(os.listdir(eng)):
+        if not name.endswith(".py"):
+            continue
+        text = open(os.path.join(eng, name), encoding="utf-8").read()
+        for m in _re.finditer(r'sh\(\s*"python3[ "]', text):
+            bad.append("%s:%s" % (name, text[:m.start()].count(chr(10)) + 1))
+    check("no helper is started as python3 any more", bad, [])
+
+
 def main(dumps):
+    helpers_use_the_interpreter_that_is_there()
+    marks_that_end_a_wait()
+    a_timed_out_job_is_dropped()
+
     print("power user key")
     key, crc, X = pukey.build(2213)
     # the key the live unit accepted: "Key is valid", expires 2038

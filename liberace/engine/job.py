@@ -352,9 +352,18 @@ class Job:
         """
         if self.opt.fresh_payload:
             return False
+        if getattr(self, "asked_for_an_agent", False):
+            # Asked already in this run and nothing answered. Nothing since
+            # then could have put one there - a payload is only written after
+            # this - and each ask is sixteen seconds of silence. The walk
+            # clears this whenever it writes one or restarts the unit.
+            log.debug("nothing answered earlier in this run, so not asking again")
+            return False
+        log.debug("asking whether an agent from an earlier run is still up")
         try:
-            facts = ctl.call("facts", timeout=45)
+            facts = ctl.call("facts", timeout=self.PROBE_WAIT)
         except TimeoutError:
+            self.asked_for_an_agent = True
             return False      # nothing there, which is the normal case
         if not (facts and facts.get("ok") and facts.get("uid") == 0):
             return False
@@ -413,8 +422,14 @@ class Job:
         # that keeps its switch file somewhere else: it cannot say so until a
         # payload has been written and nothing has come back.
         paths_left = 1
+        # And the places a firmware has been found keeping that file, for a
+        # unit that will not name its own. Two generations, two paths, and
+        # nothing off the unit can tell which this is - so when nothing of
+        # ours runs, the other one is worth an attempt before a person is
+        # asked to find out and pass `--flag-path`.
+        others = [p for p in control.FLAG_PATHS if p != self.flag_path]
         for attempt in range(1, attempts + len(control.SHAPE_ORDER)
-                             + len(fetches) + 1):
+                             + len(fetches) + len(others) + 1):
             try:
                 return self._root_once(ctl, shape=shape)
             except JobError as e:
@@ -454,8 +469,30 @@ class Job:
                     continue
                 # An agent that was downloaded and died is the same on every
                 # shape and with every download, and each further attempt costs
-                # four minutes for the same answer.
-                if self.hint in ("fetch", "agent", "browser") or not shapes:
+                # four minutes for the same answer. So is an interpreter this
+                # tool sent that would not run: every shape runs the same
+                # script, and the script is what stopped.
+                if self.hint in ("fetch", "agent", "browser", "python"):
+                    raise
+                # Nothing of ours ran at all and the unit would not say where
+                # it keeps the switch file. The payload names that path, and a
+                # payload naming a file the firmware does not have runs
+                # nothing - so the other known path is the cheapest thing
+                # left to try, and it needs nothing from the unit.
+                if self.hint in (None, "children") and others:
+                    nxt = others.pop(0)
+                    while others and nxt == self.flag_path:
+                        nxt = others.pop(0)
+                    if nxt != self.flag_path:
+                        self.flag_found = nxt
+                        self.st.set(flag_path=nxt, payload_set=False)
+                        log.warn("nothing of ours ran and this unit would not "
+                                 "say where it keeps the browser's switch "
+                                 "file; arming %s instead, which is where the "
+                                 "other firmware generation keeps it" % nxt)
+                        self.hint = None
+                        continue
+                if not shapes:
                     raise
                 shape = shapes.pop(0)
                 log.warn("nothing came back from the hub with that way into "
@@ -502,6 +539,13 @@ class Job:
                 self.st.set(cli_closed_at=None)
         raise last
 
+    # How long to wait for an answer when asking whether an agent is there at
+    # all. An idle agent backs its polling off to ten seconds, so an answer
+    # takes twelve at the very worst. The 45 s this was spent in silence on
+    # every run that found no agent - which is every run that starts cold -
+    # twice over, because the walk asks again after a payload is set.
+    PROBE_WAIT = 16
+
     # How long to wait for the control channel when the shell has wedged. It is
     # the only remote way to restart a unit, and core_services can take minutes.
     CHANNEL_WAIT = 180
@@ -525,6 +569,14 @@ class Job:
     # our switch. Measured on a slow unit: the renderer arrived 81 s after the
     # switch was set, and a 60 s wait restarted the unit seconds before it.
     CDP_PATIENCE = 240
+    # How long to wait for the two CLI commands that matter. Both are
+    # answered at once on a unit that is keeping up, and K0005169 took over
+    # 30 s to answer the first and over 45 s to answer a plain `system
+    # netstat` - a window that runs out does not lose the command, it leaves
+    # its answer to arrive in the middle of the next one.
+    SET_WAIT = 75
+    READ_WAIT = 60
+
     # How long the hub has to have been up before epsh will serve a session.
     # tcp/22 answers long before that - dropbear is up in seconds while the GUI
     # that epsh belongs to is still starting - so waiting on the port is what
@@ -547,11 +599,20 @@ class Job:
         start = time.time()
         said = False
         refused = 0
+        # One channel for the whole wait. The hub sends its entire object
+        # model - 398 objects on WAE 67 - down every new connection and logs
+        # six lines about it, and this used to open one every five seconds.
+        chan = dapi.Session(self.host, timeout=6.0)
+        try:
+            return self._poll_until_ready(chan, start, limit, said, refused)
+        finally:
+            chan.close()
+
+    def _poll_until_ready(self, chan, start, limit, said, refused):
         while time.time() - start < limit:
             up = None
             try:
-                with dapi.Dapi(self.host, timeout=6.0) as d:
-                    up = int(d.value("Device.SystemResource.SystemUptime"))
+                up = int(chan.value("Device.SystemResource.SystemUptime"))
             except Exception as e:
                 up = None
                 # "refused" is the host saying it is up and this service is
@@ -715,17 +776,16 @@ class Job:
         """Set the one thing only the CLI can set, then wait for root."""
         since = time.time()
         self._wait_out_last_session()
-        facts = None
-        restarted = False
         with self._session() as sess:
             log.ok("logged into the CLI")
             # the switch restarts the GUI too, and the agent checking in is the
             # proof it was stored, so its reply is not waited for either
             out = sess.run("devtools set-cmdline-switch %s" % cli.quote_arg(pay),
-                           total=30, require=False)
+                           total=self.SET_WAIT, require=False)
             if out.strip():
                 log.debug("set-cmdline-switch said: %s" % out.strip()[:200])
             self.st.set(payload_set=True)
+            self.asked_for_an_agent = False
             # Either the GUI restarts and runs this within a minute or it is
             # not going to on its own, so the first wait is short and a
             # restart - which does make it take effect - is the next move
@@ -741,7 +801,8 @@ class Job:
             stored = None
             try:
                 stored = _switch_value(sess.run("devtools show-cmdline-switch",
-                                                total=40, require=False))
+                                                total=self.READ_WAIT,
+                                                require=False))
             except cli.CliError as e:
                 log.debug("could not read the switch back: %s" % e)
             if stored is None:
@@ -753,8 +814,8 @@ class Job:
                 try:
                     with self._session() as s2:
                         stored = _switch_value(
-                            s2.run("devtools show-cmdline-switch", total=40,
-                                   require=False))
+                            s2.run("devtools show-cmdline-switch",
+                                   total=self.READ_WAIT, require=False))
                 except cli.CliError as e:
                     log.warn("still could not read the payload back (%s), so "
                              "carrying on without knowing whether it was stored "
@@ -777,82 +838,47 @@ class Job:
                          "right after being given one. Carrying on, because the "
                          "unit itself is the only thing that can settle it")
             elif verdict == "other":
-                log.fail("the hub stored something other than the payload")
-                log.fail("  wanted: %s" % pay)
-                log.fail("  stored: %s" % stored)
-                self.fail("not going on")
-
-            # The payload is a renderer command prefix, so it only runs when
-            # the browser spawns a renderer. Asking the browser to open a page
-            # would force one - but only on real Chrome. The hub runs CEF,
-            # whose DevTools server answers /json/new with a 500, so this
-            # usually does nothing and is kept because it costs nothing.
-            if ctl.spawn_renderer_on(self.host, CDP_PORT):
-                log.ok("asked the hub's browser to open a page, which is what "
-                       "makes it run the payload")
-
-            # An open debugging port is the browser telling us it restarted
-            # with our switch - the expensive half of the job, already done.
-            # Rebooting the unit then throws it away, and a renderer has been
-            # measured arriving 81 s after the switch on a slow unit. So wait
-            # properly while the port says the switch is live.
-            # A factory-fresh hub runs no app, wants its out-of-box page, and
-            # has no out-of-box URL - so it draws nothing, and a renderer
-            # command prefix with no renderer never runs. Detected, so fixed.
-            if not control.has_page(self.host, CDP_PORT):
-                self._make_it_draw(ctl)
-
-            live = identify.tcp_open(self.host, CDP_PORT, 2.0)
-            if live:
-                which = control.browser_answers(self.host, CDP_PORT)
-                if which:
-                    log.debug("the browser on tcp/%d is %s" % (CDP_PORT, which))
+                # One more read on a fresh session before giving up on the
+                # run. A slow unit's CLI hands back the previous command's
+                # output - `system netstat -> h5bcb32` on K0005169 - and that
+                # reads exactly like a hub that stored the wrong thing, while
+                # the file itself is fine. A second session cannot be one
+                # reply behind, because it has sent nothing yet.
+                log.warn("the hub read back something that is not the payload; "
+                         "reading it again on a fresh session before giving up")
+                again = None
+                try:
+                    with self._session() as s3:
+                        again = _switch_value(
+                            s3.run("devtools show-cmdline-switch",
+                                   total=self.READ_WAIT, require=False))
+                except cli.CliError as e:
+                    log.debug("the second read failed too: %s" % e)
+                verdict = readback_verdict(pay, again)
+                if verdict in ("whole", "shown"):
+                    log.ok("it reads back right on a fresh session (%d "
+                           "characters), so the first read was the session "
+                           "being behind rather than the file" % len(again))
                 else:
-                    # measured on hardware: a wal-e on its way out holds the
-                    # port while the one coming up fails to bind it
-                    log.warn("tcp/%d is open but nothing answers on it, which "
-                             "means a browser that is going down still holds "
-                             "the socket and the live one has no debugging "
-                             "port" % CDP_PORT)
-                    live = False
-            first = min(self.opt.wait, self.CDP_PATIENCE if live
-                        else self.PAYLOAD_WAIT)
-            if live:
-                log.ok("the hub's browser is running our command line (tcp/%d is "
-                       "open), so the switch has taken effect" % CDP_PORT)
-                log.info("waiting %ds for it to draw something, which is what runs "
-                         "the payload - restarting the unit would throw that away"
-                         % first)
-            else:
-                log.info("waiting for the GUI to run it (%ds, then restarting the "
-                         "unit)" % first)
-            facts = ctl.wait_hello(timeout=first, since=since)
-            if not facts:
-                # One more look before doing anything drastic. An agent that
-                # arrived while we were deciding to give up is a real agent,
-                # and restarting the unit on top of it throws away root we
-                # already had - which is exactly what happened on 2026-12-05,
-                # four seconds too late.
-                facts = ctl.wait_hello(timeout=15, since=since)
-            if not facts:
-                log.info("the payload is stored but the GUI has not run it; "
-                         "restarting the unit so it starts with it in place")
-                self._restart()
-                restarted = True
-        if not facts:
-            if not wait_for_reboot(self.host):
-                log.warn("it did not come back on tcp/22 in time")
-            # An agent that checked in between asking for the restart and the
-            # unit going down is already dead. Seen on 2026-12-05: the GUI ran
-            # the payload four seconds after the restart was asked for, and
-            # that agent's pid was taken as the live one. Only one that arrives
-            # after the unit is back counts.
-            if restarted:
-                since = time.time()
-            facts = ctl.wait_hello(timeout=self.opt.wait, since=since)
+                    log.fail("the hub stored something other than the payload")
+                    log.fail("  wanted: %s" % pay)
+                    log.fail("  stored: %s" % stored)
+                    if again is not None and again != stored:
+                        log.fail("  and on a second read: %s" % again)
+                    self.fail("not going on")
+
+        # The session is closed here on purpose. epsh keeps a slot for about
+        # three minutes after one is used and allows only a few at once, and
+        # everything below is a wait or a read over the browser's own port -
+        # so holding a session through a four minute wait buys nothing and
+        # makes the next session harder to get. A session that was still open
+        # while the hub restarted its GUI has been seen to hold a slot until
+        # the unit was power-cycled.
+        facts = self._await_root(ctl, since)
         if not facts:
             why = self._why_no_agent(ctl)
-            if self.hint == "shape":
+            if (self.hint in ("shape", "children")
+                    or not ctl.reached_us()):
                 # Nothing of ours ran, so the payload is no use to a later run
                 # and this firmware's browser may not survive it: one unit was
                 # left unable to render anything with a payload its launcher
@@ -877,6 +903,241 @@ class Job:
                     agent_starts=facts.get("starts"), payload_shape=shape)
         self.st.done("root")
         return facts
+
+    # How long the browser gets to come back after the CLI session stopped
+    # it. Logging in makes the launcher stop wal-e; the one that starts is
+    # what reads the file this run has just written, and its debugging port
+    # answering is the proof it did. Measured on K0008009: 3 to 9 s, and on
+    # K0005169 the new browser came up 3.5 s after the login - half a second
+    # after the switch was written, which is the race this exists to win.
+    BROWSER_WAIT = 90
+    # How long a live browser gets to run the payload before anything is read
+    # off it. The GPU process starts at once and a renderer within seconds, so
+    # silence past this is a payload that is not going to run as it stands.
+    QUIET_BEFORE_ASKING = 30
+
+    def _browser_took_it(self, ctl, since, limit=None):
+        """Wait until the hub's browser answers on the debugging port.
+
+        That port is in the payload and nothing else on the unit opens it, so
+        a browser answering there is the browser saying it read the switch
+        file. Returns "ran" when something of ours has already run (better
+        news still), "live", or None.
+        """
+        limit = self.BROWSER_WAIT if limit is None else limit
+        start = time.time()
+        said = False
+        while time.time() - start < limit:
+            if self._landed(ctl, since) or ctl.script_fetches or ctl.stages:
+                return "ran"
+            which = control.browser_answers(self.host, CDP_PORT)
+            if which:
+                log.ok("the hub's browser is running our command line (tcp/%d "
+                       "answers as %s), so the switch has taken effect"
+                       % (CDP_PORT, which))
+                return "live"
+            if not said and time.time() - start > 20:
+                said = True
+                log.info("waiting for its browser to come back with the switch "
+                         "- logging into the CLI stops it, and the one that "
+                         "starts is what reads the file")
+            time.sleep(3)
+        return None
+
+    def _landed(self, ctl, since):
+        return bool(ctl.hello_at and ctl.hello_at > since)
+
+    def _path_from_launcher(self, ctl):
+        """(the path this unit's launcher names, whether anything was read).
+
+        Read through the debugging port the payload itself just opened, so it
+        needs no root and runs nothing. Asked here rather than after the
+        silence because a payload pointed at a file this firmware does not
+        have is indistinguishable from every other silence, and waiting that
+        out costs a four minute wait and a reboot before anything is learnt -
+        which is exactly what K0005169 cost, twice, on 2026-12-08.
+        """
+        paths = ["/etc/init.d/vh-gui", "/usr/bin/vh-x-session"]
+
+        def try_read():
+            try:
+                return peek.read_now(self.host, paths) or {}
+            except Exception as e:
+                log.debug("could not read the launcher script: %s" % e)
+                return {}
+
+        got = try_read()
+        if not got.get(paths[0]) and ctl.page_please(self.host, CDP_PORT):
+            # It had no page to read a file with, and the browser made one.
+            # A browser that cannot even do that is one whose children are
+            # all dying, which the caller reads as the answer it is.
+            got = try_read()
+        read_any = any(v for v in got.values())
+        named = peek.switch_file_from_script(got.get(paths[0]) or "")
+        if not named:
+            log.debug("its launcher script did not name a switch file")
+            return None, read_any
+        peek.remember(self.host, named)
+        if named == self.flag_path:
+            log.ok("its own launcher names the switch file %s, which is where "
+                   "the payload is" % named)
+            self.st.set(flag_path=named)
+            return None, read_any
+        return named, read_any
+
+    def _restart_browser(self):
+        """Start the hub's browser again, which is what re-reads the switch file.
+
+        One call over the unit's own control channel: no shell session, no
+        reboot. It is the whole of what a reboot does for a payload and none
+        of what it costs - and the race it mends is real, measured on
+        K0005169, where the launcher started the new browser 3.5 s after the
+        CLI login and the switch was written 3.2 s in. Half a second the other
+        way and that browser reads the file as it was.
+
+        Only ever asked for when no browser answers the debugging port: on
+        WAE 67 a restart asked for while one is coming up leaves two of them
+        fighting over that port, and the live one then has none.
+        """
+        if control.browser_answers(self.host, CDP_PORT):
+            log.debug("a browser already answers, so it is left alone")
+            return False
+        if not dapi.reachable(self.host, timeout=3.0):
+            log.debug("no control channel, so the browser cannot be restarted")
+            return False
+        try:
+            with dapi.Dapi(self.host, timeout=15.0) as d:
+                d.call("appManager", "restartWale")
+        except Exception as e:
+            log.debug("appManager.restartWale: %s" % e)
+            return False
+        log.info("asked the hub to start its browser again, which re-reads the "
+                 "switch file")
+        return True
+
+    def _await_root(self, ctl, since):
+        """Wait for the payload to land root, mending what can be mended.
+
+        Four things can be wrong once the payload is stored, and each has its
+        own cure, so this asks rather than waits:
+
+          the browser has not come back yet       wait for its debugging port
+          it came back without our switch         start it again, once
+          it has the switch and runs nothing      the file may not be where we
+                                                  wrote it, which the unit's
+                                                  own launcher script says
+          it ran and said why it stopped          stop waiting, say so
+
+        The unit is only restarted when nothing of ours has ever run and a
+        browser restart has already been tried. A reboot was the second move
+        here, and on K0005169 it threw away a payload that had demonstrably
+        run and then waited 390 s on a unit that was never going to answer.
+        """
+        where = self._browser_took_it(ctl, since)
+        if where is None:
+            log.warn("its browser has not come back with our switch, so either "
+                     "the launcher restarted it before the file was written or "
+                     "it did not read the file")
+            if self._restart_browser():
+                where = self._browser_took_it(ctl, since)
+        if self._landed(ctl, since):
+            return ctl.facts
+        if where == "live":
+            # A live browser with our port open and nothing run yet is the one
+            # state where reading the unit's own files is both possible and
+            # worth the ten seconds.
+            facts = ctl.wait_hello(timeout=self.QUIET_BEFORE_ASKING,
+                                   since=since,
+                                   hint_after=self.QUIET_BEFORE_ASKING + 1)
+            if facts:
+                return facts
+            if not ctl.gave_up and not ctl.script_fetches:
+                named, read_any = self._path_from_launcher(ctl)
+                if not named and not read_any and not control.has_page(
+                        self.host, CDP_PORT):
+                    # The switch reached the browser - it opened the port we
+                    # asked for - and the browser has no page and could not
+                    # read a file for us, so every child it starts is dying.
+                    # A payload naming a switch file this firmware does not
+                    # have does exactly that, and so does one this firmware
+                    # mangles. Either way nothing more will happen here.
+                    self.say_browser_argv(self.last_payload)
+                    log.warn("its browser took our debugging port and has no "
+                             "page at all, so every child it starts is dying "
+                             "- which is what a payload naming a file this "
+                             "firmware does not have looks like from here")
+                    self.hint = "children"
+                    self.fail(
+                        "the hub's browser took the command line and cannot "
+                        "start a single child through it, so nothing in the "
+                        "payload ran and it never checked in.")
+                if named:
+                    was = self.flag_path
+                    self.flag_found = named
+                    self.st.set(flag_path=named)
+                    log.warn("the payload told its shell to run %s, and this "
+                             "unit keeps that file at %s - so the shell was "
+                             "handed a path that is not there" % (was, named))
+                    self.hint = "path"
+                    self.fail(
+                        "the payload was pointing its shell at a file this unit "
+                        "does not have, so nothing in it ran and it never "
+                        "checked in. The unit has named its own switch file and "
+                        "this run arms again with it.")
+        first = min(self.opt.wait, self.CDP_PATIENCE if where
+                    else self.PAYLOAD_WAIT)
+        log.info("waiting %ds for the hub to run it" % first)
+        facts = ctl.wait_hello(timeout=first, since=since)
+        if facts:
+            return facts
+        if ctl.gave_up:
+            return None
+        # A browser with no page draws nothing, and on a unit whose setup was
+        # never completed it never will by itself. Done here rather than
+        # before the wait: it changes three of the unit's settings and may
+        # restart its browser, and a run that never needed it should not pay
+        # that - which is every run on a unit whose GPU process takes the
+        # payload.
+        if not ctl.script_fetches and not control.has_page(self.host, CDP_PORT):
+            self._make_it_draw(ctl)
+            facts = ctl.wait_hello(timeout=self.PAYLOAD_WAIT, since=since)
+            if facts:
+                return facts
+        # One more look before doing anything drastic. An agent that arrived
+        # while we were deciding to give up is a real agent, and restarting
+        # the unit on top of it throws away root we already had - which is
+        # exactly what happened on 2026-12-05, four seconds too late.
+        facts = ctl.wait_hello(timeout=15, since=since)
+        if facts:
+            return facts
+        if ctl.reached_us():
+            # The hub has opened a connection to this computer, so the network
+            # is not the problem and a reboot would set the same payload going
+            # again for the same answer a minute later. What is wanted is the
+            # diagnosis, and the walk may have another path or another shape.
+            log.info("the hub reached this computer %s, so restarting it would "
+                     "only repeat that; reading what it says instead"
+                     % _reached_how(ctl))
+            return None
+        log.info("the payload is stored and nothing on the unit has run it; "
+                 "restarting the unit so it starts with it in place")
+        if not self._restart():
+            return None
+        if not wait_for_reboot(self.host):
+            log.warn("it did not come back on tcp/22 in time")
+        # An agent that checked in between asking for the restart and the unit
+        # going down is already dead. Seen on 2026-12-05: the GUI ran the
+        # payload four seconds after the restart was asked for, and that
+        # agent's pid was taken as the live one. Only one that arrives after
+        # the unit is back counts.
+        since = time.time()
+        self._wait_until_ready()
+        where = self._browser_took_it(ctl, since)
+        if where is None:
+            log.warn("after the restart its browser still has no debugging "
+                     "port, so the switch file it read is not the one this run "
+                     "wrote")
+        return ctl.wait_hello(timeout=self.opt.wait, since=since)
 
     def _root_once(self, ctl, rounds=3, shape="renderer"):
         """Get root, treating a GUI restart as the normal course of events.
@@ -1048,6 +1309,7 @@ class Job:
             self.fail("the payload did not stay in %s: %d characters went in "
                       "and %d came back" % (self.flag_path, len(pay), len(back)))
         self.st.set(payload_set=True)
+        self.asked_for_an_agent = False
         log.ok("payload put back so the agent returns after the reboot")
         return True
 
@@ -1058,6 +1320,7 @@ class Job:
         that has stopped answering both. The agent is the fallback for a build
         that does not publish the channel.
         """
+        self.asked_for_an_agent = False
         if dapi.reachable(self.host):
             try:
                 with dapi.Dapi(self.host) as d:
@@ -1148,8 +1411,12 @@ class Job:
                      "the debugging port alone for a moment, which leaves "
                      "what is on disk alone")
             try:
+                # Bounded waiting for a session slot: this is the middle
+                # of a run, and a run can restart the unit to clear a wedged
+                # shell - which is both quicker and the actual cure.
                 got = peek.run(self.host, self.passwords(), paths=list(paths),
-                               cmdline=False, find=False) or {}
+                               cmdline=False, find=False,
+                               quick=dapi.reachable(self.host, timeout=3.0)) or {}
                 self.st.set(payload_set=False)
             except Exception as e:
                 log.debug("could not borrow a browser: %s" % e)
@@ -1301,6 +1568,11 @@ class Job:
         # of every one of these and explains none of them.
         said = [st for st, _ in getattr(ctl, "stages", [])]
         for stage, why in (
+                ("noagent",
+                 "the payload's shell ran on the unit and could not download "
+                 "the agent from this computer, so the unit can reach us for "
+                 "the script and not for the next file. `probe` lists what it "
+                 "could download with."),
                 ("pythonbroke",
                  "the Python this tool carries unpacked on the unit and would "
                  "not run. That is this tool's to fix, not the unit's: send "
@@ -1530,7 +1802,7 @@ class Job:
         """Read the things that are assumed from one unit, from this unit."""
         self.step("checking this board")
         stage.stage_helper(ctl, "board.py")
-        out = ctl.sh("python3 %s/board.py check 2>&1" % stage.HUB_DIR,
+        out = ctl.sh("%s %s/board.py check 2>&1" % (ctl.python, stage.HUB_DIR),
                      timeout=120, check=False)
         got = {}
         for line in out.strip().splitlines():
@@ -1570,6 +1842,12 @@ class Job:
 
         self.step("building the full-mode image from this unit's own flash")
         data, _ = stage.read_flash(ctl, self.st.file("before-full.bin"), label="before-full")
+        # Where this unit keeps its DXE volume, read out of its own flash.
+        # On this firmware that is 0xa50000-0xdd0000, which is what the two
+        # constants here used to say - but a build that moved it would have
+        # had the old window erased and rewritten, the old window verified,
+        # and success reported while the rebuilt modules went nowhere.
+        vol_lo, vol_end = biosfix.dxe_volume_range(data)
         try:
             img, _, _, lines, rng = biosfix.compute_full_patch(
                 data, self.opt.keep_bios_lock, self.opt.keep_pk)
@@ -1584,6 +1862,10 @@ class Job:
             log.debug(line)
         log.ok("module changes land in %#x-%#x, %s"
                % (rng[0], rng[1], log.human(rng[1] - rng[0] + 1)))
+        if not (vol_lo <= rng[0] <= rng[1] < vol_end):
+            self.fail("the rebuilt modules changed bytes outside this unit's "
+                      "DXE volume (%#x-%#x against %#x-%#x), so nothing is "
+                      "being written" % (rng[0], rng[1], vol_lo, vol_end))
         path = self.st.file("%s-fullfix.bin" % (self.st.get("serial") or "hub"))
         with open(path, "wb") as f:
             f.write(img)
@@ -1594,7 +1876,7 @@ class Job:
             self.fail("not writing the DXE volume; the NVRAM fix is already applied")
 
         self.step("writing the DXE volume")
-        out = stage.write_region(ctl, img, "dxe", 0xA50000, 0xDCFFFF)
+        out = stage.write_region(ctl, img, "dxe", vol_lo, vol_end - 1)
         for line in out.strip().splitlines()[-14:]:
             log.info(line)
         if "rc=0" not in out:
@@ -1606,8 +1888,8 @@ class Job:
 
         self.step("verifying the DXE volume byte for byte before any reboot")
         back, _ = stage.read_flash(ctl, self.st.file("after-full.bin"), label="after-full")
-        if back[0xA50000:0xDD0000] != img[0xA50000:0xDD0000]:
-            bad = sum(1 for i in range(0xA50000, 0xDD0000) if back[i] != img[i])
+        if back[vol_lo:vol_end] != img[vol_lo:vol_end]:
+            bad = sum(1 for i in range(vol_lo, vol_end) if back[i] != img[i])
             log.fail("%d bytes in the DXE volume do not match what was written" % bad)
             self.fail("the DXE volume did not verify, so this unit is NOT being rebooted. "
                       "Run the same command again to write it once more; it only becomes "
@@ -1815,9 +2097,17 @@ class Job:
         touches the flash.
         """
         url = "http://%s:%d/oob" % (ctl.advertise, ctl.port)
-        log.ok("the hub's browser has no page open, so it has nothing to draw "
-               "and nothing to run the payload")
+        log.info("the hub's browser has no page open, so it has nothing to draw "
+                 "and nothing to run the payload")
         seen = {}
+        # The channel is served by the same process as the GUI, so it is down
+        # for a few seconds every time the browser restarts - and this is
+        # called right after a CLI session, which is what restarts it. One
+        # refusal used to end this step on the unit it exists for.
+        if not dapi.reachable(self.host, timeout=3.0):
+            log.info("its control channel is not answering yet - it restarts "
+                     "with the GUI, so waiting for it")
+            dapi.wait_reachable(self.host, timeout=self.REFUSED_GRACE)
         # One connection for the lot: the hub sends its whole object model on
         # every new one, and this used to make eight.
         chan = dapi.Session(self.host, timeout=20.0)
@@ -1894,9 +2184,13 @@ class Job:
         was = self.st.get("drew_was") or {}
         if not self.st.get("drew") or not was:
             return
-        # The splash screen is these same settings, set on purpose and meant to
-        # stay. Putting the old ones back would take it straight off again.
-        if self.st.get("splash"):
+        # The splash screen is these same settings, set on purpose and meant
+        # to stay, so a run that has just set one does not put the old values
+        # back over it. Keyed on this run having set it: a unit that was
+        # already showing a splash has that URL as the value to restore, and
+        # the state flag alone left a failed run pointing the unit at a page
+        # this tool had stopped serving.
+        if getattr(self, "splashed", False):
             self.st.set(drew=False, drew_was={})
             return
         left = {}
@@ -1971,7 +2265,8 @@ class Job:
         # Last, with the payload gone and every written byte already verified.
         # Guarded inside: a unit that is unlocked but still shows Dolby's
         # screen is a disappointment, not a failed run.
-        self.st.set(splash=splash.leave(ctl, self.host))
+        self.splashed = bool(splash.leave(ctl, self.host))
+        self.st.set(splash=self.splashed)
         if reboot:
             ctl.sh("rm -rf %s %s" % (stage.HUB_DIR, " ".join(HUB_LEFTOVERS)),
                    timeout=60, check=False)
@@ -2329,6 +2624,20 @@ class Job:
         log.banner("PROCESS DONE - THIS UNIT IS BACK TO STOCK",
                    "%s  %s" % (self.host, self.st.get("serial") or ""))
         return True
+
+
+def _reached_how(ctl):
+    """What the hub actually did reach us with, for a line that says why."""
+    bits = []
+    for n, what in ((ctl.script_fetches, "fetched the payload's script"),
+                    (ctl.agent_fetches, "fetched the agent"),
+                    (len(ctl.stages), "sent %d of the payload's own marks"
+                                      % len(ctl.stages)),
+                    (ctl.oob_fetches, "fetched the page we lent it"),
+                    (len(ctl.page_marks), "rendered that page")):
+        if n:
+            bits.append(what)
+    return " and ".join(bits) if bits else "somehow"
 
 
 def choose_writer(facts, want="auto"):

@@ -340,6 +340,19 @@ STAGE_SAYS = {
     }
 
 
+# Marks that mean the script has given up: it has said why and exited, so
+# nothing will ever arrive after one of them. Waiting out the rest of a long
+# patience on top of one is dead time - measured on K0005169, where a run sat
+# for 534 s after the unit had already said it had no interpreter, and then
+# restarted the unit for good measure.
+TERMINAL_STAGES = ("nopythondl", "nounpack", "pythonbroke", "noagent")
+# Marks that say the slow part is under way. The Python this tool carries is
+# ten megabytes over the unit's own network and unpacks to thirty in a tmpfs,
+# so patience has to grow when one of these arrives rather than run out in
+# the middle of it.
+PROGRESS_STAGES = ("gotpython", "ourpython", "python", "fetched")
+
+
 HUB_PYTHON = "hubpython.tar.gz"
 # Where the borrowed Python is unpacked on the unit, and the interpreter
 # inside it. Under /tmp, which is a tmpfs: it costs 30 MB of RAM while a
@@ -1024,6 +1037,12 @@ class Control:
         self.uploaddir = uploaddir or os.getcwd()
         self.uploads = {}
         self.facts = None
+        # What to start a helper on the hub with. A firmware with no
+        # interpreter of its own runs the agent under the one this tool
+        # carries, through the loader it does have, and `python3` is then not
+        # a command at all - so the agent says what works and everything that
+        # shells out to the hub uses that.
+        self.python = "python3"
         self.hello_at = None
         # whether the hub ever reached us at all. The difference between
         # 'it could not connect' and 'it connected and then went wrong' is
@@ -1047,6 +1066,14 @@ class Control:
         self.page_marks = []
         # how far the payload's own script got, as it reports each step
         self.stages = []
+        # the mark that said the script had stopped trying, if one came, and
+        # when the last mark that meant progress arrived
+        self.gave_up = None
+        self.last_progress = None
+        # whether the long speech about opening a port has been said. It is
+        # the same speech every time and a run does several waits, so saying
+        # it per wait buried everything else in it.
+        self.hinted = False
         # The id identifies the agent this tool is driving on THIS hub, not one
         # invocation of it: a later command has to recognise the agent an earlier
         # one left running, or it would tell it to stand down and go through the
@@ -1137,10 +1164,18 @@ class Control:
             except (ValueError, TypeError):
                 self._results[int(job_id)] = {"ok": False, "error": "unreadable result"}
 
+    def note_python(self, facts):
+        """Keep the interpreter the agent says it is running under."""
+        if isinstance(facts, dict) and facts.get("python"):
+            if facts["python"] != self.python:
+                util.debug("the hub's helpers run as %r" % facts["python"])
+            self.python = facts["python"]
+
     def on_hello(self, peer, facts, runid=""):
         if runid != self.runid:
             util.debug("ignoring a hello from an agent of an earlier run (%s)" % peer)
             return
+        self.note_python(facts)
         self.facts = facts
         self.hello_at = time.time()
         util.ok("agent checked in from %s as uid %s (%s)"
@@ -1152,6 +1187,12 @@ class Control:
     # three fetches of the lent page with nothing rendering it is already
     # conclusive, and the run used to sit for another ten minutes
     NOT_RENDERING_AFTER = 90
+    # How long after the last mark that meant progress to keep waiting
+    # whatever the caller asked for. Ten megabytes of interpreter over the
+    # unit's network, thirty unpacked into a tmpfs and then started: on
+    # K0008009 that whole sequence took 38 s, and a unit slower than that one
+    # must not have the wait run out underneath it.
+    PROGRESS_GRACE = 180
 
     def wait_hello(self, timeout=240, since=None, hint_after=None):
         """Block until the agent checks in. Returns its facts, or None.
@@ -1165,15 +1206,33 @@ class Control:
         hint_after = self.HINT_AFTER if hint_after is None else hint_after
         started = time.time()
         deadline = started + timeout
-        hinted = False
+        hinted = self.hinted
         said_dead = False
         said = started
+        stretched = False
         while time.time() < deadline:
             if self.hello_at and (since is None or self.hello_at > since):
                 return self.facts
+            # The unit itself has said it stopped trying. Nothing arrives
+            # after that mark, so waiting on is time spent on a decision
+            # already made - and the caller's next move (restart the browser,
+            # restart the unit) cannot mend what this says is wrong.
+            if self.gave_up:
+                util.warn("the hub says it gave up (%s), so there is nothing "
+                          "left to wait for" % self.gave_up)
+                return None
+            if self.last_progress is not None:
+                end = self.last_progress + self.PROGRESS_GRACE
+                if end > deadline:
+                    deadline = end
+                    if not stretched:
+                        stretched = True
+                        util.info("the payload is working on it, so the wait "
+                                  "follows what it reports rather than the "
+                                  "clock")
             waited = time.time() - started
             if not hinted and waited >= hint_after and not self.reached_us():
-                hinted = True
+                hinted = self.hinted = True
                 for i, line in enumerate(self.nothing_back()):
                     (util.warn if i == 0 else util.info)(line)
                 util.info("still waiting, in case it is only slow")
@@ -1230,23 +1289,25 @@ class Control:
             else:
                 first = stage not in [s for s, _ in self.stages]
                 self.stages.append((stage, ""))
+                if stage in PROGRESS_STAGES:
+                    self.last_progress = time.time()
+                if stage in TERMINAL_STAGES:
+                    self.gave_up = stage
         if not first:
             return
         say = util.fail if stage == "nopython" else util.ok
         say("the hub says: %s" % (page.get(stage) or meaning.get(stage, stage)))
 
-    def spawn_renderer_on(self, host, cdp_port=9222):
-        """Get a renderer to exist, so there is something to prefix.
+    def page_please(self, host, cdp_port=9222):
+        """Ask the browser itself for a page. Changes nothing on the unit.
 
-        Two ways, in order of how little they disturb the unit:
-
-          * ask the browser for a page. Works on real Chrome; the hub runs CEF,
-            whose DevTools server answers /json/new with a 500, so this usually
-            does nothing.
-          * wake the unit. A hub with no screen or in power saving draws
-            nothing, and a browser with nothing drawn has no renderer - which
-            is the state found on a unit where the payload never ran. `wake`
-            is what happens when somebody walks into the room.
+        Both routes are the browser's own: the DevTools HTTP one, which real
+        Chrome answers and CEF answers with a 500, and the browser-level
+        websocket, which CEF does support. Kept apart from the rest of
+        `spawn_renderer_on` because those are method calls on somebody's
+        appliance - and on WAE 67 a restart asked for while a browser is
+        coming up leaves two of them fighting over the debugging port, after
+        which the live one has none.
         """
         if has_page(host, cdp_port):
             # Nothing to do. Waking and restarting a unit that is already
@@ -1267,6 +1328,19 @@ class Control:
                     % said)
             return True
         util.info("the browser would not make a page on request: %s" % said)
+        return False
+
+    def spawn_renderer_on(self, host, cdp_port=9222):
+        """Get a renderer to exist, so there is something to prefix.
+
+        Ways in order of how little they disturb the unit: the browser's own
+        two first, then waking the unit. A hub with no screen or in power
+        saving draws nothing, and a browser with nothing drawn has no
+        renderer - which is the state found on a unit where the payload never
+        ran. `wake` is what happens when somebody walks into the room.
+        """
+        if self.page_please(host, cdp_port):
+            return True
         from . import dapi
         if not dapi.reachable(host, timeout=3.0):
             return False
@@ -1350,9 +1424,18 @@ class Control:
         deadline = time.time() + timeout
         while time.time() < deadline:
             with self._lock:
-                if job_id in self._results:
-                    return self._results.pop(job_id)
+                res = self._results.pop(job_id, None)
+            if res is not None:
+                if op == "facts":
+                    self.note_python(res)
+                return res
             time.sleep(0.3)
+        # Take it out of the queue on the way out. A job left there is handed
+        # to the next agent that polls - which on a unit whose agent is slow
+        # to arrive means a command running minutes after the run gave up on
+        # it, with nothing reading the result.
+        with self._lock:
+            self._queue = [j for j in self._queue if j.get("id") != job_id]
         raise TimeoutError("the agent did not answer job %d (%s) in %ds" % (job_id, op, timeout))
 
     def sh(self, cmd, timeout=300, check=True):

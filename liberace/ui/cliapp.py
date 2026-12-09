@@ -176,7 +176,10 @@ def cmd_sh(a):
     j = job.Job(host, _opts(a))
     try:
         j.identify()
-        with j.control() as ctl:
+        # `--syslog` was taken and ignored here, which is worse than not
+        # offering it: the whole reason to use this command is to find out
+        # what a unit is doing, and the unit's own log is half of that.
+        with j.hub_log(), j.control() as ctl:
             j.root(ctl)
             out = ctl.sh(" ".join(a.command), timeout=a.timeout, check=False)
             print(out.rstrip())
@@ -235,7 +238,7 @@ def cmd_board(a):
     j = job.Job(host, _opts(a))
     try:
         j.identify()
-        with j.control() as ctl:
+        with j.hub_log(), j.control() as ctl:
             j.root(ctl)
             got = j.check_board(ctl)
             bg = got.get("bootguard")
@@ -479,6 +482,11 @@ def build_parser():
     s = sub.add_parser("board", help="read Boot Guard and the flash part from a unit")
     _add_common(s)
     s.add_argument("--keep-agent", action="store_true")
+    s.add_argument("--syslog", action="store_true", help=SYSLOG_HELP)
+    s.add_argument("--bring-python", dest="bring_python", action="store_true",
+                   help="send the Python this tool carries even if the unit "
+                        "has one of its own, which is how the helpers are "
+                        "proven on a unit that does")
     s.add_argument("--password", action="append", default=[])
     s.add_argument("--password-file")
     s.add_argument("--port", type=int, default=8399)

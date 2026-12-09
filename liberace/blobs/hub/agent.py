@@ -89,9 +89,50 @@ def msr(index, cpu=0):
         return struct.unpack("<Q", f.read(8))[0]
 
 
+def python_cmd():
+    """How to start this interpreter again, as a shell command.
+
+    `sys.executable` is not enough on its own. The interpreter this tool
+    carries names /lib64/ld-linux-x86-64.so.2 as its ELF interpreter and the
+    hub has no /lib64, so exec'ing that path fails with ENOENT about a file
+    that is plainly there - it is started through the loader the firmware does
+    have, and anything that starts another copy has to do the same.
+
+    Every candidate is tried rather than reasoned about, because the answer
+    decides whether the writer runs at all.
+    """
+    exe = sys.executable or "python3"
+    tries = []
+    try:
+        argv0 = open("/proc/self/cmdline", "rb").read().split(b"\0")[0]
+        argv0 = argv0.decode("utf-8", "replace")
+        if "ld-linux" in argv0:
+            tries.append(argv0 + " " + exe)
+    except Exception:
+        pass
+    tries.append(exe)
+    for ld in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-x86-64.so.2"):
+        tries.append(ld + " " + exe)
+    tries.append("python3")
+    for cmd in tries:
+        try:
+            p = subprocess.Popen(cmd.split() + ["-c", ""],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            p.communicate()
+            if p.returncode == 0:
+                return cmd
+        except Exception:
+            continue
+    return "python3"
+
+
 def facts():
     """Everything about the hub worth knowing before a flash, gathered as root."""
     f = {"uid": os.getuid(), "pid": os.getpid(), "time": time.time()}
+    try:
+        f["python"] = python_cmd()
+    except Exception as e:
+        f["python_error"] = str(e)
     try:
         f["uname"] = " ".join(os.uname())
     except Exception:

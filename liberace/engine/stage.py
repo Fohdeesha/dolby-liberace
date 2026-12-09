@@ -48,6 +48,18 @@ def stage_tools(ctl, flashrom_path):
         if not res.get("ok"):
             raise RuntimeError("could not put flashrom on the hub: %s" % res.get("error"))
         util.ok("flashrom staged on the hub (%s)" % util.human(res["bytes"]))
+    free = ctl.sh("df -k %s 2>/dev/null | tail -n 1" % HUB_DIR, check=False)
+    try:
+        kb = int(free.split()[3])
+    except (IndexError, ValueError):
+        kb = None
+    if kb is not None:
+        util.debug("%s has %s free" % (HUB_DIR, util.human(kb * 1024)))
+        # A read and a write both land a 16 MB file here, and the run that
+        # needs the most has one of each at once.
+        if kb < 48 * 1024:
+            util.warn("the unit has only %s free where the dumps go, and a read "
+                      "and a write need 16 MB each" % util.human(kb * 1024))
     ver = ctl.sh("%s/flashrom --version 2>&1 | head -n 2" % HUB_DIR, check=False)
     util.info(ver.strip().splitlines()[0] if ver.strip() else "flashrom printed nothing")
     return ver
@@ -83,6 +95,11 @@ def read_flash(ctl, dest, label="flash", tries=3):
     res = ctl.call("upload", timeout=900, path=remote, name=name)
     if not res.get("ok"):
         raise RuntimeError("the agent could not upload the dump: %s" % res.get("error"))
+    # Taken off the unit as soon as it is here. A full run reads the chip up
+    # to six times and writes it twice, and every one of those was a 16 MB
+    # file left in the unit's own storage until the run tidied up at the end -
+    # 128 MB on a partition nothing says the size of, and needless wear on it.
+    ctl.sh("rm -f %s" % remote, timeout=60, check=False)
     uploaded = os.path.join(ctl.uploaddir, name)
     with open(uploaded, "rb") as f:
         data = f.read()
@@ -152,6 +169,7 @@ def write_image(ctl, image, label="patched", ifd_bios_only=True):
     out = ctl.sh("%s/flashrom -p internal %s -w %s 2>&1; echo rc=$?"
                  % (HUB_DIR, scope, remote), timeout=900, check=False)
     util.debug(out.strip())
+    ctl.sh("rm -f %s" % remote, timeout=60, check=False)
     return out
 
 
@@ -196,6 +214,7 @@ def write_region(ctl, image, name, start, end, timeout=1800):
     out = ctl.sh("%s/flashrom -p internal -l %s/layout.txt -i %s -w %s 2>&1; echo rc=$?"
                  % (HUB_DIR, HUB_DIR, name, remote), timeout=timeout, check=False)
     util.debug(out.strip())
+    ctl.sh("rm -f %s" % remote, timeout=60, check=False)
     return out
 
 
@@ -260,20 +279,23 @@ def desc_write(ctl, local_image, timeout=900):
         raise RuntimeError("the image on the hub hashes %s, expected %s"
                            % (got, sha(blob)))
     util.ok("descriptor image on the hub, hash matches")
-    return ctl.sh("python3 %s/spi.py descwrite %s 2>&1; echo rc=$?" % (HUB_DIR, remote),
+    return ctl.sh("%s %s/spi.py descwrite %s 2>&1; echo rc=$?"
+                  % (ctl.python, HUB_DIR, remote),
                   timeout=timeout, check=False)
 
 
 def spi_info(ctl, flashrom_path=None):
     """Register and lock state of the SPI controller, read on the hub."""
     stage_spi(ctl, flashrom_path)
-    return ctl.sh("python3 %s/spi.py info 2>&1" % HUB_DIR, timeout=180, check=False)
+    return ctl.sh("%s %s/spi.py info 2>&1" % (ctl.python, HUB_DIR),
+                  timeout=180, check=False)
 
 
 def spi_dutycycle(ctl, seconds=2.0):
     """How much of the time BIOSWE can be held at 1, which is what the race needs."""
     stage_spi(ctl)
-    return ctl.sh("python3 %s/spi.py dutycycle %.1f 2>&1" % (HUB_DIR, seconds),
+    return ctl.sh("%s %s/spi.py dutycycle %.1f 2>&1"
+                  % (ctl.python, HUB_DIR, seconds),
                   timeout=max(180, int(seconds) + 90), check=False)
 
 
@@ -291,8 +313,9 @@ def spi_patch(ctl, patch, tries=4000, timeout=900):
     res = ctl.call("fetch", timeout=120, url="/f/patch.txt", path="%s/patch.txt" % HUB_DIR)
     if not res.get("ok"):
         raise RuntimeError("could not put the patch on the hub: %s" % res.get("error"))
-    out = ctl.sh("python3 %s/spi.py patch %s/patch.txt %d %d 2>&1; echo rc=$?"
-                 % (HUB_DIR, HUB_DIR, tries, timeout - 120), timeout=timeout, check=False)
+    out = ctl.sh("%s %s/spi.py patch %s/patch.txt %d %d 2>&1; echo rc=$?"
+                 % (ctl.python, HUB_DIR, HUB_DIR, tries, timeout - 120),
+                 timeout=timeout, check=False)
     return out
 
 
@@ -312,14 +335,16 @@ def afu_patch(ctl, patch, timeout=900):
     res = ctl.call("fetch", timeout=120, url="/f/afupatch.txt", path=remote)
     if not res.get("ok"):
         raise RuntimeError("could not put the patch on the hub: %s" % res.get("error"))
-    return ctl.sh("python3 %s/afu.py program %s 2>&1; echo rc=$?" % (HUB_DIR, remote),
+    return ctl.sh("%s %s/afu.py program %s 2>&1; echo rc=$?"
+                  % (ctl.python, HUB_DIR, remote),
                   timeout=timeout, check=False)
 
 
 def afu_read(ctl, offset, n=64):
     """Read through the firmware's flash service. A safe probe of the channel."""
     stage_spi(ctl)
-    return ctl.sh("python3 %s/afu.py read %#x %d 2>&1" % (HUB_DIR, offset, n),
+    return ctl.sh("%s %s/afu.py read %#x %d 2>&1"
+                  % (ctl.python, HUB_DIR, offset, n),
                   timeout=180, check=False)
 
 

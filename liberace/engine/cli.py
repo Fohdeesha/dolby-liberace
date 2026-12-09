@@ -251,7 +251,7 @@ class Session:
     # that three minutes rather than staying short and failing the run.
     WEDGE_BACKOFF = (8, 20, 45, 90, 150)
 
-    def _settle(self, attempts=4, each=4.0):
+    def _settle(self, attempts=4, each=8.0):
         """Prove the hub has started reading before any real command is sent.
 
         epsh prints its prompt before it starts reading, and a command sent into
@@ -268,16 +268,43 @@ class Session:
         sent again; a probe that answers proves the hub is reading. Only
         read-only probes are ever retried this way - a command that changes
         something is sent exactly once.
+
+        Every probe is accounted for before this returns. A unit slow enough
+        to miss the window answers the first probe while the second is being
+        sent, and an answer left in flight is read as the next command's
+        output - which is what turned a slow unit's whole session to nonsense
+        (`system netstat -> h5bcb32`, K0005169, 2026-12-08). So a late answer
+        to any probe counts as the hub reading, and the last probe sent is
+        then waited for however long it takes.
         """
+        seen = ""
+        sent = []
+
+        def answered(n):
+            return ("Syntax error next to '%s'" % n) in seen
+
         for i in range(1, attempts + 1):
             nonce = "dvh%06x" % random.randrange(1 << 24)
-            marker = "Syntax error next to '%s'" % nonce
+            sent.append(nonce)
             self._send("show configuration %s" % nonce)
-            if marker in self._read_until(contains=marker, quiet=None, total=each):
-                self._read_until(quiet=0.6, total=5)
-                if i > 1:
-                    log.debug("the CLI needed %d probes before it started reading" % i)
-                return True
+            seen += self._read_until(
+                contains="Syntax error next to '%s'" % nonce, quiet=None,
+                total=each)
+            if not any(answered(n) for n in sent):
+                continue
+            # It is reading. Clear whatever is still on its way, so the next
+            # command's reader starts on an empty channel.
+            while not answered(sent[-1]):
+                more = self._read_until(
+                    contains="Syntax error next to '%s'" % sent[-1],
+                    quiet=None, total=each * attempts)
+                if not more:
+                    break
+                seen += more
+            self._read_until(quiet=0.6, total=5)
+            if i > 1:
+                log.debug("the CLI needed %d probes before it started reading" % i)
+            return True
         raise NoPrompt(
             "the hub showed its CLI prompt but never started reading: %d probes over "
             "%.0f seconds all went unanswered. Power-cycling it clears this."
@@ -497,7 +524,11 @@ class Session:
             junk = self._read_until(quiet=2.0, total=60)
             log.debug("drained %d bytes left over from the last command" % len(junk))
             self._desynced = False
-            self._settle(attempts=2)
+            # The full ladder, not a quick one: the reason the last reply was
+            # never waited for is usually that this unit is slow, and a
+            # two-probe settle on a slow unit is what failed every other
+            # command of a probe run on K0005169.
+            self._settle()
         if not sync:
             self._send(cmd)
             self._read_until(marker=self.prompt, quiet=3.0, total=20,

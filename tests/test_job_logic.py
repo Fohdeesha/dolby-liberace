@@ -176,6 +176,11 @@ def draws():
     class FakeDapi:
         Dapi = factory
         Session = factory
+        # The channel is served by the same process as the GUI, so it is down
+        # for a few seconds after every browser restart and this step now
+        # waits for it rather than giving up on one refusal.
+        reachable = staticmethod(lambda *a, **k: True)
+        wait_reachable = staticmethod(lambda *a, **k: True)
     try:
         _job.dapi = FakeDapi
         j = _job.Job.__new__(_job.Job)
@@ -568,6 +573,196 @@ def reads_the_path_off_the_unit():
          job.control.browser_argv) = was
 
 
+
+
+class WaitingCtl:
+    """The control server as the waiting machine sees it."""
+
+    def __init__(self, **kw):
+        self.advertise = "192.0.2.1"
+        self.port = 8399
+        self.hello_at = None
+        self.facts = {"uid": 0}
+        self.script_fetches = 0
+        self.agent_fetches = 0
+        self.oob_fetches = 0
+        self.python_fetches = 0
+        self.page_marks = []
+        self.stages = []
+        self.gave_up = None
+        self.last_progress = None
+        self.waits = []
+        self.pages_asked = 0
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+    def reached_us(self):
+        return bool(self.agent_fetches or self.oob_fetches or self.script_fetches
+                    or self.stages or self.page_marks)
+
+    def wait_hello(self, timeout=240, since=None, hint_after=None):
+        self.waits.append(timeout)
+        return None
+
+    def page_please(self, host, cdp_port=9222):
+        self.pages_asked += 1
+        return False
+
+    def nothing_back(self):
+        return ["nothing came back"]
+
+
+def recovers_instead_of_waiting():
+    """What the run does with a payload that is stored and not running.
+
+    Every one of these was measured on K0005169 on 2026-12-08, and each cost
+    the run minutes or the whole attempt:
+
+      * the unit said it had no interpreter 534 s before the run stopped
+        waiting for it, and the run restarted the unit in the middle of that;
+      * the payload had demonstrably run - the hub fetched the script and the
+        agent - and the run restarted the unit anyway, which threw that away
+        and then waited 390 s on a unit that was never going to answer;
+      * the file the payload named was not the one the firmware reads, and
+        nothing asked the unit until the whole wait and a reboot had been
+        spent.
+    """
+    print("a payload that is stored and not running")
+
+    class FakeOpt:
+        no_cdp = False
+        flag_path = None
+        wait = 420
+        keep_payload = False
+
+    def fresh(**kw):
+        j = job.Job.__new__(job.Job)
+        j.host = "192.0.2.9"
+        j.st = FakeState()
+        j.opt = FakeOpt()
+        j.hint = None
+        j.restarts = []
+        j._restart = lambda *a, **k: j.restarts.append("unit") or True
+        j._restart_browser = lambda *a, **k: (j.restarts.append("browser")
+                                              or kw.get("browser_back", False))
+        j._make_it_draw = lambda *a, **k: j.restarts.append("draw")
+        j._wait_until_ready = lambda *a, **k: True
+        # The real wait polls the browser for 90 s; here the answer is
+        # already decided by what browser_answers is made to say.
+        j.BROWSER_WAIT = 0.2
+        return j
+
+    was = (job.control.browser_answers, job.control.has_page, job.peek.read_now,
+           job.identify.tcp_open, job.dapi.reachable, job.wait_for_reboot)
+    try:
+        job.identify.tcp_open = lambda *a, **k: True
+        job.dapi.reachable = lambda *a, **k: True
+        job.wait_for_reboot = lambda *a, **k: True
+        job.peek.read_now = lambda *a, **k: {}
+        job.control.has_page = lambda *a, **k: True
+
+        # 1. the payload ran and stopped. A reboot runs the same thing again
+        #    for the same answer a minute later.
+        job.control.browser_answers = lambda *a, **k: None
+        j = fresh()
+        ctl = WaitingCtl(script_fetches=1, stages=[("here", ""), ("fetched", "")])
+        got = j._await_root(ctl, since=0)
+        check("a payload that ran and stopped returns no agent", got, None)
+        check("and the unit is not restarted for it",
+              "unit" in j.restarts, False)
+
+        # 2. the unit has said it gave up. Nothing arrives after that.
+        j = fresh()
+        ctl = WaitingCtl(script_fetches=1, gave_up="nounpack",
+                         stages=[("here", ""), ("nounpack", "")])
+        got = j._await_root(ctl, since=0)
+        check("a unit that said it gave up is not waited on", got, None)
+        check("nor restarted", j.restarts, [])
+        check("nor asked to draw", "draw" in j.restarts, False)
+
+        # 3. nothing of ours has ever run and no browser answers: the browser
+        #    is started again first, and only then the unit.
+        j = fresh()
+        ctl = WaitingCtl()
+        got = j._await_root(ctl, since=0)
+        check("with nothing running the browser is restarted first",
+              j.restarts[0], "browser")
+        check("and the unit only after that", "unit" in j.restarts, True)
+
+        # 4. the browser took the switch and the unit keeps that file
+        #    somewhere else: asked, not waited out.
+        vh = ("  if [ -r " + chr(34) + "/usr/dolby/data/cef_init" + chr(34)
+              + " ]; then" + chr(10))
+        job.control.browser_answers = lambda *a, **k: "Chrome/72.0.3626.81"
+        job.peek.read_now = lambda *a, **k: {"/etc/init.d/vh-gui": vh}
+        j = fresh()
+        ctl = WaitingCtl()
+        err = None
+        try:
+            j._await_root(ctl, since=0)
+        except job.JobError as e:
+            err = e
+        check("a unit naming another path stops the attempt", bool(err), True)
+        # The walk in phase_root keys on these words to arm again rather than
+        # give up, so the message and the test for it stay together.
+        check("in the words the walk arms again on",
+              bool(job.NO_AGENT.search(str(err))), True)
+        check("and says that is what it was", j.hint, "path")
+        check("the path it named is kept", j.st.get("flag_path"),
+              "/usr/dolby/data/cef_init")
+        check("without restarting anything", j.restarts, [])
+        # The whole point of asking early: the old order spent the long
+        # patience and a reboot before it learnt this.
+        check("and without spending the long wait",
+              max(ctl.waits) <= job.Job.QUIET_BEFORE_ASKING, True)
+
+        # 5. the same browser, and the file is where the payload put it: the
+        #    long patience is spent, because the switch did take effect.
+        job.peek.read_now = lambda *a, **k: {
+            "/etc/init.d/vh-gui": vh.replace("cef_init", "poweruser/flag_devtools")}
+        j = fresh()
+        ctl = WaitingCtl()
+        got = j._await_root(ctl, since=0)
+        check("a live browser with the right path gets the long patience",
+              job.Job.CDP_PATIENCE in ctl.waits, True)
+        # and only once that has gone by is the unit restarted
+        check("the unit is the last resort, not the second move",
+              j.restarts, ["unit"])
+    finally:
+        (job.control.browser_answers, job.control.has_page, job.peek.read_now,
+         job.identify.tcp_open, job.dapi.reachable, job.wait_for_reboot) = was
+
+
+def probes_for_an_agent_quickly():
+    """Asking whether an agent is there must not cost 45 s of silence.
+
+    An idle agent backs its polling off to ten seconds, so an answer takes
+    twelve at the worst. Every run that starts cold pays this twice, in
+    silence, before anything is printed.
+    """
+    print("asking whether an earlier agent is still up")
+
+    class FakeOpt:
+        fresh_payload = False
+
+    class Asked:
+        def __init__(self):
+            self.timeouts = []
+
+        def call(self, op, timeout=300, **kw):
+            self.timeouts.append(timeout)
+            raise TimeoutError("nothing there")
+
+    j = job.Job.__new__(job.Job)
+    j.opt = FakeOpt()
+    j.st = FakeState()
+    asked = Asked()
+    check("no agent is no agent", j.usable_agent(asked), False)
+    check("asked once", len(asked.timeouts), 1)
+    check("and not waited on for the better part of a minute",
+          asked.timeouts[0] <= 20, True)
+
+
 def main():
     writers()
     no_agent()
@@ -578,6 +773,8 @@ def main():
     reads_the_path_off_the_unit()
     draws()
     page_marks()
+    recovers_instead_of_waiting()
+    probes_for_an_agent_quickly()
     # What the front door does with its arguments. Nothing here starts a run:
     # it checks only which command the arguments resolve to.
     print("\nthe front door")

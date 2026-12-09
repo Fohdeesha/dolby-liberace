@@ -242,14 +242,31 @@ def remember(host, path):
         log.debug("could not record the switch file's path: %s" % e)
 
 
-def _only_debug_port(host, passwords, extra=""):
-    session, _pw = cli.login(host, passwords)
+# What a borrowed browser is worth waiting for. The long ladder in `login`
+# is built for a command that has nothing else to try: it sits out epsh's
+# three minute hold four times over, 645 s, because a person watching has no
+# other way in. A run that is already failing has: it can restart the unit,
+# and it has another path to arm. So this one is bounded.
+BORROW_TRIES = 3
+BORROW_BACKOFF = (45, 90)
+
+
+def _only_debug_port(host, passwords, extra="", quick=False):
+    session, _pw = cli.login(
+        host, passwords,
+        attempts=BORROW_TRIES if quick else None,
+        backoff=BORROW_BACKOFF if quick else None)
     try:
         want = control.plain_switches(PORT)
         if extra:
             want = "%s %s" % (want, extra)
+        # Measured on both units: this command has taken over 30 s to answer
+        # on a busy hub while storing the switches perfectly. The reply is not
+        # what proves it worked - the browser opening the port is - but a
+        # window that runs out leaves the answer to arrive in the middle of
+        # whatever is sent next.
         session.run("devtools set-cmdline-switch %s" % cli.quote_arg(want),
-                    total=30, require=False)
+                    total=75, require=False)
         return True
     finally:
         try:
@@ -521,10 +538,20 @@ def _draw(host, urls=DRAW_URLS):
             if kept:
                 log.info("pointed its app at %s" % url)
                 break
-        try:
-            chan.call("appManager", "restartWale")
-        except Exception as e:
-            log.debug("appManager.restartWale: %s" % e)
+        # Only when there is no browser to take the URL. The outgoing one
+        # holds tcp/9222 until it exits and the incoming one cannot bind it,
+        # so a restart asked for while the launcher is already restarting it -
+        # which is what logging into the CLI makes it do - leaves the live
+        # browser with no debugging port at all, and the read then waits out
+        # its whole patience for a page.
+        if control.browser_answers(host, PORT):
+            log.debug("a browser already answers on the debugging port, so it "
+                      "is left alone to take the URL")
+        else:
+            try:
+                chan.call("appManager", "restartWale")
+            except Exception as e:
+                log.debug("appManager.restartWale: %s" % e)
     finally:
         chan.close()
     return was
@@ -537,7 +564,7 @@ CLEAR_TRIES = 5
 CLEAR_GAP = 45
 
 
-def _put_back(host, passwords, was):
+def _put_back(host, passwords, was, quick=False):
     """Undo everything this command changed, and say what would not undo."""
     import time
 
@@ -545,7 +572,10 @@ def _put_back(host, passwords, was):
     cleared = False
     for n in range(CLEAR_TRIES):
         try:
-            session, _pw = cli.login(host, passwords)
+            session, _pw = cli.login(
+                host, passwords,
+                attempts=BORROW_TRIES if quick else None,
+                backoff=BORROW_BACKOFF if quick else None)
             try:
                 session.run("devtools set-cmdline-switch %s"
                             % cli.quote_arg(control.CLEAR),
@@ -595,13 +625,13 @@ def _put_back(host, passwords, was):
                  "put right" % str(e)[:120])
 
 
-def run(host, passwords, paths=None, cmdline=True, find=True):
+def run(host, passwords, paths=None, cmdline=True, find=True, quick=False):
     """Read what a unit says about itself. Returns {path: text}."""
     paths = list(paths or DEFAULT)
     log.step("reading this unit's own files through its browser")
     log.info("this needs no root and runs nothing on the unit; it sets the "
              "browser's switches to the debugging port alone and puts them back")
-    if not _only_debug_port(host, passwords):
+    if not _only_debug_port(host, passwords, quick=quick):
         log.fail("could not set the browser's switches")
         return None
     was = _draw(host)
@@ -611,12 +641,41 @@ def run(host, passwords, paths=None, cmdline=True, find=True):
         # saying which one never happened is the difference between "the
         # switch did not take" and "the browser has nothing open".
         opened = False
+        stale = 0
+        kicked = False
+        # Bounded by the clock as well as by the count: each ask for a tab
+        # can sit out its own timeout, and 60 rounds of that was eleven
+        # minutes on a unit whose browser was never going to answer.
+        end = time.time() + 300
         for n in range(60):
+            if time.time() > end:
+                log.warn("its browser never gave us a page in 300s")
+                break
             time.sleep(5)
             if not opened:
-                opened = identify.tcp_open(host, PORT, 2.0)
+                # What answers, not what is listening: a browser on its way
+                # out holds the socket while the live one has no debugging
+                # port, and a plain connect cannot tell those apart.
+                opened = bool(control.browser_answers(host, PORT))
                 if opened:
-                    log.ok("its debugging port is open after %ds" % ((n + 1) * 5))
+                    log.ok("its browser answers on the debugging port after "
+                           "%ds" % ((n + 1) * 5))
+                elif identify.tcp_open(host, PORT, 2.0):
+                    stale += 5
+                    if stale == 20:
+                        log.info("tcp/%d is open and nothing answers on it, "
+                                 "which is a browser going down still holding "
+                                 "the socket" % PORT)
+                    if stale >= 45 and not kicked:
+                        kicked = True
+                        log.info("asking the launcher for one more browser, "
+                                 "now that the one holding the port has had "
+                                 "time to go")
+                        try:
+                            with dapi.Dapi(host, timeout=15.0) as d:
+                                d.call("appManager", "restartWale")
+                        except Exception as e:
+                            log.debug("appManager.restartWale: %s" % e)
             if not opened:
                 continue
             try:
@@ -632,7 +691,7 @@ def run(host, passwords, paths=None, cmdline=True, find=True):
                 try:
                     urllib.request.urlopen(
                         "http://%s:%d/json/new?about:blank" % (host, PORT),
-                        timeout=8).read()
+                        timeout=5).read()
                     log.debug("asked the browser to open a tab")
                 except Exception as e:
                     log.debug("/json/new: %s" % e)
@@ -698,7 +757,7 @@ def run(host, passwords, paths=None, cmdline=True, find=True):
                 pass
         return got
     finally:
-        _put_back(host, passwords, was)
+        _put_back(host, passwords, was, quick=quick)
 
 def say_findings(got):
     """Say what a read of a unit's own files means. Returns its switch file.

@@ -19,7 +19,8 @@ DESC = "USB Device"
 
 
 def _run(ctl, args, timeout=120):
-    return ctl.sh("python3 %s/bootvar.py %s 2>&1" % (stage.HUB_DIR, args),
+    return ctl.sh("%s %s/bootvar.py %s 2>&1"
+                  % (ctl.python, stage.HUB_DIR, args),
                   timeout=timeout, check=False)
 
 
