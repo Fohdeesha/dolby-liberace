@@ -21,6 +21,8 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import inspect as _i2  # noqa: E402
+
 from liberace.engine import job, restore  # noqa: E402
 
 FAILED = []
@@ -1402,6 +1404,127 @@ def a_restart_is_checked_not_announced():
 
 
 
+def no_variable_is_written_over_a_rewritten_chip():
+    """The firmware serves variables from a copy of NVRAM taken at boot.
+
+    Rewrite the stores underneath it and ask it to write one variable, and it
+    erases a store and puts that whole copy back. Measured on K0008009 by a
+    second audit pass: a `restore` that had verified the BIOS region byte for
+    byte, then one `BootNext`, and 124017 bytes of the pre-restore settings
+    were back - the unit came up unlocked twenty seconds after being verified
+    stock. 0.1.48 introduced the write that did it, pinning every restart.
+    """
+    print("")
+    print("no boot variable is written over a chip this run has rewritten")
+    import inspect as _i
+    pin = _i.getsource(job.Job.pin_this_boot)
+    check("the pin refuses while the chip and the firmware disagree",
+          'getattr(self, "nvram_written", False)' in pin, True)
+    check("and refuses before it stages anything",
+          pin.index("nvram_written") < pin.index("bootorder"), True)
+
+    pw = _i.getsource(job.Job.phase_write)
+    check("a verified write sets the flag", "self.nvram_written = True" in pw, True)
+    rs = _i.getsource(job.Job._restore_stock)
+    check("so does writing the reference back",
+          rs.index("self.nvram_written = True") < rs.index("write_reference"), True)
+    bu = _i.getsource(job.Job._back_up)
+    check("and only a restart that came back clears it",
+          "self.nvram_written = False" in bu and "if got:" in bu, True)
+
+    un = _i.getsource(job.Job._unlock)
+    check("the unlock pins BEFORE the write, not after",
+          un.index("self.pin_this_boot(ctl)") < un.index("self.phase_write("), True)
+    check("and the restore does too",
+          rs.index("self.pin_this_boot(ctl)") < rs.index("self.phase_write("), True)
+    check("arming a usb boot on a rewritten chip is refused",
+          'getattr(self, "nvram_written", False)' in un, True)
+    check("and the reboot is taken for the boot order as well",
+          'self.opt.boot_order and getattr(self, "nvram_written", False)' in un, True)
+
+    # And the thing that would catch it coming back.
+    uh = _i.getsource(job.Job.unlock_hardware)
+    check("after that reboot the chip is read again",
+          "self.check_nvram_survived(ctl)" in uh, True)
+    chk = _i.getsource(job.Job.check_nvram_survived)
+    check("and a fix that is gone stops the run",
+          "self.fail(" in chk and "did not survive the restart" in chk, True)
+    vr = _i.getsource(job.Job.verify_restored)
+    check("a restore reads the chip back after its own restart",
+          "block_diff" in vr, True)
+    check("and does not print BACK TO STOCK when it does not match",
+          rs.index("self.verify_restored(ref)") < rs.index("BACK TO STOCK"), True)
+
+    # Behaviour, not just shape.
+    j = job.Job.__new__(job.Job)
+    j.host = "192.0.2.9"
+    j.nvram_written = True
+    staged = []
+
+    class Ctl:
+        def sh(self, cmd, **kw):
+            staged.append(cmd)
+            return ""
+
+    check("a dirty chip means no pin at all", j.pin_this_boot(Ctl()), False)
+    check("and nothing was run on the unit to try", staged, [])
+    j.nvram_written = False
+    was = job.bootorder.keep_this_os if hasattr(job, "bootorder") else None
+    from liberace.engine import bootorder as _bo
+    keep = _bo.keep_this_os
+    try:
+        _bo.keep_this_os = lambda ctl: True
+        check("a clean chip pins normally", j.pin_this_boot(Ctl()), True)
+    finally:
+        _bo.keep_this_os = keep
+
+
+def stock_means_on_everywhere():
+    """"On in at least one record, in either store" called a half-unlocked
+    unit stock, and `--expect stock` passed on it."""
+    print("")
+    print("stock means on in every record, not somewhere")
+    from liberace.engine import restore as _r
+    base = dict(setup_records=4, bios_lock_on=4,
+                securebootsetup_records=2, attempt_secure_boot_on=2,
+                factory_key_provision_on=2, pk_entries=2, pk_valid=2,
+                stock_admin_hash=1, amitse_records=4, password_set=1,
+                stores=2, store_flags=[], live_store=None,
+                other_length={}, records_found=True)
+
+    def verdict(**over):
+        f = dict(base, **over)
+        f["bytes_the_fix_would_change"] = over.pop("_patch", 1)
+        f["fixed"] = False
+        everywhere = (
+            f["setup_records"]
+            and f["bios_lock_on"] == f["setup_records"]
+            and f["securebootsetup_records"]
+            and f["attempt_secure_boot_on"] == f["securebootsetup_records"]
+            and f["factory_key_provision_on"] == f["securebootsetup_records"]
+            and f["pk_entries"] and f["pk_valid"] == f["pk_entries"])
+        return bool(everywhere and f["stock_admin_hash"])
+
+    check("all on is stock", verdict(), True)
+    check("the half-unlocked unit is not",
+          verdict(setup_records=5, bios_lock_on=2,
+                  securebootsetup_records=3, attempt_secure_boot_on=1,
+                  factory_key_provision_on=1, pk_entries=1, pk_valid=1), False)
+    check("nor is one lock record cleared", verdict(bios_lock_on=3), False)
+    check("nor one secure boot record", verdict(attempt_secure_boot_on=1), False)
+    check("nor an invalidated platform key", verdict(pk_valid=1), False)
+    check("and the admin hash is still 'at least one'",
+          verdict(stock_admin_hash=1, amitse_records=5), True)
+
+    src = _i2.getsource(_r.print_stock_facts)
+    check("the register is compared with the settings",
+          "bios_cntl" in src and "The register is right about the hardware" in src,
+          True)
+    check("and which store is live is printed",
+          "retired" in src and "live" in src, True)
+
+
+
 def main():
     writers()
     no_agent()
@@ -1427,6 +1550,8 @@ def main():
     the_control_channel_is_mended_rather_than_mourned()
     a_write_that_did_not_take_still_tidies_up()
     a_restart_is_checked_not_announced()
+    no_variable_is_written_over_a_rewritten_chip()
+    stock_means_on_everywhere()
     # What the front door does with its arguments. Nothing here starts a run:
     # it checks only which command the arguments resolve to.
     print("\nthe front door")

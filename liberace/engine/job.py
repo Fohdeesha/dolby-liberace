@@ -283,6 +283,12 @@ class Job:
         # into the full one, because the quick one is only justified while
         # restarting is the cheaper cure.
         self.restart_works = None
+        # Whether this boot has written the NVRAM stores on the chip. While it
+        # is set, the firmware's own copy of NVRAM - which it took at boot and
+        # which it serves and writes variables from - no longer matches what
+        # is on the flash, and ANY variable write can make it erase a store and
+        # put its stale copy back. Cleared only by a restart that came back.
+        self.nvram_written = False
         # whether this run has already given epsh its full hold with no
         # restart available, so a third ladder is not spent on the same answer
         self._sat_out_hold = False
@@ -1696,6 +1702,20 @@ class Job:
             consumes it - and a `restore` started before the operator has
             rebooted is that thing.
         """
+        if getattr(self, "nvram_written", False):
+            # The one rule this whole area turns on. Writing a UEFI variable
+            # now asks the firmware to write NVRAM, and it writes from the copy
+            # it took at boot - which this run has just made stale. Measured on
+            # K0008009 on 2026-12-09 by a second audit pass: a `restore` that
+            # had verified the BIOS region byte for byte, then one `BootNext`,
+            # and the firmware erased the whole of the first store and put
+            # 124017 bytes of the pre-restore settings back. The unit came up
+            # unlocked twenty seconds after being verified stock.
+            log.info("not pinning this restart: the NVRAM on the chip has been "
+                     "rewritten and the firmware is still serving the copy it "
+                     "took at boot, so writing a boot variable now would make "
+                     "it put that copy back")
+            return False
         from . import bootorder
         try:
             if bootorder.keep_this_os(ctl):
@@ -2312,6 +2332,7 @@ class Job:
             self.st.set(write_applied=applied, write_pending=len(stale))
             return False
         log.ok("all %d byte changes are on the chip" % len(patch))
+        self.nvram_written = True
         self._report_state(back)
         stage.set_biosw(ctl, False)
         log.info("BIOSWE put back to 0")
@@ -2502,7 +2523,8 @@ class Job:
             log.debug("could not read the settings back: %s" % e)
             return None
         self.step("what this unit reports now")
-        restore.print_stock_facts(facts)
+        restore.print_stock_facts(facts,
+                                  bios_cntl=(self.facts or {}).get("bios_cntl"))
         self.st.set(stock_facts=facts)
         return facts
 
@@ -2546,8 +2568,10 @@ class Job:
         # boot it back by hand before the run could carry on.
         #
         # So the override is taken away before this reboot rather than after
-        # it. The run arms its own at the end, when there is nothing left to
-        # come back for.
+        # it - and before the NVRAM write, not here, because by this point the
+        # chip and the firmware's own copy of NVRAM disagree and a variable
+        # write would make the firmware put its copy back (see
+        # `pin_this_boot`). `_unlock` does it before `phase_write`.
         self.pin_this_boot(ctl)
         self._arm_payload(ctl)
         since = time.time()
@@ -2590,7 +2614,47 @@ class Job:
         if facts.get("ble"):
             self.fail("BIOS Lock is still on in hardware after the reboot, so the BIOS "
                       "region cannot be written. The NVRAM fix is applied.")
+        self.check_nvram_survived(ctl)
         return facts
+
+    def check_nvram_survived(self, ctl):
+        """After a reboot that followed an NVRAM write, is the fix still there?
+
+        The firmware serves and writes variables from a copy of NVRAM taken at
+        boot, so anything that makes it write one while the chip has been
+        rewritten underneath it can put that whole copy back - erasing a store
+        and rebuilding it from memory. Measured on K0008009 by a second audit
+        pass: a verified `restore` plus one `BootNext` left 124017 bytes of the
+        pre-restore settings back on the chip.
+
+        Everything in this tool is now ordered so that cannot happen. This is
+        the check that says so rather than assuming it, and it is the only
+        thing that would catch it being reintroduced.
+        """
+        self.step("checking the fix is still on the chip after the restart")
+        try:
+            data, _ = stage.read_flash(ctl, self.st.file("after-reboot.bin"),
+                                       label="after-reboot")
+            _, patch, _, _ = stage.compute_patch(
+                data, self.opt.keep_bios_lock, self.opt.keep_pk)
+        except Exception as e:
+            log.warn("could not read the chip back after the restart (%s), so "
+                     "nothing here can say whether the fix survived it" % e)
+            return None
+        if not patch:
+            log.ok("the settings fix is still on the chip, so the firmware did "
+                   "not put an older copy of NVRAM back over it")
+            return True
+        log.fail("%d bytes the fix had already written are back to what they "
+                 "were. The firmware has put its own copy of NVRAM back over "
+                 "the chip, which it does when it is asked to write a variable "
+                 "after this tool has rewritten the stores." % len(patch))
+        self.fail(
+            "the settings fix did not survive the restart. Nothing is damaged "
+            "- run this again and it writes the fix once more. If it happens "
+            "twice, send the debug log: something in this run wrote a boot "
+            "variable between the flash write and the restart, which is the "
+            "one thing that does this.")
 
     # ---- current CPU microcode -----------------------------------------
     def phase_microcode(self, ctl, facts):
@@ -3193,6 +3257,10 @@ class Job:
         why turned off. Every wait for a reboot in a run goes through here.
         """
         got = wait_for_reboot(self.host, timeout=timeout)
+        if got:
+            # The firmware has re-read NVRAM off the chip, so its copy and the
+            # flash agree again and variables are safe to write.
+            self.nvram_written = False
         if getattr(self, "_hublog", None) is not None:
             try:
                 self._hublog.rearm()
@@ -3225,6 +3293,13 @@ class Job:
         done = False
         with self.control() as ctl:
             facts = self.root(ctl)
+            # Before anything is read or written. This run restarts the unit
+            # once in the middle and that is the first boot with Secure Boot
+            # off, so an attached stick can win it - but a boot variable may
+            # only be written while the chip and the firmware's own copy of
+            # NVRAM still agree, which is now and not after `phase_write`.
+            if facts.get("ble"):
+                self.pin_this_boot(ctl)
             data = self.phase_backup(ctl)
             img, patch = self.phase_patch(data)
             if self.opt.no_write:
@@ -3247,10 +3322,21 @@ class Job:
             # Both the DXE rebuild and the microcode update need flashrom, and
             # flashrom needs the lock off in hardware - so the one reboot that
             # costs happens here and they share it.
-            if done and (self.opt.mode == "full" or self.opt.microcode):
-                facts = self.unlock_hardware(
-                    ctl, facts,
-                    "the firmware" if self.opt.mode == "full" else "the microcode")
+            #
+            # The boot order needs it too, for a different reason: arming the
+            # USB one-shot is three variable writes, and a variable written
+            # while the chip and the firmware's copy of NVRAM disagree makes
+            # the firmware put its copy back over the fix that was just
+            # verified. `--mode nvram --no-microcode` used to do exactly that.
+            wants = []
+            if self.opt.mode == "full":
+                wants.append("the firmware")
+            if self.opt.microcode:
+                wants.append("the microcode")
+            if self.opt.boot_order and getattr(self, "nvram_written", False):
+                wants.append("the boot order")
+            if done and wants:
+                facts = self.unlock_hardware(ctl, facts, " and ".join(wants))
 
             if done and self.opt.mode == "full":
                 # "skipped" is a full mode this board cannot have, not a
@@ -3270,6 +3356,17 @@ class Job:
                 # pressing F11 does the same job.
                 from . import bootorder
                 try:
+                    if getattr(self, "nvram_written", False):
+                        # Everything above should have restarted the unit by
+                        # now; if something skipped it, three variable writes
+                        # here would undo the fix. Say so rather than do it.
+                        raise JobError(
+                            "the unit has not restarted since its NVRAM was "
+                            "written, and arming a USB boot writes three "
+                            "variables - which would make the firmware put its "
+                            "own older copy of NVRAM back. Restart it and run "
+                            "`dolby-liberace bootorder usb-first %s`"
+                            % self.host)
                     # Remembered for the restart below, which is the one this
                     # run must not expect the unit back from.
                     self.armed_usb_boot = bool(
@@ -3470,7 +3567,7 @@ class Job:
             data = self.phase_backup(ctl)
             self.step("what state this unit is in")
             facts = restore.stock_facts(data)
-            restore.print_stock_facts(facts)
+            restore.print_stock_facts(facts, bios_cntl=self.facts.get("bios_cntl"))
             ref = self.st.get("backup")
             if ref and os.path.exists(ref):
                 self.step("against the reference image")
@@ -3511,11 +3608,14 @@ class Job:
                 log.info("flashrom cannot write the BIOS region while the lock is on, "
                          "and the fix that clears it works through the firmware's own "
                          "write window")
+                # The pin goes first, while the chip and the firmware's copy
+                # of NVRAM still agree. After `phase_write` a variable write
+                # makes the firmware put that copy back over what was written.
+                self.pin_this_boot(ctl)
                 img, patch = self.phase_patch(data)
                 if patch and not self.phase_write(ctl, img, patch, facts):
                     self.fail("could not clear BIOS Lock, so the restore cannot write")
                 self.step("rebooting so the hardware picks the lock up")
-                self.pin_this_boot(ctl)
                 self._restart(ctl)
                 if not self._back_up():
                     self.fail("the unit did not come back after the reboot")
@@ -3524,6 +3624,7 @@ class Job:
                 if facts.get("ble"):
                     self.fail("BIOS Lock is still on after clearing it and rebooting, so "
                               "the BIOS region cannot be written")
+                self.check_nvram_survived(ctl)
                 log.ok("BIOS Lock is off, so the restore can write")
                 data = self.phase_backup(ctl)
 
@@ -3556,6 +3657,7 @@ class Job:
                             % (self.host, os.path.basename(ref_path))):
                 self.fail("not writing")
             self.step("writing the reference back")
+            self.nvram_written = True
             ok, out = restore.write_reference(ctl, ref)
             if not ok or "Failed" in out:
                 log.warn("flashrom reported a problem writing the BIOS region; the "
@@ -3588,9 +3690,50 @@ class Job:
             # media and does not restart the unit, so this restart is the one
             # that would consume it.
             self.phase_finish(ctl, reboot=reboot, leave_splash=False)
+        if reboot and not self.verify_restored(ref):
+            return False
         log.banner("PROCESS DONE - THIS UNIT IS BACK TO STOCK",
                    "%s  %s" % (self.host, self.st.get("serial") or ""))
         return True
+
+    def verify_restored(self, ref):
+        """Read the chip again after the restart and say whether it is stock.
+
+        `restore` used to verify the BIOS region byte for byte, restart the
+        unit, and print BACK TO STOCK without ever looking again. On
+        K0008009 a second audit pass caught it doing exactly that on a unit
+        that came back unlocked: the firmware had put its own copy of NVRAM
+        back over the restored one. The cause is gone - nothing writes a
+        variable after the flash write now - and this is the check that says
+        so rather than the banner assuming it.
+        """
+        from . import restore as _restore
+        self.step("reading the chip back after the restart")
+        try:
+            with self.control() as ctl:
+                self.root(ctl)
+                data, _ = stage.read_flash(ctl, self.st.file("after-restore-boot.bin"),
+                                           label="after-restore-boot")
+                left = _restore.block_diff(data, ref, *_restore.BIOS_REGION)
+                facts = _restore.stock_facts(data)
+                _restore.print_stock_facts(facts)
+                self.phase_finish(ctl, leave_splash=False)
+        except Exception as e:
+            log.warn("could not read the chip back after the restart (%s), so "
+                     "nothing here can confirm the unit is still stock" % e)
+            return True
+        if not left:
+            log.ok("the BIOS region still matches the reference after the "
+                   "restart, so nothing put an older copy of NVRAM back")
+            return True
+        log.fail("%d blocks of the BIOS region no longer match the reference, "
+                 "after they did before the restart. The firmware has put its "
+                 "own copy of NVRAM back over the restored one." % len(left))
+        self.fail(
+            "this unit is NOT back to stock. Nothing is damaged - run the same "
+            "command again. If it happens twice, send the debug log: something "
+            "wrote a boot variable between the flash write and the restart, "
+            "which is the one thing that does this.")
 
 
 def ctl_progress(ctl):

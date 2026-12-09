@@ -67,6 +67,11 @@ def report_diff(live, reference):
     return summary
 
 
+# The byte in an NVRAM store's header that says whether the firmware is using
+# it. 0xf0 live, 0xe0 retired.
+STORE_LIVE = 0xF0
+STORE_FLAG = 0x8F
+
 BIOS_LOCK = 0x8E2
 SETUP_LEN = 0x104F
 AMITSE_LEN = 0x8D
@@ -136,6 +141,15 @@ def read_settings(image):
     for vo, lo, hi in stores:
         walk_range(lo, hi)
     out["stores"] = len(stores)
+    # Which of the two the firmware is actually using. The byte at +0x8f in
+    # the store's own header is 0xf0 on the live one and 0xe0 on the retired
+    # one - read off five images of this board, and seen to swap when the
+    # firmware collects garbage. "live NVRAM stores 2" was never true: one of
+    # the two is always retired, and a verdict that counts records in both
+    # counts the retired one's.
+    out["store_flags"] = [(vo, img[vo + 0x8F]) for vo, _, _ in stores]
+    live = [vo for vo, flag in out["store_flags"] if flag == STORE_LIVE]
+    out["live_store"] = live[0] if len(live) == 1 else None
     return out
 
 
@@ -160,16 +174,40 @@ def stock_facts(image):
                                   and facts["securebootsetup_records"]
                                   and facts["amitse_records"])
     facts["fixed"] = len(patch) == 0 and facts["records_found"]
-    facts["stock"] = bool(facts["bios_lock_on"]
-                          and facts["attempt_secure_boot_on"]
-                          and facts["factory_key_provision_on"]
-                          and facts["pk_valid"]
-                          and facts["stock_admin_hash"])
+    # "On in at least one record, in either store" called a half-unlocked unit
+    # stock: measured on K0008009 by a second audit pass, which read "BIOS Lock
+    # on in 2" of 5 Setup records and printed "this unit is stock" twenty-two
+    # seconds after BIOS_CNTL had said the lock was off. The settings that must
+    # be on are on in EVERY record of their kind when a unit really is stock -
+    # checked against three stock images of this board. The admin hash is the
+    # exception and always was: a stock unit carries it in one AMITSESetup
+    # record of the several it has.
+    everywhere = (
+        facts["setup_records"]
+        and facts["bios_lock_on"] == facts["setup_records"]
+        and facts["securebootsetup_records"]
+        and facts["attempt_secure_boot_on"] == facts["securebootsetup_records"]
+        and facts["factory_key_provision_on"] == facts["securebootsetup_records"]
+        and facts["pk_entries"]
+        and facts["pk_valid"] == facts["pk_entries"])
+    facts["stock"] = bool(everywhere and facts["stock_admin_hash"])
+    # And what it is when it is neither: some of each, which is what a unit
+    # looks like when something has put an older copy of NVRAM back over a
+    # store, or when a run stopped half way.
+    facts["part_way"] = not facts["stock"] and not facts["fixed"]
     return facts
 
 
-def print_stock_facts(f):
-    util.info("live NVRAM stores            %d" % f["stores"])
+def print_stock_facts(f, bios_cntl=None):
+    flags = f.get("store_flags") or []
+    util.info("NVRAM stores                 %d%s"
+              % (f["stores"],
+                 "" if not flags else
+                 "   (%s)" % ", ".join(
+                     "%#x %s" % (vo, "live" if flag == STORE_LIVE else
+                                 "retired" if flag == 0xE0 else
+                                 "flag %#04x" % flag)
+                     for vo, flag in flags)))
     util.info("Setup records                %d, BIOS Lock on in %d"
               % (f["setup_records"], f["bios_lock_on"]))
     util.info("SecureBootSetup records      %d, Attempt Secure Boot on in %d, "
@@ -195,6 +233,21 @@ def print_stock_facts(f):
                          "" if not other else
                          ", only %s bytes"
                          % " and ".join(str(n) for n in other)))
+    # The register is the one thing here that cannot be read two ways, and
+    # until now nothing compared the two. A unit whose image says BIOS Lock is
+    # on while BIOS_CNTL says it is off has had something put an older copy of
+    # NVRAM back, or is half way through a run.
+    if bios_cntl is not None:
+        ble = (bios_cntl >> 1) & 1
+        says_on = f["bios_lock_on"] and f["bios_lock_on"] == f["setup_records"]
+        if says_on and not ble:
+            util.warn("the settings say BIOS Lock is on and BIOS_CNTL %#04x says "
+                      "it is off. The register is right about the hardware; the "
+                      "settings are what the next boot would use." % bios_cntl)
+        elif ble and not f["bios_lock_on"]:
+            util.info("BIOS Lock is off in the settings and still latched in "
+                      "hardware (BIOS_CNTL %#04x) - that is what a restart "
+                      "clears" % bios_cntl)
     if f["stock"]:
         util.ok("this unit is stock: Secure Boot on, stock password, BIOS Lock on")
     elif f["fixed"]:
@@ -202,6 +255,17 @@ def print_stock_facts(f):
                 "nothing left for the fix to change")
     else:
         util.warn("this unit is part way: neither stock nor fully fixed")
+        for name, on, total in (("BIOS Lock", f["bios_lock_on"], f["setup_records"]),
+                                ("Attempt Secure Boot", f["attempt_secure_boot_on"],
+                                 f["securebootsetup_records"]),
+                                ("Factory Key Provision", f["factory_key_provision_on"],
+                                 f["securebootsetup_records"]),
+                                ("a valid Platform Key", f["pk_valid"],
+                                 f["pk_entries"])):
+            if on and total and on != total:
+                util.warn("  %s is on in %d of %d records, so some of this "
+                          "unit's settings are stock and some are not"
+                          % (name, on, total))
 
 
 def write_reference(ctl, reference, label="restore"):
