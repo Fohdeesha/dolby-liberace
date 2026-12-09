@@ -806,13 +806,20 @@ class Job:
                          "shell session" % up)
                 return True
             if up is not None:
-                # Worked out from here rather than asked again. The hub builds
-                # its object model when a connection opens and pushes changes
-                # as messages this client skips, so asking the same channel
-                # again answers with the number it had at the start - for
-                # ever (measured on K0008009 on 2026-12-09, including after a
-                # fresh INIT on the same socket). The uptime advances with the
-                # clock, so one read says exactly how long is left.
+                # Worked out from here rather than asked again, because
+                # asking again answers the same number for ever. This is not
+                # the unit's uptime: it is /proc/uptime as it was when
+                # core_services started, published once and never updated -
+                # measured on K0008009 on 2026-12-09 at 3794 on three separate
+                # connections 38 minutes apart, and `device.updateBootTime`
+                # does not move it. So it is a LOWER BOUND on how long the unit
+                # has been up, which is the safe direction: on an ordinary boot
+                # core_services starts a minute or two in, so this waits a
+                # little too long rather than too little. It stops being a
+                # bound at all on a unit whose core_services has been restarted
+                # without a reboot, where it reports a large number and this
+                # wait is skipped - which costs one session attempt, and the
+                # ladder retries.
                 left = min(self.READY_UPTIME - up, limit - (time.time() - start))
                 if left > 0:
                     log.info("the hub has been up %ds; waiting %ds more before "
