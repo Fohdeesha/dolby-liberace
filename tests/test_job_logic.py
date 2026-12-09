@@ -763,6 +763,46 @@ def probes_for_an_agent_quickly():
           asked.timeouts[0] <= 20, True)
 
 
+
+
+def the_path_follows_the_web_engine():
+    '''Both firmware generations say which they are, before anything is armed.
+
+    `Device.WAEVersion` comes back in the same connection that reads the
+    serial, with no credentials, and each generation's wal-e keeps its switch
+    file somewhere else. Reading it there turns the one thing that decided
+    whether anything ever ran - K0005169 never ran a payload until 0.1.40 -
+    into a lookup, instead of arming the wrong file, waiting out the silence
+    and arming again.'''
+    print("the switch file that follows the web engine")
+    from liberace.engine import control as ctrl
+    check("72 keeps it where this tool always put it",
+          ctrl.flag_path_for_wae("72-3626.33"), ctrl.FLAG_PATH)
+    check("67 keeps it somewhere else",
+          ctrl.flag_path_for_wae("67-3396.14"), ctrl.CEF_INIT)
+    check("a bare major works too", ctrl.flag_path_for_wae("67"), ctrl.CEF_INIT)
+    check("and a generation nobody has seen says so",
+          ctrl.flag_path_for_wae("80-1.2"), None)
+    check("as does nothing at all", ctrl.flag_path_for_wae(None), None)
+
+    class FakeOpt:
+        flag_path = None
+
+    j = job.Job.__new__(job.Job)
+    j.opt = FakeOpt()
+    j.st = FakeState(wae="67-3396.14")
+    check("so a 67 unit is armed with its own path, first time",
+          j.flag_path, ctrl.CEF_INIT)
+    j.st = FakeState(wae="72-3626.33")
+    check("and a 72 unit with its own", j.flag_path, ctrl.FLAG_PATH)
+    j.st = FakeState(wae="67-3396.14", flag_path="/usr/dolby/data/elsewhere")
+    check("what was read off the unit still beats it",
+          j.flag_path, "/usr/dolby/data/elsewhere")
+    j.st = FakeState(wae="67-3396.14")
+    j.opt.flag_path = "/usr/dolby/data/forced"
+    check("and so does the operator", j.flag_path, "/usr/dolby/data/forced")
+
+
 def main():
     writers()
     no_agent()
@@ -773,6 +813,7 @@ def main():
     reads_the_path_off_the_unit()
     draws()
     page_marks()
+    the_path_follows_the_web_engine()
     recovers_instead_of_waiting()
     probes_for_an_agent_quickly()
     # What the front door does with its arguments. Nothing here starts a run:

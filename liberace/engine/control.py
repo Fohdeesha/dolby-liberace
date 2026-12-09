@@ -34,6 +34,18 @@ FLAG_PATH = "/usr/dolby/data/poweruser/flag_devtools"
 # which from off the unit looks exactly like a payload that never ran.
 CEF_INIT = "/usr/dolby/data/cef_init"
 FLAG_PATHS = (FLAG_PATH, CEF_INIT)
+# Which generation keeps which, by the major version of the web engine the
+# hub publishes as `Device.WAEVersion` - `72-3626.33` on K0008009,
+# `67-3396.14` on K0005169. Read with no credentials in the connection a run
+# already makes, which turns the one thing that decided whether anything ever
+# ran into a lookup instead of a guess, a wait and a second attempt.
+PATH_BY_WAE = {"72": FLAG_PATH, "67": CEF_INIT}
+
+
+def flag_path_for_wae(version):
+    """The switch file this web engine reads, or None for one nobody has seen."""
+    major = str(version or "").split("-", 1)[0].split(".", 1)[0].strip()
+    return PATH_BY_WAE.get(major)
 AGENT_PATH = "/tmp/.dvh-agent"
 PIDFILE = "/tmp/.dvh-agent.pid"
 WORKDIR = "/tmp/.dvh"

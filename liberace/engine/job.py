@@ -272,6 +272,12 @@ class Job:
     # ---- 2. identify ----------------------------------------------------
     def identify(self):
         if self.st.get("serial") and not self.opt.refresh:
+            # Identifying is cached, but which web engine this unit runs
+            # decides where the payload points its shell - so a unit
+            # identified by an older version, which never read it, is asked
+            # once rather than left to find out the expensive way.
+            if not self.st.get("wae"):
+                self._learn_wae()
             return self.st.d
         self.step("identifying %s" % self.host)
         res = identify.identify(self.host)
@@ -298,6 +304,7 @@ class Job:
                 res["software"] = told.get("software")
                 res["devtools"] = told.get("devtools")
                 res["uptime"] = told.get("uptime")
+                res["wae"] = told.get("wae")
                 log.ok("the unit says it is %s-%s running %s, up %ss"
                        % (told.get("model"), told.get("serial"),
                           told.get("software"), told.get("uptime")))
@@ -312,13 +319,41 @@ class Job:
                     model=res.get("model"), mac=res.get("mac"), ports=res.get("ports"),
                     cert_subject=res.get("cert_subject"),
                     ssh_banner=res.get("ssh_banner"),
-                    software=res.get("software"))
+                    software=res.get("software"), wae=res.get("wae"))
+        if res.get("wae"):
+            self._say_wae(res["wae"])
         log.ok("%s  %s" % (identify.describe(res), res["why"]))
         if not res.get("serial_id"):
             # not fatal: the CLI gives the serial too, and that is the source the
             # power user key is taken from anyway
             log.info("no serial yet; it will be read from the CLI instead")
         return res
+
+    def _learn_wae(self):
+        """Which browser build this unit runs, over its own control channel.
+
+        One parameter, no credentials, and it is the whole switch-file
+        question: each generation's wal-e carries its own path.
+        """
+        if not dapi.reachable(self.host, timeout=3.0):
+            return None
+        try:
+            with dapi.Dapi(self.host, timeout=10.0) as d:
+                wae = d.value("Device.WAEVersion")
+        except Exception as e:
+            log.debug("could not read the web engine version: %s" % e)
+            return None
+        if not wae:
+            return None
+        self.st.set(wae=wae)
+        self._say_wae(wae)
+        return wae
+
+    def _say_wae(self, wae):
+        known = control.flag_path_for_wae(wae)
+        log.info("its web engine is %s, which keeps the browser's switch file "
+                 "at %s" % (wae, known or "a path nobody has seen yet - the "
+                            "usual one is tried first"))
 
     # ---- the control server --------------------------------------------
     @contextlib.contextmanager
@@ -1268,11 +1303,15 @@ class Job:
         What the unit's own launcher script says beats everything, including
         `--flag-path`: that switch exists for forcing a path when the unit
         will not say, and nobody off the unit knows better than the script
-        that reads the file. What the operator passed beats the default.
+        that reads the file. What the operator passed beats the default, and
+        the default is this unit's own web engine version where that names a
+        generation we know - which is both of them so far.
         """
         return (getattr(self, "flag_found", None)
                 or getattr(self.opt, "flag_path", None)
-                or self.st.get("flag_path") or control.FLAG_PATH)
+                or self.st.get("flag_path")
+                or control.flag_path_for_wae(self.st.get("wae"))
+                or control.FLAG_PATH)
 
     @property
     def fetch(self):

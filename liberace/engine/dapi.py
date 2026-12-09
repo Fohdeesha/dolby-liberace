@@ -402,6 +402,9 @@ class Dapi:
         ("hostname", "Network.HostName"),
         ("ip", "Network.IpAddress"),
         ("devtools", "Device.PowerUser.DevToolsEnabled"),
+        # Which browser build this is, which is what says where it keeps its
+        # switch file. 72 and 67 are the two generations seen.
+        ("wae", "Device.WAEVersion"),
         ("uptime", "Device.SystemResource.SystemUptime"),
         ("ssh", "Network.Services.SSHEnabled"),
     )
