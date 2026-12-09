@@ -289,6 +289,9 @@ class Job:
         # is on the flash, and ANY variable write can make it erase a store and
         # put its stale copy back. Cleared only by a restart that came back.
         self.nvram_written = False
+        # whether `phase_finish` has already run, so the control block does
+        # not tidy up twice
+        self.finished = False
         # whether this run has already given epsh its full hold with no
         # restart available, so a third ladder is not spent on the same answer
         self._sat_out_hold = False
@@ -474,6 +477,19 @@ class Job:
             try:
                 with ctl:
                     yield ctl
+            except BaseException as e:
+                # Any way out that was not planned - a `FixError` from the
+                # patcher, a refused question, Ctrl-C - used to leave a root
+                # agent polling this computer for half an hour and 2.5 MB of
+                # staged tools on the unit's own storage. Only `JobError` and
+                # the normal ending were ever tidied up after.
+                if not self.opt.keep_agent and getattr(ctl, "facts", None):
+                    self.tidy_after(ctl, e)
+                raise
+            else:
+                if (not self.opt.keep_agent and getattr(ctl, "facts", None)
+                        and not self.finished):
+                    self.tidy_after(ctl, None)
             finally:
                 # Here rather than in `unlock`, because this is the one thing
                 # every command that touches the hub goes through. `stockcheck`
@@ -1590,13 +1606,19 @@ class Job:
     def _orphan_agent(self, ctl):
         """Make sure the agent we found can survive a long job.
 
-        An agent that came back by itself did so because the payload is still in
-        the flag file, which means it is a child of the hub's GUI - and that
-        watchdog kills it every 60-80 s, which is less than a 16 MB flash read
-        takes. Seen on 2026-12-05: a restore wrote and verified through flashrom
-        and then lost the agent during the read-back. Taking the payload away
-        orphans the agent, so every route into the rest of the run arrives with
-        a stable one.
+        An agent that came back by itself did so because the payload is still
+        in the flag file - and while it is there the browser runs it again
+        every few seconds, so a new agent starts, finds the slot held and
+        stands down. That was never harmless: the holder only touched its
+        pidfile between jobs, so a job longer than a minute left a stale
+        heartbeat and the newcomer killed the holder for it. Seen on
+        2026-12-05 as "a restore wrote and verified through flashrom and then
+        lost the agent during the read-back", and blamed on the hub's GUI for
+        months. It was this tool's own agents; `agent.keep_beating` is the fix.
+
+        Taking the payload away is still worth it - it stops the churn and the
+        browser restarts that come with it - but it is a tidiness, not a
+        rescue.
         """
         if self.opt.keep_payload:
             return False
@@ -1608,8 +1630,8 @@ class Job:
             return False
         if not armed:
             return False
-        log.info("the payload is still in place, so this agent is a child of the GUI and "
-                 "would be killed in the middle of a long read; taking it away")
+        log.info("the payload is still in place, so the browser keeps starting "
+                 "another agent beside this one; taking it away")
         self.clear_payload(ctl)
         if not ctl.alive():
             self.fail("clearing the payload took the agent with it; run again and it "
@@ -2304,7 +2326,14 @@ class Job:
                 else state.existing_backup(name)
                 or os.path.join(state.backups_dir(), "%s-original.bin" % name))
         have_backup = os.path.exists(dest)
-        target = self.st.file("current.bin") if have_backup else dest
+        # Into the state folder either way. The first read used to be given
+        # the backup's final name straight away, so a run whose two reads
+        # disagreed - or that died between them - left an unconfirmed read
+        # under `<serial>-original.bin`, and the next run found it by name and
+        # trusted it. That file is what `restore` erases and writes 6 MB from,
+        # and it verifies the chip against the same file, so a wrong byte in
+        # it goes on the chip and passes.
+        target = self.st.file("current.bin" if have_backup else "read1.bin")
         data, d1 = stage.read_flash(ctl, target,
                                     label="current" if have_backup else "read1")
         self.st.set(current=target, current_sha=d1)
@@ -2314,6 +2343,7 @@ class Job:
             log.ok("backup already kept: %s (sha256 %s)" % (dest, stage.sha(kept)[:16]))
             if d1 != stage.sha(kept):
                 log.info("the chip has moved on from the backup, as it does on every boot")
+            self.check_backup_is_this_unit(data, kept, dest)
             self.st.set(backup=dest, backup_sha=stage.sha(kept))
             self.st.done("backup")
             return data
@@ -2325,9 +2355,59 @@ class Job:
                       % (d1[:16], d2[:16]))
         os.unlink(self.st.file("read2.bin"))
         log.ok("two reads agree: %s" % d1)
+        # Only now does it get the name that means "this unit's own flash".
+        # And only now is it asked whether what it holds is a stock unit: a
+        # file called `-original` that is really a unit somebody had already
+        # fixed would make a later `restore` write the fixed image back and
+        # print THIS UNIT IS BACK TO STOCK.
+        dest = self._name_the_backup(data, dest)
+        os.replace(target, dest)
         self.st.set(backup=dest, backup_sha=d1, current=dest, current_sha=d1)
         self.st.done("backup")
         return data
+
+    def _name_the_backup(self, data, dest):
+        """`-original.bin` for a stock unit, `-as-found.bin` for anything else."""
+        from . import restore
+        try:
+            facts = restore.stock_facts(data)
+        except Exception as e:
+            log.debug("could not say whether this read is stock: %s" % e)
+            return dest
+        if facts.get("stock"):
+            return dest
+        asfound = dest.replace("-original.bin", "-as-found.bin")
+        log.warn("this unit was NOT stock when it was first read, so its kept "
+                 "flash is called %s rather than -original.bin"
+                 % os.path.basename(asfound))
+        log.warn("a `restore` to this file puts the unit back to how it was "
+                 "found, which is not the same as putting it back to stock.")
+        return asfound
+
+    def check_backup_is_this_unit(self, data, kept, path):
+        """Is the file we are about to trust this board's own flash?
+
+        Everything about a unit is keyed by its address, so a second unit that
+        turns up on the first one's address inherits its serial, its power user
+        key and its backup pointer - and `phase_backup` then says "backup
+        already kept" about another board's flash, with no copy of this one's
+        taken before it is written. The GbE region holds this board's MAC and
+        is never written by this tool, so one comparison settles it.
+        """
+        from . import restore
+        for name, lo, hi in restore.REGIONS:
+            if name != "GbE":
+                continue
+            if bytes(data[lo:hi]) == bytes(kept[lo:hi]):
+                return True
+            log.fail("the kept flash at %s is NOT this unit's: its GbE region "
+                     "holds a different hardware address" % path)
+            self.fail(
+                "this unit's address has a different unit's flash filed "
+                "against it. Nothing has been written. Move %s aside and run "
+                "this again, and this unit's own flash will be kept before "
+                "anything is." % path)
+        return True
 
     # ---- 9. the patch ---------------------------------------------------
     def phase_patch(self, data):
@@ -2681,10 +2761,10 @@ class Job:
         need flashrom, so this happens once and they share it.
 
         The payload is put back just for the reboot, so the agent returns by
-        itself and no shell session is needed - and then taken away again,
-        because while it is in place the agent is a child of the hub's GUI and
-        that watchdog kills it every 60-80 s, which is less than a 16 MB read
-        takes.
+        itself and no shell session is needed - and then taken away again, to
+        stop the browser starting an agent every few seconds for the rest of
+        the run. (That churn used to kill the working agent; see
+        `_orphan_agent`.)
         """
         if not facts.get("ble"):
             return facts
@@ -3335,6 +3415,7 @@ class Job:
         reports what state a unit is in must not change what it shows.
         """
         self.step("tidying up")
+        self.finished = True
         self.clear_payload(ctl)
         # Last, with the payload gone and every written byte already verified.
         # Guarded inside: a unit that is unlocked but still shows Dolby's
@@ -3416,11 +3497,38 @@ class Job:
         # BIOS_CNTL can only be read through the staged C helper, so put it
         # there before anything looks at the lock bits
         self._note_path_proven()
+        self.check_agent_is_this_unit(ctl)
         facts = stage.bios_cntl(ctl)
         self.st.set(facts=facts)
         self.facts = facts
         self.report_facts(facts)
         return facts
+
+    def check_agent_is_this_unit(self, ctl):
+        """Is the agent answering us the one on the unit this run is about?
+
+        `/a` hands this run's id to anything that fetches it, and nothing
+        compared what the agent says it is with what was identified. A unit
+        left armed by an aborted run fetches and starts an agent the moment
+        the next run opens that port, whichever unit that run is for - and the
+        run then reads and writes one unit while talking to another's CLI. The
+        agent reports the serial out of the unit's own `.client.json`.
+        """
+        told = (ctl.facts or {}).get("serial")
+        want = self.st.get("serial")
+        if not told or not want:
+            return None
+        if identify.serial_id(told) == identify.serial_id(want):
+            return True
+        log.fail("the agent that answered says it is on %s, and this run is "
+                 "about %s" % (told, want))
+        self.fail(
+            "the agent answering this run is on a different unit. That happens "
+            "when another unit is still armed from a run that was stopped: it "
+            "fetches the agent as soon as this computer opens the port. Clear "
+            "that unit first - `dolby-liberace peek <its address>` does it "
+            "without root - or run this again once it has restarted. Nothing "
+            "has been written.")
 
     # ---- the whole thing ------------------------------------------------
     def hub_log(self):
@@ -3470,6 +3578,30 @@ class Job:
         with self.hub_log():
             return self._unlock()
 
+    def tidy_after(self, ctl, e=None):
+        """Leave the unit tidy when a run stops for a reason it did not plan.
+
+        A `FixError` out of the patcher is not a `JobError`, so nothing used
+        to call `phase_finish`: a firmware this build cannot patch was left
+        with a root agent polling this computer for half an hour and 2.5 MB of
+        staged tools on its own storage, from a run that wrote nothing. So did
+        `--no-write`, and so did a refused question.
+
+        The one state where tidying up is wrong is a write that is half done -
+        the agent is what the next run finishes it with - and that says so for
+        itself.
+        """
+        if self.unsafe:
+            log.warn("not tidying up: this unit has a write half done, and the "
+                     "agent is what the next run finishes it with")
+            return
+        if e is not None:
+            log.debug("tidying up after %s: %s" % (e.__class__.__name__, e))
+        try:
+            self.phase_finish(ctl)
+        except Exception as e2:
+            log.debug("could not tidy up: %s" % e2)
+
     def _unlock(self):
         self.warn_if_it_cannot_write()
         # No warning about USB sticks here. Every restart a run makes is now
@@ -3499,6 +3631,10 @@ class Job:
             if self.opt.no_write:
                 self.step("stopping before the write")
                 log.info("patched image: %s" % self.st.get("patched"))
+                # The control block tidies up on the way out, so a run asked
+                # to write nothing leaves nothing - it used to return from in
+                # here with a root agent polling for half an hour and the
+                # staged tools on the unit's own storage.
                 return True
 
             done = self.phase_write(ctl, img, patch, facts)
@@ -3785,6 +3921,21 @@ class Job:
         self.warn_if_it_cannot_write()
         self.identify()
         ref_path = reference or self.st.get("backup")
+        if not ref_path or not os.path.exists(ref_path):
+            # `phase_backup` looks beside the program and under the older
+            # product name; this did not, so a lost state file or a changed
+            # address meant "this unit has no backup kept yet" with the file
+            # sitting there.
+            name = self.st.get("serial") or ""
+            found = state.existing_backup(name) if name else None
+            if not found and name:
+                asfound = os.path.join(state.backups_dir(),
+                                       "%s-as-found.bin" % name)
+                found = asfound if os.path.exists(asfound) else None
+            if found:
+                log.info("no reference was given and this unit's state file "
+                         "names none, but its flash is kept at %s" % found)
+            ref_path = found or ref_path
         if not ref_path:
             self.fail("no reference image: this unit has no backup kept yet, so there is "
                       "nothing to go back to")
@@ -3800,6 +3951,11 @@ class Job:
             self.finish_pending_write(ctl)
             data = self.phase_backup(ctl)
 
+            # Before anything is written or restarted. This used to run after
+            # the lock-clearing write and its reboot, so `restore --reference
+            # wrongfile` on a stock unit wrote the NVRAM fix, rebooted, and
+            # then said "Nothing has been written."
+            self.check_reference_is_this_unit(data, ref, ref_path)
             if facts.get("ble"):
                 # flashrom cannot write the BIOS region while BIOS Lock is on,
                 # and a restore puts the lock back - so a unit restored once and
@@ -3831,30 +3987,9 @@ class Job:
                 data = self.phase_backup(ctl)
 
             self.step("what differs from the reference")
-            summary = restore.report_diff(data, ref)
+            restore.report_diff(data, ref)
             log.info("only the BIOS region is written; the ME's own area drifts on every "
                      "boot and is left alone")
-            # The descriptor and GbE hold this board's own identity, are never
-            # written by this tool, and have been identical to the reference on
-            # every run against the same unit. A difference means the file came
-            # off a different board - and this is the one unattended path that
-            # writes megabytes from a file somebody named by hand.
-            foreign = [n for n in ("descriptor", "GbE") if summary.get(n, (0,))[0]]
-            if foreign and not self.opt.any_reference:
-                for n in foreign:
-                    blocks, byts = summary[n]
-                    log.fail("the %s region differs from the reference in %d blocks "
-                             "(%d bytes)" % (n, blocks, byts))
-                self.fail(
-                    "this reference did not come off this unit - %s should be "
-                    "identical and %s not. Use this unit's own backup, which is "
-                    "kept beside the program. Nothing has been written."
-                    % (" and ".join(("descriptor", "GbE")),
-                       "is" if len(foreign) == 1 else "are"))
-            if foreign:
-                log.warn("the %s differs from the reference, so this file is from "
-                         "another unit - writing it anyway, as asked"
-                         % " and ".join(foreign))
             if not self.ask("erase and rewrite the BIOS region of %s from %s?"
                             % (self.host, os.path.basename(ref_path))):
                 self.fail("not writing")
@@ -3904,6 +4039,39 @@ class Job:
         log.banner("PROCESS DONE - THIS UNIT IS BACK TO STOCK",
                    "%s  %s" % (self.host, self.st.get("serial") or ""))
         return True
+
+    def check_reference_is_this_unit(self, data, ref, ref_path):
+        """Refuse a reference image that came off a different board.
+
+        The descriptor and GbE hold this board's own identity and are never
+        written by this tool. This is the one unattended path that erases and
+        writes megabytes from a file somebody named by hand, so the check runs
+        before the first write and before the reboot - not after them.
+        """
+        from . import restore
+        summary = {}
+        for name, lo, hi in restore.REGIONS:
+            if name in ("descriptor", "GbE"):
+                blocks = restore.block_diff(data, ref, lo, hi)
+                summary[name] = (len(blocks), sum(c for _, c in blocks))
+        foreign = [name for name in ("descriptor", "GbE")
+                   if summary.get(name, (0,))[0]]
+        if not foreign:
+            return True
+        for name in foreign:
+            blocks, byts = summary[name]
+            log.fail("the %s region of %s differs from this unit in %d blocks "
+                     "(%d bytes)" % (name, os.path.basename(ref_path), blocks, byts))
+        if self.opt.any_reference:
+            log.warn("the %s differs, so this file is from another unit - "
+                     "writing it anyway, as asked" % " and ".join(foreign))
+            return True
+        self.fail(
+            "this reference did not come off this unit - the descriptor and "
+            "GbE should be identical and %s not. Use this unit's own backup, "
+            "which is kept beside the program. Nothing has been written and "
+            "the unit has not been restarted."
+            % ("it is" if len(foreign) == 1 else "they are"))
 
     def verify_restored(self, ref):
         """Read the chip again after the restart and say whether it is stock.

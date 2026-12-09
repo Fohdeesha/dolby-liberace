@@ -1683,6 +1683,76 @@ def a_half_written_chip_is_remembered_and_finished():
 
 
 
+def the_backup_and_the_agent_belong_to_this_unit():
+    """Everything about a unit is keyed by its address.
+
+    A second unit on the first one's address inherited its serial, its key and
+    its backup pointer, and `phase_backup` said "backup already kept" about
+    another board's flash with no copy of this one's taken. Run on the
+    hardware by a second audit pass: K0008009 accepted K0002213's flash as its
+    own and exited 0, with the four GbE bytes that say "different board"
+    printed as an ordinary line.
+    """
+    print("")
+    print("the backup, the reference and the agent belong to this unit")
+    import inspect as _i
+
+    pb = _i.getsource(job.Job.phase_backup)
+    check("the first read goes to the state folder, not to the final name",
+          'self.st.file("current.bin" if have_backup else "read1.bin")' in pb, True)
+    check("and is moved only after the second read agrees",
+          pb.index("two reads agree") < pb.index("os.replace(target, dest)"), True)
+    nm = _i.getsource(job.Job._name_the_backup)
+    check("a first read that is not stock is not called -original",
+          "-as-found.bin" in nm, True)
+
+    # the GbE comparison, against the images on disk
+    from liberace.engine import restore as _r
+    if BIG and os.path.exists(BIG):
+        mine = open(BIG, "rb").read()
+        other = bytearray(mine)
+        lo, hi = 0x1000, 0x3000
+        other[lo] ^= 0xFF
+        j = job.Job.__new__(job.Job)
+        j.host = "192.0.2.9"
+        check("the same board passes",
+              j.check_backup_is_this_unit(mine, mine, "x"), True)
+        try:
+            j.check_backup_is_this_unit(mine, bytes(other), "x")
+            got = "allowed"
+        except job.JobError as e:
+            got = "refused"
+        check("a different one is refused, not reported", got, "refused")
+
+    rs = _i.getsource(job.Job._restore_stock)
+    check("the reference is checked before the lock is cleared",
+          rs.index("self.check_reference_is_this_unit(") < rs.index('if facts.get("ble"):'),
+          True)
+    check("and before anything is restarted",
+          rs.index("self.check_reference_is_this_unit(") < rs.index("self._restart(ctl)"),
+          True)
+    check("a restore with no reference looks beside the program",
+          "state.existing_backup(name)" in rs, True)
+
+    rt = _i.getsource(job.Job.root)
+    check("the agent is asked which unit it is on",
+          "self.check_agent_is_this_unit(ctl)" in rt, True)
+    ag = _i.getsource(job.Job.check_agent_is_this_unit)
+    check("and a different serial stops the run", "self.fail(" in ag, True)
+
+    # Nothing is left polling when a run stops for a reason it did not plan.
+    ctlsrc = _i.getsource(job.Job.control)
+    check("an unplanned exit tidies the unit up",
+          "self.tidy_after(ctl, e)" in ctlsrc, True)
+    check("but not when a write is half done",
+          "if self.unsafe:" in _i.getsource(job.Job.tidy_after), True)
+    check("and not twice", "self.finished" in ctlsrc, True)
+    un = _i.getsource(job.Job._unlock)
+    check("--no-write leaves nothing behind either",
+          "The control block tidies up on the way out" in un, True)
+
+
+
 def main():
     writers()
     no_agent()
@@ -1712,6 +1782,7 @@ def main():
     stock_means_on_everywhere()
     the_splash_is_proved_not_claimed()
     a_half_written_chip_is_remembered_and_finished()
+    the_backup_and_the_agent_belong_to_this_unit()
     # What the front door does with its arguments. Nothing here starts a run:
     # it checks only which command the arguments resolve to.
     print("\nthe front door")
