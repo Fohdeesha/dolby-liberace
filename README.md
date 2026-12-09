@@ -106,7 +106,8 @@ On `unlock`, which is the one you'll run:
 | `--password PW` | a CLI password to try, if the unit isn't on the factory one |
 | `--serial K000xxxx` | the serial, if its certificate can't be read |
 | `--fetch WAY` | make the hub download one particular way (`busybox`, `wget`, `shell`, `curl`, `python`). It tries all of them by itself, so this is only for finding out which ones a unit can do |
-| `--flag-path PATH` | where the unit keeps the browser's switch file, if `peek` says it isn't the usual place |
+| `--flag-path PATH` | where the unit keeps the browser's switch file. It reads that off the unit itself, so this is only for a firmware that will not say |
+| `--bring-python` | send the Python it carries even to a unit that has one. A firmware with none gets it anyway |
 
 `--debug` and `--log FILE` work on every command. `scan` takes `--subnet
 192.168.1.0/24` and `--all-interfaces`, `restore` takes `--reference IMAGE.bin`,
