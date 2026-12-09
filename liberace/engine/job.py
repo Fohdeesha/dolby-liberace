@@ -806,20 +806,24 @@ class Job:
                          "shell session" % up)
                 return True
             if up is not None:
-                # Worked out from here rather than asked again, because
-                # asking again answers the same number for ever. This is not
-                # the unit's uptime: it is /proc/uptime as it was when
-                # core_services started, published once and never updated -
-                # measured on K0008009 on 2026-12-09 at 3794 on three separate
-                # connections 38 minutes apart, and `device.updateBootTime`
-                # does not move it. So it is a LOWER BOUND on how long the unit
-                # has been up, which is the safe direction: on an ordinary boot
-                # core_services starts a minute or two in, so this waits a
-                # little too long rather than too little. It stops being a
-                # bound at all on a unit whose core_services has been restarted
-                # without a reboot, where it reports a large number and this
-                # wait is skipped - which costs one session attempt, and the
-                # ladder retries.
+                # Worked out from here rather than asked again. The hub
+                # builds its object model when a connection opens and pushes
+                # changes as messages this client skips, so asking the SAME
+                # channel again answers with the number it had at the start -
+                # for ever, including after a fresh INIT on that socket. A new
+                # connection does see the current value, which advances with
+                # the clock in 15 s steps (measured on K0008009 on 2026-12-09
+                # across two boots: 1065, 1080, 1215, 1275, 1305, 1320, and 0
+                # then 75 inside one run), so one read says how long is left.
+                #
+                # The one exception is not worth coding around: on a
+                # core_services that was restarted outside a boot it froze at
+                # the value it read when that instance started - 3794 for 38
+                # minutes, with `device.updateBootTime` refusing to move it -
+                # and this wait is then skipped. That costs one session
+                # attempt, which the ladder retries. Everything else about
+                # such an instance is worse (see `_restart`), and nothing a
+                # run does puts a unit into that state.
                 left = min(self.READY_UPTIME - up, limit - (time.time() - start))
                 if left > 0:
                     log.info("the hub has been up %ds; waiting %ds more before "
