@@ -30,8 +30,8 @@ rather than taken on trust:
 The page raising itself is what lets this survive a reboot while leaving
 nothing behind. Every earlier attempt needed something to run at boot, and the
 only thing on this unit that runs at boot is the switch file the unlock payload
-uses - so a splash screen would have meant leaving a root shell hook on every
-unit, for a wallpaper. It does not.
+uses - so a splash screen would have meant leaving every unit with a file that
+runs commands as root, for a wallpaper. It does not.
 
 The page sizes the picture to fit rather than to fill: it grows until one side
 meets the edge and stops, so nothing is cropped and the rest stays black. That

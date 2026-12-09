@@ -1341,7 +1341,7 @@ class Job:
         the unit rather than against what the last command replied, so a session
         that dies after doing its job costs one reconnect instead of the run.
         """
-        self.step("CLI: developer mode and the root payload")
+        self.step("CLI: developer mode and the browser's switch file")
         # The step before this one may well have rebooted the unit, and
         # dropbear answers long before epsh will serve a session. Asking the
         # uptime costs nothing and returns at once on a unit that has been up
@@ -1492,7 +1492,7 @@ class Job:
                 or getattr(self.opt, "fetch", None) or control.FETCH_ORDER[0])
 
     def _arm_payload(self, ctl):
-        """Put the root payload back, through the agent rather than the CLI.
+        """Put the payload back, through the agent rather than the CLI.
 
         Writing the flag file is all `devtools set-cmdline-switch` does, and with
         root we can do it directly - so a reboot in the middle of a run does not

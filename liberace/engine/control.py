@@ -8,7 +8,7 @@ and applies every switch it finds, with no test of the name. CEF then runs it
 through ``/bin/sh`` because
 ``--browser-subprocess-path`` points at it and ``--renderer-cmd-prefix`` is
 ``/bin/sh``. Semicolons separate shell commands, so the same bytes are both a
-switch list and a root shell script.
+switch list and a shell script, which the hub runs as root.
 
 The script fetches the agent from this server, starts it (the agent daemonises
 itself) and then execs the real GUI binary so the hub's browser keeps running.
@@ -518,14 +518,15 @@ def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY,
 
 
 # What the flag file must contain for the payload to be in it. These are the
-# two halves of the trick - the shell injection and the switch that makes CEF
-# run the file through /bin/sh - so neither can be absent from a live payload,
+# two halves of it - the shell commands and the switch that makes CEF run the
+# file through /bin/sh - so neither can be absent from a live payload,
 # and a check against them cannot rot the way a check against a path did.
 # A payload is the script path plus some way of getting a shell to run the
 # file. The second half is a list and not one switch on purpose: when a new
 # shape was added that prefixes the zygote instead of the renderer, a check
 # for the renderer switch alone called it "not a payload" - which would have
-# let `clear_payload` report a unit clean with root still armed on it.
+# let `clear_payload` report a unit clean while that file could still run
+# commands on it as root.
 PAYLOAD_HOOKS = ("--renderer-cmd-prefix=", "--zygote-cmd-prefix=",
                  "--gpu-launcher=", "--utility-cmd-prefix=",
                  "--browser-subprocess-path=")
@@ -535,13 +536,14 @@ def looks_like_payload(text):
     """Is this flag-file content one of ours?
 
     Used both ways round: to confirm a payload was stored, and to confirm one
-    was removed - and the second is the one that matters, because calling an
-    armed unit clean leaves a root shell hook on it.
+    was removed - and the second is the one that matters, because calling a
+    unit clean while that file is still on it leaves something there that runs
+    commands as root.
 
     Keyed on the hooks alone. It used to want the script's path as well, and
     every time the payload was rearranged that moved: first a path the payload
     stopped containing, then far enough along the string that half a payload -
-    which is still a unit with a shell hook armed on it - was called clean. The
+    which still leaves the file running commands - was called clean. The
     hooks are the thing that cannot be absent from a payload, because they are
     the payload: no firmware puts any of them in that file by itself, and the
     debugging port this tool leaves behind instead contains none of them.
