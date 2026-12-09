@@ -522,6 +522,69 @@ def the_log_settings_cannot_be_put_back_on_after_the_run():
 
 
 
+def the_server_only_believes_this_run():
+    """Ids restart at 1 in every run and `/result` needed no run id.
+
+    So the agent of an interrupted run, finishing its long job, answered the
+    new run's job of the same number - and job 3 of a real run is
+    `cat <switch file>`, the read that decides whether a unit is clean.
+    """
+    print("")
+    print("the control server only believes this run")
+    import inspect as _i
+
+    ctl = control.Control("192.0.2.9", port=18455, servedir=".", uploaddir=".",
+                          runid="mine")
+    try:
+        ctl.on_result("3", b'{"ok": true, "out": "from the old run"}', "theirs")
+        check("a result from another run is dropped", ctl._results, {})
+        ctl.on_result("3", b'{"ok": true, "out": "ours"}', "mine")
+        check("and one from this run is kept", 3 in ctl._results, True)
+    finally:
+        ctl.httpd.server_close()
+
+    src = _i.getsource(control._Handler.do_POST)
+    check("uploads need the run id too", "refusing an upload" in src, True)
+    shsrc = _i.getsource(control.Control.sh)
+    check("a job that ran out of time is not an empty answer",
+          'res.get("timeout")' in shsrc, True)
+
+    # ssh failures go through the ladder that exists for them
+    spawn = _i.getsource(epsh.Session._spawn)
+    check("a refused tcp/22 is a CliError", "raise CliError(" in spawn, True)
+    login = _i.getsource(epsh.login)
+    check("local mode is not retried once per password",
+          "except LocalMode:" in login, True)
+
+    # the listener
+    from liberace.engine import syslog as _sl
+    lsrc = _i.getsource(_sl.Listener.__init__)
+    check("the udp listener does not share its port",
+          "setsockopt" in lsrc, False)
+    run = _i.getsource(_sl.Listener.run)
+    check("and only the unit this run is about is heard",
+          "self.only and peer[0] != self.only" in run, True)
+
+    # the flags
+    from liberace.engine import job as _j
+    fin = _i.getsource(_j.Job.phase_finish)
+    check("--keep-payload leaves the payload in place",
+          "if self.opt.keep_payload:" in fin, True)
+    rs = _i.getsource(_j.Job._restore_stock)
+    check("and restore --keep-agent is honoured",
+          "if self.opt.keep_agent:" in rs, True)
+
+    # the splash keeps what it found until it knows the writes landed
+    from liberace.engine import splash as _s
+    ta = _i.getsource(_s.take_away)
+    check("the splash originals are not forgotten on a failed restore",
+          "if not left:" in ta, True)
+    pt = _i.getsource(_s.point)
+    check("and this run's own SetupCompleted is not recorded as the unit's",
+          "was[name] = False" in pt, True)
+
+
+
 def main(dumps):
     helpers_use_the_interpreter_that_is_there()
     marks_can_be_taken_back()
@@ -533,6 +596,7 @@ def main(dumps):
     marks_that_end_a_wait()
     a_timed_out_job_is_dropped()
     the_log_settings_cannot_be_put_back_on_after_the_run()
+    the_server_only_believes_this_run()
 
     print("power user key")
     key, crc, X = pukey.build(2213)

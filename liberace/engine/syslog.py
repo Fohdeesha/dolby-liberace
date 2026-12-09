@@ -85,11 +85,18 @@ class Listener(threading.Thread):
 
     daemon = True
 
-    def __init__(self, port, bind="0.0.0.0", on_line=None):
+    def __init__(self, port, bind="0.0.0.0", on_line=None, only=None):
         self.on_line = on_line
+        # Who we will listen to. A unit left streaming by an earlier run - or
+        # another unit entirely - used to feed this one's log, where
+        # `_why_no_agent` counts the lines as this unit's.
+        self.only = only
         super().__init__()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # No SO_REUSEADDR. On Windows it lets a second listener bind the same
+        # UDP port instead of failing, so the port walk and the "UDP 5514 was
+        # busy" warning were dead code and two runs shared one socket - one
+        # got the lines, the other got none.
         self.sock.bind((bind, port))
         self.sock.settimeout(1.0)
         self.port = self.sock.getsockname()[1]
@@ -105,6 +112,8 @@ class Listener(threading.Thread):
                 continue
             except OSError:
                 return
+            if self.only and peer[0] != self.only:
+                continue
             for raw in data.decode("utf-8", "replace").splitlines():
                 text = raw.strip()
                 if not text:
@@ -124,11 +133,11 @@ class Listener(threading.Thread):
             pass
 
 
-def _bind(port, tries=20, on_line=None):
+def _bind(port, tries=20, on_line=None, only=None):
     last = None
     for candidate in range(port, port + tries):
         try:
-            return Listener(candidate, on_line=on_line)
+            return Listener(candidate, on_line=on_line, only=only)
         except OSError as e:
             last = e
     raise OSError("no free UDP port in %d..%d (%s)" % (port, port + tries - 1, last))
@@ -316,7 +325,8 @@ class Capture:
 
     def __enter__(self):
         try:
-            self.listener = _bind(self.port, on_line=self.on_line)
+            self.listener = _bind(self.port, on_line=self.on_line,
+                                  only=self.host)
         except OSError as e:
             log.warn("could not listen for the unit's log: %s" % e)
             return self

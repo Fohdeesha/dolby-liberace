@@ -1083,8 +1083,17 @@ class _Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self.ctl.note("%s sent an unreadable hello" % peer)
         elif path.startswith("/result/"):
-            self.ctl.on_result(path[len("/result/"):], body)
+            # The run id too. Ids restart at 1 in every run and this needed
+            # none, so the agent of an interrupted run - finishing a long job
+            # minutes later - answered the NEW run's job of the same number.
+            # In a real run job 3 is `cat <switch file>`, the read that
+            # decides whether a unit is clean.
+            self.ctl.on_result(path[len("/result/"):], body, self.runid)
         elif path.startswith("/upload/"):
+            if self.runid != self.ctl.runid:
+                self.ctl.note("refusing an upload from an agent of another run")
+                self._send("not yours", code=403)
+                return
             name = os.path.basename(path[len("/upload/"):])
             dest = os.path.join(self.ctl.uploaddir, name)
             with open(dest, "wb") as f:
@@ -1255,7 +1264,10 @@ class Control:
                 return ""
             return json.dumps(self._queue.pop(0))
 
-    def on_result(self, job_id, body):
+    def on_result(self, job_id, body, runid=""):
+        if runid != self.runid:
+            util.warn("ignoring a job result from an agent of another run")
+            return
         with self._lock:
             try:
                 self._results[int(job_id)] = json.loads(body.decode("utf-8"))
@@ -1597,6 +1609,11 @@ class Control:
 
     def sh(self, cmd, timeout=300, check=True):
         res = self.call("sh", timeout=timeout, cmd=cmd, limit=max(timeout - 15, 20))
+        if res.get("timeout"):
+            # A job that ran out of time came back as ordinary partial output
+            # with no marker, so `clear_payload` read it as "no payload file
+            # to remove".
+            raise RuntimeError("the hub did not finish %r in time" % cmd[:60])
         if check and (not res.get("ok") or res.get("rc") not in (0, None)):
             raise RuntimeError("hub command failed (rc=%s): %s\n%s"
                                % (res.get("rc"), cmd, res.get("out", res.get("error", ""))))

@@ -3440,7 +3440,14 @@ class Job:
         """
         self.step("tidying up")
         self.finished = True
-        self.clear_payload(ctl)
+        if self.opt.keep_payload:
+            # `--keep-payload` is documented as leaving it in place so the
+            # agent comes back by itself after the reboot. This cleared it
+            # first, every time, so the flag did the opposite of its help.
+            log.info("leaving the payload in place, as asked, so the agent "
+                     "comes back by itself after the next restart")
+        else:
+            self.clear_payload(ctl)
         # Last, with the payload gone and every written byte already verified.
         # Guarded inside: a unit that is unlocked but still shows Dolby's
         # screen is a disappointment, not a failed run.
@@ -4056,7 +4063,11 @@ class Job:
             # settings. An `unlock` leaves a one-shot pointing at removable
             # media and does not restart the unit, so this restart is the one
             # that would consume it.
-            self.phase_finish(ctl, reboot=reboot, leave_splash=False)
+            if self.opt.keep_agent:
+                log.info("leaving the agent running, as asked; the unit is not "
+                         "being tidied up or restarted")
+            else:
+                self.phase_finish(ctl, reboot=reboot, leave_splash=False)
         if reboot and not self.verify_restored(ref):
             return False
         log.banner("PROCESS DONE - THIS UNIT IS BACK TO STOCK",

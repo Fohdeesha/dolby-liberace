@@ -168,6 +168,20 @@ class Session:
 
     # ---- plumbing -------------------------------------------------------
     def _spawn(self):
+        """Open the ssh channel, as a CliError when it will not open.
+
+        A refused or slow tcp/22 at the moment of login used to come out as
+        `ConnectionRefusedError` or `SSHException`, which nothing on the way
+        up is watching for - so it skipped the whole restart-and-retry ladder
+        and ended the run.
+        """
+        try:
+            return self._spawn_once()
+        except (OSError, EOFError, paramiko.SSHException) as e:
+            raise CliError("could not open a shell on %s:%d (%s: %s)"
+                           % (self.host, self.port, e.__class__.__name__, e))
+
+    def _spawn_once(self):
         _shim()
         sock = socket.create_connection((self.host, self.port), timeout=20)
         t = paramiko.Transport(sock)
@@ -700,6 +714,11 @@ def login(host, passwords, user="admin", port=22, attempts=None, backoff=None):
             s = Session(host, pw, user=user, attempts=tries, port=port,
                         backoff=backoff).open()
             return s, pw
+        except LocalMode:
+            # Nothing about this gets better with another password: there is
+            # no password prompt to reach. It used to take one session per
+            # candidate to find that out.
+            raise
         except WrongPassword:
             tried.append(pw)
             log.info("CLI password %d of %d refused" % (len(tried), len(passwords)))

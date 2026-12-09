@@ -296,6 +296,16 @@ def point(host, st=None, url=URL):
                     continue
                 if name != SETUP_DONE and ours(now):
                     continue
+                if name == SETUP_DONE and now in (True, "true", "True", 1, "1"):
+                    # Only if the unit really had it on. Recording this run's
+                    # own `SetupCompleted = True` as the unit's left a
+                    # never-set-up unit "set up" after a restore, pointed at
+                    # Dolby's dead URL.
+                    was[name] = now
+                    continue
+                if name == SETUP_DONE:
+                    was[name] = False
+                    continue
                 was[name] = now
             st.set(splash_was=was)
         for name, value in ((SETUP_DONE, True), (APP_URL, url), (OOB_URL, url)):
@@ -378,7 +388,12 @@ def take_away(ctl, host, st=None):
     finally:
         chan.close()
     if st is not None:
-        st.set(splash_was={}, splash=False)
+        # Only once the writes are known to have gone. Forgetting them first
+        # meant a restore that could not reach the channel lost what the unit
+        # had for good.
+        st.set(splash=False)
+        if not left:
+            st.set(splash_was={})
     if left:
         log.warn("this unit may still be pointing at this tool's page (%s)"
                  % ", ".join(sorted(left)))
