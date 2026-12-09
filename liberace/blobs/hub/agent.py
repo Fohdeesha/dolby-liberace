@@ -125,7 +125,20 @@ def python_cmd():
         try:
             p = subprocess.Popen(cmd.split() + ["-c", ""],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            p.communicate()
+            try:
+                # Bounded, because everything waits on this: the check-in,
+                # every liveness probe and every BIOS_CNTL read ask for the
+                # facts, and a candidate that hangs rather than failing would
+                # make the agent look dead from off the unit - the one state
+                # that is indistinguishable from a payload that never ran.
+                p.communicate(timeout=20)
+            except Exception:
+                try:
+                    p.kill()
+                    p.communicate(timeout=5)
+                except Exception:
+                    pass
+                continue
             if p.returncode == 0:
                 _PYTHON_CMD.append(cmd)
                 return cmd

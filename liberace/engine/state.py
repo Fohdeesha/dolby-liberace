@@ -233,11 +233,18 @@ class State:
         self.d = {"host": host}
         if os.path.exists(self.path):
             try:
-                with open(self.path) as f:
+                # Explicitly UTF-8 both ways. Without it the encoding is
+                # whatever the console's locale happens to be, so a file
+                # written on one machine - or by a build with a different
+                # locale on the same one - can come back undecodable, and
+                # "starting fresh" throws away the pointer to this unit's
+                # original flash.
+                with open(self.path, encoding="utf-8") as f:
                     self.d.update(json.load(f))
-            except ValueError:
+            except (ValueError, OSError) as e:
                 from . import log
-                log.warn("state file was unreadable, starting fresh")
+                log.warn("this unit's state file could not be read (%s), so this "
+                         "run starts without what earlier ones learnt" % e)
 
     def __getitem__(self, k):
         return self.d.get(k)
@@ -258,7 +265,7 @@ class State:
 
     def save(self):
         tmp = self.path + ".tmp"
-        with open(tmp, "w", newline="\n") as f:
+        with open(tmp, "w", newline="\n", encoding="utf-8") as f:
             json.dump(self.d, f, indent=2, sort_keys=True)
         os.replace(tmp, self.path)
 

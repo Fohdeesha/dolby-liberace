@@ -774,9 +774,30 @@ def main(dumps):
     check("and is moved into place only once it has been seen to run",
           sc.index('-c ""') < sc.index("mv $T %s" % control.PY_DIR), True)
     check("a torn unpack is told apart from one that will not run",
-          "[ -f $T/python/bin/python3.11 ] && hit /m/pythonbroke?"
+          "[ -f $B ] && hit /m/pythonbroke?"
           " || hit /m/nounpack?" in sc.replace("$(why %s)" % control.PY_ERR, ""),
           True)
+    # The unpack has to survive a firmware where gzip and tar are applets
+    # inside busybox with no symlink for either in PATH. An applet being
+    # compiled in is not the same as its name resolving - the download chain
+    # learned that when one missing `busybox wget` made a whole run silent -
+    # and this is the step the unit with no interpreter of its own depends on.
+    unpack = [ln.strip() for ln in sc.splitlines()
+              if control.PY_TGZ in ln and "-C $T" in ln]
+    check("there is more than one way to unpack", len(unpack) >= 4, True)
+    check("busybox's own applets are among them",
+          sum(1 for ln in unpack if ln.count("busybox") >= 1) >= 2, True)
+    # Each attempt guarded on the file, never chained on the one before it.
+    # A pipeline reports the status of its LAST command, so with no gzip in
+    # PATH `gzip -dc | tar xf -` is a tar reading an empty pipe - which exits
+    # 0 on busybox - and an `||` chain would stop there having extracted
+    # nothing. Proven with a real tarball and a PATH holding only busybox.
+    check("every attempt is guarded on whether the file is there yet",
+          all(ln.startswith("[ -f $B ] ||") for ln in unpack), True)
+    check("and none of them is chained on the exit status of another",
+          any("2>/dev/null ||" in ln for ln in unpack), False)
+    check("the interpreter's path inside the unpack is named once",
+          sc.count("B=$T/python/bin/python3.11"), 1)
     # The firmware's own sentence about it, carried in the marker: on the unit
     # that needs the interpreter this tool sends, its browser has no page to
     # read the file with, so this is the only account of why it would not run.

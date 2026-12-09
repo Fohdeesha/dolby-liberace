@@ -477,7 +477,11 @@ class Session:
 
         Only for diagnosis, where a human reads the result.
         """
-        self.ch.send(cmd + "\n")
+        # `diagnose` and `probe` are what somebody is asked to run when a unit
+        # will not cooperate, so this must fail the way the rest of the module
+        # does rather than with an AttributeError on a closed channel - and
+        # `send` can write less than it was given, where `sendall` cannot.
+        self._send(cmd)
         time.sleep(settle)
         buf = b""
         old = self.ch.gettimeout()
@@ -671,11 +675,21 @@ def candidate_passwords(explicit=None, password_file=None):
         if pw not in out:
             out.append(pw)
     if password_file and os.path.exists(password_file):
-        with open(password_file) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and line not in out:
-                    out.append(line)
+        try:
+            # Named by the user, so its encoding is not ours to assume - but
+            # the console's locale is a worse guess than UTF-8, and a file
+            # that will not decode has to say so rather than take the run
+            # down inside a list comprehension of candidate passwords.
+            with open(password_file, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except (OSError, UnicodeDecodeError) as e:
+            log.warn("could not read %s (%s), so only the passwords given on "
+                     "the command line are tried" % (password_file, e))
+            lines = []
+        for line in lines:
+            line = line.strip()
+            if line and not line.startswith("#") and line not in out:
+                out.append(line)
     for pw in DEFAULT_PASSWORDS:
         if pw not in out:
             out.append(pw)

@@ -338,7 +338,8 @@ STAGE_SAYS = {
                       "reach us for small files and not for ten megabytes",
         "gotpython": "the Python this tool carries was downloaded",
         "nounpack": "the Python this tool carries would not unpack - this "
-                    "firmware has no gzip and no tar that reads one",
+                    "firmware has no gzip and no tar that reads one, not "
+                    "even inside its own busybox",
         "ourpython": "running the agent under the Python this tool "
                      "carries, because this firmware has none",
         "pythonbroke": "the Python this tool carries unpacked and would "
@@ -487,15 +488,32 @@ def run_script(server, port, agent_path=AGENT_PATH, browser=BROWSER_BINARY,
         % (PY_TGZ, PY_LOCK),
         "    hit /m/gotpython",
         "    T=%s.new; rm -rf $T; mkdir -p $T" % PY_DIR,
-        "    (gzip -dc %s | tar xf - -C $T) 2>/dev/null ||"
-        " tar xzf %s -C $T 2>/dev/null" % (PY_TGZ, PY_TGZ),
+        "    B=$T/python/bin/python3.11",
+        # Four ways to unpack, each one tried only if the ones before it
+        # produced nothing. Guarded on the file rather than chained on exit
+        # status, because a pipeline reports the status of its LAST command:
+        # with no `gzip` in PATH, `gzip -dc | tar xf -` is a tar reading an
+        # empty pipe, which busybox tar exits 0 on - so an `||` chain would
+        # stop there having extracted nothing at all.
+        #
+        # The busybox forms matter because an applet being compiled into
+        # busybox is not the same as there being a symlink for it in PATH.
+        # Measured on the WAE 67 binary: gzip, gunzip and tar are all applets
+        # in that build, and the download chain already learned this lesson
+        # for wget - one missing name made a whole run silent.
+        "    [ -f $B ] || (gzip -dc %s | tar xf - -C $T) 2>/dev/null" % PY_TGZ,
+        "    [ -f $B ] || tar xzf %s -C $T 2>/dev/null" % PY_TGZ,
+        "    [ -f $B ] || (busybox gzip -dc %s | busybox tar xf - -C $T)"
+        " 2>/dev/null" % PY_TGZ,
+        "    [ -f $B ] || busybox tar xzf %s -C $T 2>/dev/null" % PY_TGZ,
+        "    [ -f $B ] || (gunzip -c %s | tar xf - -C $T) 2>/dev/null" % PY_TGZ,
         "    rm -f %s" % PY_TGZ,
         # Moved into place only once it has been seen to run, so a torn
         # unpack is never what the next renderer finds and tries.
-        "    if $LD $T/python/bin/python3.11 -c \"\" 2>%s; then" % PY_ERR,
+        "    if $LD $B -c \"\" 2>%s; then" % PY_ERR,
         "      rm -rf %s; mv $T %s" % (PY_DIR, PY_DIR),
         "    else",
-        "      [ -f $T/python/bin/python3.11 ] && hit /m/pythonbroke?$(why %s)"
+        "      [ -f $B ] && hit /m/pythonbroke?$(why %s)"
         " || hit /m/nounpack?$(why %s)" % (PY_ERR, PY_ERR),
         "      rm -rf $T; rmdir %s; exit 1" % PY_LOCK,
         "    fi",
@@ -559,11 +577,26 @@ def plain_switches(cdp_port=9222):
 
 
 def local_ip(peer):
-    """The address of ours that `peer` would reply to."""
+    """The address of ours that `peer` would reply to.
+
+    Nothing is sent - connecting a UDP socket only asks the routing table
+    which of our addresses would be used - but it can still fail, and the two
+    ways it does are worth telling apart by name rather than by errno: an
+    address or hostname that does not resolve, and a network this machine has
+    no route to at all. Both used to come out of `Control.__init__` as a bare
+    OSError with nothing in it that says what to do.
+    """
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect((peer, 9))
         return s.getsockname()[0]
+    except socket.gaierror as e:
+        raise OSError("%r is not an address this machine can resolve (%s). Give "
+                      "the unit's IP address." % (peer, e))
+    except OSError as e:
+        raise OSError("this machine has no route to %s (%s), so there is no "
+                      "address of ours the unit could call back on. Check it "
+                      "is on the same network as this computer." % (peer, e))
     finally:
         s.close()
 

@@ -272,8 +272,60 @@ class Job:
         if self.opt.yes:
             log.info("%s -> yes" % question)
             return True
-        log.warn("%s -> no (nothing said yes to it)" % question)
+        # On a terminal, ask the person. The window always answers for itself
+        # and `--yes` answers for a script, so this is the one case left: a
+        # run somebody is watching, which used to be refused in silence after
+        # it had already done every slow part - root, the 16 MB backup and the
+        # patch - and then reported itself as having failed.
+        if self.can_be_asked():
+            try:
+                reply = input("%s [y/N] " % question).strip().lower()
+            except (EOFError, OSError):
+                reply = ""
+            if reply in ("y", "yes"):
+                log.info("%s -> yes" % question)
+                return True
+            log.warn("%s -> no" % question)
+            return False
+        log.warn("%s -> no: nothing can say yes to it. Pass --yes, or run it "
+                 "on a terminal where it can ask." % question)
         return False
+
+    @staticmethod
+    def can_be_asked():
+        """Is there a person at a terminal to answer a question?
+
+        Both ends matter: the question has to be printable and the answer
+        readable. A frozen build started by double-clicking has neither, and a
+        run under a scheduler or a pipe has no stdin to read.
+        """
+        import sys
+        try:
+            return bool(sys.stdin and sys.stdin.isatty()
+                        and sys.stdout and sys.stdout.isatty())
+        except (AttributeError, ValueError, OSError):
+            return False
+
+    def warn_if_it_cannot_write(self):
+        """Say before the slow part that this run will stop at the write.
+
+        A run with no `--yes`, no window and no terminal refuses every write -
+        and it used to find that out at the end, having spent ten minutes
+        getting root, reading 16 MB off the chip and working out the patch,
+        before stopping with "not writing" and a failing exit code. On a unit
+        that is hard to get at that is the whole visit wasted, so it is said
+        at the top instead.
+        """
+        if self.opt.yes or self.opt.confirm is not None or self.opt.no_write:
+            return
+        if self.can_be_asked():
+            return
+        log.warn("this run cannot say yes to anything, so it will stop before "
+                 "it writes: nothing can be asked here and --yes was not "
+                 "given.")
+        log.warn("add --yes to write, or --no-write to say that is what you "
+                 "meant. Everything up to the write still happens, which is "
+                 "what a diagnostic run wants.")
 
     def fail(self, msg):
         raise JobError(msg)
@@ -2741,6 +2793,7 @@ class Job:
             self._put_settings_back()
 
     def _unlock(self):
+        self.warn_if_it_cannot_write()
         self.identify()
         reboot = False
         done = False
@@ -2958,6 +3011,7 @@ class Job:
     def restore_stock(self, reference=None, reboot=True):
         """Erase and write the BIOS region back to a reference image."""
         from . import restore
+        self.warn_if_it_cannot_write()
         self.identify()
         ref_path = reference or self.st.get("backup")
         if not ref_path:

@@ -967,6 +967,75 @@ def what_ran_is_counted_per_attempt():
     check("and a fetch since then means it did", j._ran_since(ctl), True)
 
 
+def a_run_that_cannot_write_says_so_first():
+    '''Every write was refused after the slow part, and only then.
+
+    On the command line there was no way to answer a question at all: no
+    `--yes` meant `ask()` returned False, so a run got root, read 16 MB off
+    the chip, worked out the patch and *then* stopped with "not writing" and a
+    failing exit code. On a unit somebody has to walk to, that is the whole
+    visit. Now a terminal is asked, and a run that can be asked nothing says
+    so before it starts.'''
+    print("a run that cannot write says so first")
+    said = []
+    real_warn = job.log.warn
+    job.log.warn = lambda m: said.append(m)
+    real_info = job.log.info
+    job.log.info = lambda m: said.append(m)
+    try:
+        j = job.Job.__new__(job.Job)
+        j.opt = job.Options()
+        j.can_be_asked = staticmethod(lambda: False)
+        check("with nothing able to say yes, a write is refused",
+              j.ask("program 39 bytes?"), False)
+        check("and the refusal names the flag that would have allowed it",
+              any("--yes" in m for m in said), True)
+        said[:] = []
+        j.warn_if_it_cannot_write()
+        check("which is said before the slow part, not after it",
+              any("stop before it writes" in m for m in said), True)
+
+        j.opt = job.Options(yes=True)
+        check("--yes writes", j.ask("program 39 bytes?"), True)
+        said[:] = []
+        j.warn_if_it_cannot_write()
+        check("and is not warned at", said, [])
+
+        j.opt = job.Options(confirm=lambda q: True)
+        check("the window answers for itself", j.ask("program 39 bytes?"), True)
+        said[:] = []
+        j.warn_if_it_cannot_write()
+        check("and is not warned at either", said, [])
+
+        said[:] = []
+        j.opt = job.Options(no_write=True)
+        j.warn_if_it_cannot_write()
+        check("--no-write said it meant to stop, so nothing is said", said, [])
+
+        # A terminal is asked, and the answer is honoured either way.
+        answers = []
+        real_input = __builtins__["input"] if isinstance(__builtins__, dict) \
+            else __builtins__.input
+        import builtins
+        for reply, want in (("y", True), ("yes", True), ("", False),
+                            ("n", False), ("anything else", False)):
+            j.opt = job.Options()
+            j.can_be_asked = staticmethod(lambda: True)
+            builtins.input = lambda _p, r=reply: r
+            answers.append((reply, j.ask("program 39 bytes?")))
+            check("a terminal answering %r" % reply, answers[-1][1], want)
+        builtins.input = real_input
+        j.opt = job.Options()
+        j.can_be_asked = staticmethod(lambda: True)
+        builtins.input = lambda _p: (_ for _ in ()).throw(EOFError())
+        check("and stdin closing under it is a no, not a crash",
+              j.ask("program 39 bytes?"), False)
+        builtins.input = real_input
+    finally:
+        job.log.warn = real_warn
+        job.log.info = real_info
+
+
 def the_uptime_wait_is_not_a_frozen_number():
     '''The hub answers one connection with the model it had when it opened.
 
@@ -1032,6 +1101,7 @@ def main():
     only_a_new_browser_is_proof()
     the_uptime_wait_is_not_a_frozen_number()
     what_ran_is_counted_per_attempt()
+    a_run_that_cannot_write_says_so_first()
     recovers_instead_of_waiting()
     the_reboot_a_locked_unit_needs()
     probes_for_an_agent_quickly()

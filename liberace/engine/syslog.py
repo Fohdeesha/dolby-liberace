@@ -231,7 +231,28 @@ class Capture:
         except OSError as e:
             log.warn("could not listen for the unit's log: %s" % e)
             return self
-        self.target = "%s:%d" % (control.local_ip(self.host), self.listener.port)
+        if self.listener.port != self.port:
+            # Everything that tells somebody to open a port names the default
+            # one, so a run that quietly moved to the next free port would be
+            # a run whose log never arrives through a firewall rule that was
+            # written correctly.
+            log.warn("UDP %d was busy, so the unit's log is coming to UDP %d "
+                     "instead - that is the port to allow in, not %d"
+                     % (self.port, self.listener.port, self.port))
+        try:
+            here = control.local_ip(self.host)
+        except OSError as e:
+            # Nothing this does is allowed to end a run, and asking the
+            # routing table for our own address is no exception: an
+            # unresolvable name or a unit on an unreachable network used to
+            # raise straight out of here, out of the `with` that wraps the
+            # whole unlock.
+            log.warn("could not work out which of this machine's addresses the "
+                     "unit would answer, so its log cannot be pointed here: %s" % e)
+            self.listener.close()
+            self.listener = None
+            return self
+        self.target = "%s:%d" % (here, self.listener.port)
         self.listener.start()
         if not self._arm():
             self._thread = threading.Thread(target=self._keep_trying, daemon=True)
