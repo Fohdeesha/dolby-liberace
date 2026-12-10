@@ -3467,8 +3467,11 @@ class Job:
         # Guarded inside: a unit that is unlocked but still shows Dolby's
         # screen is a disappointment, not a failed run.
         if leave_splash is True:
+            heard = ((lambda: self.hub_lines)
+                     if getattr(self, "_hublog", None) is not None else None)
             self.splashed = bool(splash.leave(ctl, self.host, self.st,
-                                              revive=self._revive_channel))
+                                              revive=self._revive_channel,
+                                              hub_lines=heard))
             self.st.set(splash=self.splashed)
         elif leave_splash is False:
             splash.take_away(ctl, self.host, self.st)

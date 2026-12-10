@@ -1557,9 +1557,10 @@ def the_splash_is_proved_not_claimed():
                ERR_ABORTED
         App status: FAIL_INTERNAL
 
-    Nothing on WAE 67 serves /usr/dolby/data/dcp on 127.0.0.1:8080, and the
-    tool said "shows the splash screen ... on this boot and every one after
-    it" on the strength of two byte counts.
+    The tool said "shows the splash screen ... on this boot and every one
+    after it" on the strength of two byte counts. (That log was first read as
+    WAE 67 serving nothing on 127.0.0.1:8080. It serves the page; see
+    `the_splash_comes_forward_on_both_firmwares` for what really failed.)
     """
     print("")
     print("the splash screen is proved, not claimed")
@@ -1608,6 +1609,212 @@ def the_splash_is_proved_not_claimed():
     point = _i2.getsource(_s.point)
     check("its three settings are confirmed, not assumed",
           "set_and_confirm" in point, True)
+
+
+class AppManager:
+    """One firmware generation's app manager, with the calls it really has.
+
+    Read off the units' own logs. `sendCmd` is `(process, command)` on WAE 72
+    and `(command)` on WAE 67. `setUrl` takes nothing on either: it loads the
+    app again from the setting, and a write to that setting has already
+    loaded it. Qt drops the arguments a method has no room for and refuses a
+    call that brings too few.
+    """
+
+    TAKES = {"67": {"sendCmd": 1, "setUrl": 0, "setOobUrl": 0},
+             "72": {"sendCmd": 2, "setUrl": 0, "setOobUrl": 1}}
+    APP = {"67": "main", "72": "WEBAPP"}
+
+    def __init__(self, wae):
+        self.gen = wae.split("-")[0]
+        self.values = {"Device.WAEVersion": wae,
+                       "Device.App.Status": "SUCCESS",
+                       "Device.SetupCompleted": True,
+                       "Dvms.HubApp.Url": "http://app.console.dolbyvoice.com/index.html",
+                       "Dvms.HubApp.OobUrl": ""}
+        self.raised = []
+        self.refused = []
+        self.loads = 0
+        self.given = {}
+
+    def __call__(self, host, timeout=None):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def close(self):
+        pass
+
+    def value(self, name):
+        return self.values.get(name)
+
+    def _load(self):
+        # Two loads at once is what this firmware cannot take: each one's
+        # failure page aborts the other's, 594 times in four seconds on
+        # K0005169, and the app is left at FAIL_INTERNAL.
+        self.loads += 1
+        if self.gen == "67" and self.loads > 1:
+            self.values["Device.App.Status"] = "FAIL_INTERNAL"
+
+    def set_and_confirm(self, name, value, tries=2):
+        self.values[name] = value
+        if name == "Dvms.HubApp.Url":
+            self._load()
+        return True
+
+    def set_value(self, name, value, must=True):
+        self.set_and_confirm(name, value)
+        return 0
+
+    def call(self, obj, method, args=None):
+        args = list(args or [])
+        takes = self.TAKES[self.gen][method]
+        if len(args) < takes:
+            return None
+        args = args[:takes]
+        self.given[method] = args
+        if method == "setUrl":
+            self._load()
+        if method == "sendCmd":
+            command = args[-1]
+            if command == "URI://raise?app=%s" % self.APP[self.gen]:
+                self.raised.append(self.APP[self.gen])
+            else:
+                self.refused.append(command)
+        return None
+
+
+def the_splash_comes_forward_on_both_firmwares():
+    """K0005169 loaded the page every time and never once showed it.
+
+    Its own log, fourteen times in one run, straight after the page said it
+    had brought itself to the front:
+
+        UI   - Ignoring additional arguments while invoking method "sendCmd"
+               ... 2 arguments given, but method only takes 1
+        UI   - Sending _WALE_ command to wal-e
+        WALE - Format error in _WALE_
+
+    and not one `Raise window`. Then the run pointed the app at the page a
+    second time, 3 ms after the first, and the page that had been loaded and
+    reporting SUCCESS went to FAIL_INTERNAL.
+    """
+    print("")
+    print("the splash screen comes forward on both firmwares")
+    import json as _json
+    import re as _re
+    from liberace.engine import splash as _s
+
+    real = _s.dapi
+
+    class FakeDapi:
+        pass
+
+    def hub(wae):
+        h = AppManager(wae)
+        FakeDapi.Dapi = FakeDapi.Session = h
+        return h
+
+    found = _re.search(r"var RAISES = (\[.*?\]);", _s.PAGE)
+    shapes = _json.loads(found.group(1)) if found else []
+    try:
+        _s.dapi = FakeDapi
+        for wae, app in (("67-3396.14", "main"), ("72-3626.33", "WEBAPP")):
+            h = hub(wae)
+            for args in shapes:
+                h.call("appManager", "sendCmd", args)
+            check("the page raises itself on WAE %s" % wae[:2], h.raised, [app])
+
+            h = hub(wae)
+            check("and this tool can ask on WAE %s" % wae[:2],
+                  _s.bring_forward("192.0.2.9", tries=1), True)
+            check("which that firmware acts on", h.raised, [app])
+
+        shell = type("Shell", (), {"sh": lambda self, *a, **k: ""})()
+        for wae in ("67-3396.14", "72-3626.33"):
+            h = hub(wae)
+            _s.point("192.0.2.9")
+            check("WAE %s is told to load the page once" % wae[:2], h.loads, 1)
+            check("so a page it had loaded stays loaded",
+                  h.values["Device.App.Status"], "SUCCESS")
+            check("and it is pointed at it", h.values["Dvms.HubApp.Url"], _s.URL)
+
+            h = hub(wae)
+            _s.take_away(shell, "192.0.2.9")
+            check("going back to stock loads once as well", h.loads, 1)
+            check("and points it at Dolby's page",
+                  h.values["Dvms.HubApp.Url"], _s.STOCK_URL)
+    finally:
+        _s.dapi = real
+
+    check("the page says what it did, not what it hoped",
+          "brought itself to the front" in _s.PAGE, False)
+
+    said = ["<134>Dec 10 11:48:51 videohub[1333]: WALE (1358) - Format error in _WALE_"]
+    check("a refused command is not a raise", _s.raised(said), False)
+    said.append("<134>Dec 10 12:22:36 videohub[4446]: WALE (4446) - Raise window mainApp")
+    check("the browser saying it raised the window is", _s.raised(said), True)
+    check("and with no log there is nothing to go on", _s.raised(None), None)
+
+    # A load that fails is tried again by the hub 15 seconds later, in its own
+    # words, so one FAIL_INTERNAL is not the end of it.
+    class Clock:
+        now = 0.0
+
+        def time(self):
+            return self.now
+
+        def sleep(self, n):
+            self.now += n
+
+    class Ctl:
+        def __init__(self, servedir):
+            self.servedir = servedir
+
+        def sh(self, cmd, **kw):
+            return "<html>DVH-SPLASH</html>"
+
+        def call(self, what, timeout=None, url="", path="", mode=0):
+            name = url.rsplit("/", 1)[-1]
+            return {"ok": True,
+                    "bytes": os.path.getsize(os.path.join(self.servedir, name))}
+
+    real_time, real_drawing, real_point = _s.time, _s.drawing, _s.point
+    real_forward, real_warn = _s.bring_forward, _s.log.warn
+    try:
+        _s.time = Clock()
+        _s.point = lambda *a, **k: None
+        with tempfile.TemporaryDirectory() as d:
+            for seen, want in ((["FAIL_INTERNAL", "FAIL_INTERNAL", "SUCCESS"], True),
+                               (["FAIL_INTERNAL"] * 40, False)):
+                answers = list(seen)
+                _s.drawing = lambda host, a=answers: a.pop(0) if a else "FAIL_INTERNAL"
+                check("%d bad answers then %s" % (len(seen) - 1, seen[-1]),
+                      _s.leave(Ctl(d), "192.0.2.9"), want)
+
+            # With the unit's log to hand, loading is not taken for showing.
+            _s.drawing = lambda host: "SUCCESS"
+            for acts, quiet in ((True, True), (False, False)):
+                hublog, asked, warned = ["WALE (1) - an earlier line"], [], []
+                answer = ("WALE (1) - Raise window mainApp" if acts
+                          else "WALE (1) - Format error in _WALE_")
+                _s.point = lambda *a, **k: hublog.append("WALE (1) - Loading url")
+                _s.bring_forward = lambda host, **k: (asked.append(host),
+                                                      hublog.append(answer))
+                _s.log.warn = warned.append
+                _s.leave(Ctl(d), "192.0.2.9", hub_lines=lambda: hublog)
+                check("a page nobody raised is raised from here", len(asked), 1)
+                check("and %s is %s" % ("a browser that does it" if acts
+                                        else "one that will not",
+                                        "believed" if acts else "not"),
+                      not warned, quiet)
+    finally:
+        _s.time, _s.drawing, _s.point = real_time, real_drawing, real_point
+        _s.bring_forward, _s.log.warn = real_forward, real_warn
 
 
 
@@ -1792,6 +1999,7 @@ def main():
     no_variable_is_written_over_a_rewritten_chip()
     stock_means_on_everywhere()
     the_splash_is_proved_not_claimed()
+    the_splash_comes_forward_on_both_firmwares()
     a_half_written_chip_is_remembered_and_finished()
     the_backup_and_the_agent_belong_to_this_unit()
     # What the front door does with its arguments. Nothing here starts a run:
@@ -1888,7 +2096,7 @@ def main():
     check("it raises itself over the control channel, not 12347",
           splash.CHANNEL in splash.PAGE and "12345" in splash.CHANNEL, True)
     check("it asks for both names the firmwares use",
-          all(a in splash.PAGE for a in splash.APPS), True)
+          all(r[-1] in splash.PAGE for r in splash.RAISES), True)
     check("it is served by the hub, not opened as a file",
           splash.URL.startswith("http://127.0.0.1:8080/"), True)
     # The whole point of the page doing its own raising: nothing is executed on

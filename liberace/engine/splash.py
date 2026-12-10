@@ -25,7 +25,9 @@ rather than taken on trust:
     that, `URI://raise?app=WEBAPP`, and the page sends it itself: it opens the
     hub's own control channel at `wss://127.0.0.1:12345` and calls
     `appManager.sendCmd`. The browser runs with `--allow-insecure-localhost`,
-    so the self-signed certificate there is not an obstacle.
+    so the self-signed certificate there is not an obstacle. WAE 67 does the
+    same with other names and another call - `Show window mainApp` then
+    `Lower window mainApp` in its log - which `RAISES` below spells out.
 
 The page raising itself is what lets this survive a reboot while leaving
 nothing behind. Every earlier attempt needed something to run at boot, and the
@@ -43,7 +45,9 @@ unit's log. Checked at 1920x1080, 1920x1200, 1600x1200, 1280x1024 and 1280x960.
 and verified, every step is guarded, and the worst case is a unit that is
 unlocked and still shows Dolby's screen.
 """
+import json
 import os
+import re
 import time
 
 from . import blobs, dapi, log
@@ -69,10 +73,21 @@ OOB_URL = "Dvms.HubApp.OobUrl"
 # Where the page sends its raise. 12345 is the control channel; 12347 is the
 # launcher's AppLink server, which answers something else entirely.
 CHANNEL = "wss://127.0.0.1:12345"
-# WAE 72 splits the browser into named views and calls this one WEBAPP; WAE 67
-# has a single one called `main`. Sending both costs nothing - a name this
-# firmware does not have is a command the launcher ignores.
-APPS = ("WEBAPP", "main")
+# What brings the page forward, as each firmware takes it. They differ in more
+# than the view's name: WAE 72's `sendCmd` takes the process and then the
+# command, WAE 67's takes the command alone. Sent the WAE 72 way, WAE 67 drops
+# the second argument and passes `_WALE_` on as the command - `Format error in
+# _WALE_`, fourteen times in one run on K0005169, whose page loaded every time
+# and was never once in front. Both go out, because each firmware discards the
+# other's: WAE 72 refuses a call that brings too few arguments and sends
+# nothing (measured on K0008009), and WAE 67 does the above.
+RAISES = (("_WALE_", "URI://raise?app=WEBAPP"), ("URI://raise?app=main",))
+# What the browser logs when it has done it, on WAE 72 and on WAE 67.
+RAISED = re.compile(r"Raise window (WEBAPP|mainApp)")
+
+# The hub tries a page that failed to load again after this long, in its own
+# words: `Retrying to load app in 15 seconds`.
+HUB_RETRY = 15.0
 
 PAGE = """<!doctype html>
 <html>
@@ -108,7 +123,7 @@ PAGE = """<!doctype html>
 (function () {
   var INIT = 3, INVOKE = 6, RESPONSE = 10;
   var CHANNEL = "CHANNELURL";
-  var APPS = APPLIST;
+  var RAISES = RAISELIST;
   var tries = 0, timer = null;
 
   function say(what) {
@@ -133,12 +148,11 @@ PAGE = """<!doctype html>
         if (ms[i][0] === "sendCmd") { idx = ms[i][1]; break; }
       }
       if (idx === null) { ws.close(); return; }
-      for (var a = 0; a < APPS.length; a++) {
+      for (var a = 0; a < RAISES.length; a++) {
         ws.send(JSON.stringify({type: INVOKE, object: "appManager", method: idx,
-                                args: ["_WALE_", "URI://raise?app=" + APPS[a]],
-                                id: ++id}));
+                                args: RAISES[a], id: ++id}));
       }
-      say("brought itself to the front after " + tries + " tries");
+      say("asked to be brought to the front after " + tries + " tries");
       if (timer) { clearInterval(timer); timer = null; }
       setTimeout(function () { ws.close(); }, 1000);
     };
@@ -174,7 +188,7 @@ PAGE = """<!doctype html>
 </body>
 </html>
 """.replace("IMAGE", IMAGE).replace("CHANNELURL", CHANNEL).replace(
-    "APPLIST", "[" + ", ".join('"%s"' % a for a in APPS) + "]")
+    "RAISELIST", json.dumps([list(r) for r in RAISES]))
 
 
 def page_bytes():
@@ -202,16 +216,13 @@ def served(ctl, url=URL):
 
     The one thing nobody checked. `put` copied the files, `point` set the
     settings, and the run said "this unit shows the splash screen ... on this
-    boot and every one after it" on the strength of two byte counts. On
-    K0005169 - WAE 67 - all of that was true and the hub's own log said
+    boot and every one after it" on the strength of two byte counts. Asking
+    the unit to fetch its own URL settles whether it can in one command.
 
-        WALE - Failed to load URL http://127.0.0.1:8080/splash/index.html
-               ERR_ABORTED
-        App status: FAIL_INTERNAL
-
-    twice: the files were there, the settings took, and nothing on that
-    firmware serves `/usr/dolby/data/dcp` on 127.0.0.1:8080. Asking the unit
-    to fetch its own URL settles it in one command.
+    Both firmware generations serve it. K0005169's `ERR_ABORTED` and
+    `FAIL_INTERNAL` were first read as WAE 67 serving nothing there, and its
+    own log has `URL LoadEnd - Success: 200` for this page on every start of
+    its browser: what failed was `point`, loading it twice at once.
     """
     cmd = (" || ".join("%s %s 2>/dev/null" % (w, url) for w in (
         "busybox wget -T4 -qO-", "/bin/busybox wget -T4 -qO-",
@@ -276,6 +287,18 @@ def ours(value):
     return bool(text) and (text == URL or "/splash/" in text or "/oob" in text)
 
 
+def raised(lines):
+    """Did the unit's browser say it brought the page forward?
+
+    True or False out of the unit's own log, None when there is none to ask.
+    Sending the command proves nothing: the page on K0005169 sent it fourteen
+    times, reported success fourteen times, and was refused every time.
+    """
+    if lines is None:
+        return None
+    return any(RAISED.search(str(line)) for line in lines)
+
+
 def point(host, st=None, url=URL):
     """Tell the unit to draw the page, remembering what it drew before.
 
@@ -312,11 +335,14 @@ def point(host, st=None, url=URL):
             if not chan.set_and_confirm(name, value):
                 log.warn("this unit would not take %s = %r, so the picture is "
                          "not what it will draw" % (name, value))
-        for method, args in (("setUrl", [url]), ("setOobUrl", [url])):
-            try:
-                chan.call("appManager", method, args)
-            except Exception as e:
-                log.debug("appManager.%s: %s" % (method, e))
+        # Nothing more is asked for, and `appManager.setUrl` least of all. It
+        # takes no URL on either firmware (`1 arguments given, but method only
+        # takes 0`): it loads the app again from the setting, and the write
+        # above has already loaded it, even when the value did not change.
+        # WAE 67 cannot take two loads at once. Each one's failure page aborts
+        # the other's - 594 times in four seconds on K0005169 - and a page
+        # that was loaded and reporting SUCCESS was left at FAIL_INTERNAL by
+        # the run that put it there.
     finally:
         chan.close()
 
@@ -334,9 +360,8 @@ def bring_forward(host, tries=6, gap=5.0):
         try:
             chan = dapi.Session(host, timeout=20.0)
             try:
-                for app in APPS:
-                    chan.call("appManager", "sendCmd",
-                              ["_WALE_", "URI://raise?app=%s" % app])
+                for args in RAISES:
+                    chan.call("appManager", "sendCmd", list(args))
                 return True
             finally:
                 chan.close()
@@ -379,12 +404,6 @@ def take_away(ctl, host, st=None):
             except Exception as e:
                 left[name] = value
                 log.debug("%s stayed as this tool set it: %s" % (name, e))
-        for method, args in (("setUrl", [was.get(APP_URL) or STOCK_URL]),
-                             ("setOobUrl", [was.get(OOB_URL) or ""])):
-            try:
-                chan.call("appManager", method, args)
-            except Exception as e:
-                log.debug("appManager.%s: %s" % (method, e))
     finally:
         chan.close()
     if st is not None:
@@ -402,7 +421,7 @@ def take_away(ctl, host, st=None):
     return True
 
 
-def leave(ctl, host, st=None, revive=None):
+def leave(ctl, host, st=None, revive=None, hub_lines=None):
     """Leave the unit showing the picture. Never raises, never fails a run.
 
     `revive` is the run's way of getting the unit's control channel back when
@@ -413,7 +432,9 @@ def leave(ctl, host, st=None, revive=None):
 
     Nothing here is claimed any more without evidence. The unit is asked to
     fetch its own page before the app is pointed at it, and asked what its app
-    is doing afterwards.
+    is doing afterwards. `hub_lines` is the unit's own log when the run is
+    collecting it, and then the browser is asked for its word as well: a page
+    that has loaded is not a page anybody can see.
     """
     why = None
     try:
@@ -435,8 +456,7 @@ def leave(ctl, host, st=None, revive=None):
     ok, said = served(ctl)
     if ok is False:
         log.warn("this unit's own web server does not serve %s (%s), so the "
-                 "page cannot load from there - on WAE 67 nothing serves "
-                 "/usr/dolby/data/dcp at all" % (URL, said))
+                 "page cannot load from there" % (URL, said))
         log.info("pointing its app straight at the file instead; the picture "
                  "shows, but it cannot bring itself to the front the way the "
                  "served page does")
@@ -444,6 +464,7 @@ def leave(ctl, host, st=None, revive=None):
     elif ok is None:
         log.debug("could not ask the unit to fetch its own page (%s)" % said)
 
+    before = len(hub_lines()) if hub_lines is not None else 0
     try:
         point(host, st, url=url)
     except Exception as e:
@@ -452,22 +473,42 @@ def leave(ctl, host, st=None, revive=None):
         return False
 
     # And what the unit makes of it. SUCCESS once the page has loaded;
-    # FAIL_INTERNAL is the launcher giving up on a URL that will not.
+    # FAIL_INTERNAL is a load that failed, which the hub tries again by
+    # itself, so it is only the answer once those tries have had their turn.
     status = None
-    for _ in range(6):
+    waited = 2 * HUB_RETRY + 5
+    end = time.time() + waited
+    while time.time() < end:
         time.sleep(2.5)
         status = drawing(host)
-        if status in ("SUCCESS", "FAIL_INTERNAL"):
+        if status == "SUCCESS":
             break
     if status == "SUCCESS":
+        said = hub_lines()[before:] if hub_lines is not None else None
+        seen = raised(said) if said else None
+        if seen is False:
+            # The page asks for itself the moment it loads. Asked from here
+            # as well before anything is said about what is on the screen.
+            bring_forward(host, tries=2)
+            time.sleep(3.0)
+            seen = raised(hub_lines()[before:])
+        if seen is False:
+            log.warn("this unit loaded the splash page (its app reports "
+                     "SUCCESS on %s) and its browser never said it brought it "
+                     "forward, so the page is most likely still behind "
+                     "Dolby's own screen" % url)
+            return True
         log.ok("this unit shows the splash screen instead of Dolby's setup "
                "page, on this boot and every one after it (its app reports "
-               "SUCCESS on %s)" % url)
+               "SUCCESS on %s%s)"
+               % (url, ", and its browser logged bringing it forward"
+                  if seen else ""))
         return True
     if status == "FAIL_INTERNAL":
         log.warn("the picture and the settings are on this unit and its app "
-                 "will not load the page: it reports FAIL_INTERNAL for %s. "
-                 "The screen stays as it was." % url)
+                 "will not load the page: it still reports FAIL_INTERNAL for "
+                 "%s after %d seconds of its own retries. "
+                 "The screen stays as it was." % (url, waited))
         return False
     log.ok("the splash screen's picture, page and settings are on this unit "
            "(%s)" % url)
