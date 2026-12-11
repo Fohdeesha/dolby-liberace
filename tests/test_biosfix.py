@@ -86,6 +86,32 @@ def stock_image(name):
           all(any(s <= o < e for _, s, e in biosfix.find_nvram_stores(bytearray(data)))
               for o, _, _ in patch), True)
 
+    check("Full Screen Logo, every AMITSESetup record",
+          counts.get("FullScreenLogo"), counts["AMITSESetup"])
+    check("a setup prompt entry is added", counts.get("Timeout.added"), 1)
+    check("and the signature goes on last",
+          bytes(new for _, _, new in patch[-4:]), b"NVAR")
+    store = biosfix.live_store(img, biosfix.find_nvram_stores(img))
+    head, live, default, _, _ = biosfix.find_timeout(img, store)
+    check("stock prompt comes from the defaults", default, 1)
+    check("patched prompt is live", (head is not None, live),
+          (True, biosfix.SETUP_PROMPT_SECONDS))
+
+    # Through the firmware's own write window only bits in place are cleared:
+    # the firmware writes `Ep` of its own there and rebuilds the store from
+    # its boot copy around a new entry (K0008004, 2026-12-11).
+    first, inplace, c2, _ = biosfix.compute_nvram_patch(data, append=False)
+    check("a write through the window adds no entry", c2.get("Timeout.added"), 0)
+    sig = patch[-4][0]
+    check("and is the same edits less the entry",
+          (set(inplace) <= set(patch), sorted(set(patch) - set(inplace))),
+          (True, sorted(p for p in patch if sig <= p[0] < sig + 0x15)))
+    check("the logo still goes with it", c2["extra_bytes"], c2["FullScreenLogo"])
+    _, rest, c3, _ = biosfix.compute_nvram_patch(bytes(first))
+    check("and the entry is all that is left after it",
+          (c3.get("Timeout.added"), len(rest), c3["extra_bytes"]),
+          (1, len(patch) - len(inplace), len(rest)))
+
 
 DXE = (0xA50000, 0xDD0000)
 
@@ -105,12 +131,16 @@ def full_mode(dump, reference, nvram_may_differ=0):
     Platform Key, so it is two bytes per store short of what is built now. The
     DXE volume still has to match exactly.
 
+    Both references also predate the setup prompt and Full Screen Logo, so
+    those bytes are allowed on top.
+
     Needs UEFIExtract and UEFIReplace, so it skips where they are not bundled.
     """
     print("\nfull mode: %s -> %s" % (dump, reference))
     a, b = load(dump), load(reference)
     if a is None or b is None:
         return
+    nvram_may_differ += patch_counts(a)[2]["extra_bytes"]
     try:
         built, _, _, _, rng = biosfix.compute_full_patch(a)
     except biosfix.FixError as e:
@@ -165,12 +195,51 @@ def verdicts():
         for k, v in sorted(fields.items()):
             check("  %s %s" % (name, k), f[k], v)
         if want == "fixed":
-            check("  %s nothing left to change" % name,
-                  f["bytes_the_fix_would_change"], 0)
+            check("  %s only the setup prompt and logo left" % name,
+                  f["bytes_the_fix_would_change"], f["setup_bytes_left"])
+            check("  %s setup prompt" % name, f["setup_prompt"], 1)
+            done = restore.stock_facts(bytes(biosfix.compute_nvram_patch(data)[0]))
+            check("  %s once patched, nothing left" % name,
+                  (done["fixed"], done["bytes_the_fix_would_change"],
+                   done["full_screen_logo_on"], done["setup_prompt"]),
+                  (True, 0, 0, biosfix.SETUP_PROMPT_SECONDS))
         else:
             check("  %s has something to change" % name,
                   f["bytes_the_fix_would_change"] > 0, True,
                   show=f["bytes_the_fix_would_change"])
+
+
+def setup_prompt(name):
+    """The new Timeout entry: picked back up when cut short, never forced."""
+    print("\nsetup prompt on %s" % name)
+    data = load(name)
+    if data is None:
+        return
+    img, patch, counts = patch_counts(data)
+    sig = [o for o, _, _ in patch[-4:]]
+
+    cut = bytearray(img)
+    for o in sig:
+        cut[o] = data[o]
+    _, again, c = patch_counts(bytes(cut))
+    check("a write cut before the signature",
+          [(o, n) for o, _, n in again], [(o, img[o]) for o in sig])
+    check("is finished, not added twice", c["Timeout.added"], 1)
+
+    dirty = bytearray(data)
+    dirty[sig[0] + 0x40] = 0x00
+    d_img, d_patch, d_counts = patch_counts(bytes(dirty))
+    check("free space that is not empty is left alone",
+          d_counts["Timeout.added"], 0)
+    check("and nothing is written into it",
+          [o for o, _, _ in d_patch if sig[0] <= o < sig[0] + 0x100], [])
+
+    mine = bytearray(img)
+    mine[sig[0] + 19] = 10
+    _, kept, k = patch_counts(bytes(mine))
+    check("a prompt the owner set is kept", (kept, k["Timeout.added"]), ([], 0))
+    store = biosfix.live_store(mine, biosfix.find_nvram_stores(mine))
+    check("and read back as theirs", biosfix.find_timeout(mine, store)[1], 10)
 
 
 def refuses_rubbish():
@@ -204,6 +273,9 @@ def main():
 
     full_mode("dolby_jon.bin", "jon_fullfix.bin")
     full_mode("dolby_1.bin", "fix/REFERENCE-ONLY_dolby_1_fullfix.bin", nvram_may_differ=4)
+
+    setup_prompt("dolby_1.bin")
+    setup_prompt("dolby_jon.bin")
 
     verdicts()
 

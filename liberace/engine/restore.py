@@ -69,8 +69,8 @@ def report_diff(live, reference):
 
 # The byte in an NVRAM store's header that says whether the firmware is using
 # it. 0xf0 live, 0xe0 retired.
-STORE_LIVE = 0xF0
-STORE_FLAG = 0x8F
+STORE_LIVE = biosfix.STORE_LIVE
+STORE_FLAG = biosfix.STORE_FLAG
 
 BIOS_LOCK = 0x8E2
 SETUP_LEN = 0x104F
@@ -91,6 +91,7 @@ def read_settings(image):
            "securebootsetup_records": 0, "attempt_secure_boot_on": 0,
            "factory_key_provision_on": 0,
            "amitse_records": 0, "password_set": 0, "stock_admin_hash": 0,
+           "full_screen_logo_on": 0,
            "pk_entries": 0, "pk_valid": 0,
            # records named right and laid out differently: another firmware
            # build, whose offsets this tool does not know
@@ -133,6 +134,8 @@ def read_settings(image):
                         out["password_set"] += 1
                         if biosfix.STOCK_ADMIN_HASH in body:
                             out["stock_admin_hash"] += 1
+                    if img[eds + biosfix.FULL_SCREEN_LOGO]:
+                        out["full_screen_logo_on"] += 1
                 elif enm and dlen != biosfix.RECORD_LENGTHS.get(enm):
                     # Only entries that name themselves: every chain's later
                     # links carry no name of their own and inherit the head's.
@@ -150,6 +153,12 @@ def read_settings(image):
     out["store_flags"] = [(vo, img[vo + 0x8F]) for vo, _, _ in stores]
     live = [vo for vo, flag in out["store_flags"] if flag == STORE_LIVE]
     out["live_store"] = live[0] if len(live) == 1 else None
+    store = biosfix.live_store(img, stores)
+    out["setup_prompt"] = out["setup_prompt_set"] = None
+    if store is not None:
+        head, seconds, default, _, _ = biosfix.find_timeout(img, store)
+        out["setup_prompt_set"] = head is not None
+        out["setup_prompt"] = seconds if head is not None else default
     return out
 
 
@@ -161,8 +170,9 @@ def stock_facts(image):
     Anything else is part way, which is reported as such rather than guessed at.
     """
     facts = read_settings(image)
-    _, patch, _, _ = biosfix.compute_nvram_patch(image)
+    _, patch, counts, _ = biosfix.compute_nvram_patch(image)
     facts["bytes_the_fix_would_change"] = len(patch)
+    facts["setup_bytes_left"] = counts.get("extra_bytes", 0)
     # An empty patch means "nothing left to change" only where the fix found
     # the records it edits. On a firmware that lays them out differently it
     # finds none of them, the patch comes back empty, and a unit nothing was
@@ -173,7 +183,8 @@ def stock_facts(image):
     facts["records_found"] = bool(facts["setup_records"]
                                   and facts["securebootsetup_records"]
                                   and facts["amitse_records"])
-    facts["fixed"] = len(patch) == 0 and facts["records_found"]
+    facts["fixed"] = (len(patch) == facts["setup_bytes_left"]
+                      and facts["records_found"])
     # "On in at least one record, in either store" called a half-unlocked unit
     # stock: measured on K0008009 by a second audit pass, which read "BIOS Lock
     # on in 2" of 5 Setup records and printed "this unit is stock" twenty-two
@@ -198,7 +209,7 @@ def stock_facts(image):
     return facts
 
 
-def print_stock_facts(f, bios_cntl=None):
+def print_stock_facts(f, bios_cntl=None, later=False):
     flags = f.get("store_flags") or []
     util.info("NVRAM stores                 %d%s"
               % (f["stores"],
@@ -218,6 +229,12 @@ def print_stock_facts(f, bios_cntl=None):
               % (f["amitse_records"], f["password_set"], f["stock_admin_hash"]))
     util.info("Platform Key entries         %d, still valid %d"
               % (f["pk_entries"], f["pk_valid"]))
+    util.info("Full Screen Logo             on in %d of %d AMITSESetup records"
+              % (f.get("full_screen_logo_on", 0), f["amitse_records"]))
+    if f.get("setup_prompt") is not None:
+        util.info("Setup Prompt Timeout         %d s%s"
+                  % (f["setup_prompt"],
+                     "" if f.get("setup_prompt_set") else ", the firmware default"))
     util.info("bytes the fix would change   %d" % f["bytes_the_fix_would_change"])
     if not f.get("records_found", True):
         for name, count in (("Setup", f["setup_records"]),
@@ -250,6 +267,13 @@ def print_stock_facts(f, bios_cntl=None):
                       "clears" % bios_cntl)
     if f["stock"]:
         util.ok("this unit is stock: Secure Boot on, stock password, BIOS Lock on")
+    elif f["fixed"] and f.get("setup_bytes_left"):
+        util.ok("this unit is fixed: no password, Secure Boot off, BIOS Lock off")
+        util.info("the %d s setup prompt and Full Screen Logo off are not all on "
+                  "it yet; %s"
+                  % (biosfix.SETUP_PROMPT_SECONDS,
+                     "this run adds them after the restart" if later
+                     else "running unlock again adds them"))
     elif f["fixed"]:
         util.ok("this unit is fixed: no password, Secure Boot off, BIOS Lock off, and "
                 "nothing left for the fix to change")

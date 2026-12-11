@@ -299,14 +299,56 @@ def raised(lines):
     return any(RAISED.search(str(line)) for line in lines)
 
 
+def _done(value):
+    return value in (True, "true", "True", 1, "1")
+
+
+def setup_pending(host):
+    """True when the unit says its out-of-box setup was never finished."""
+    try:
+        with dapi.Dapi(host, timeout=15.0) as d:
+            value = d.value(SETUP_DONE)
+    except Exception as e:
+        log.debug("could not read %s: %s" % (SETUP_DONE, e))
+        return False
+    return value is not None and not _done(value)
+
+
+def finish_setup(host, st=None):
+    """Mark the out-of-box setup done, ahead of a restart the run makes anyway.
+
+    A unit that booted with its setup unfinished restarts itself about three
+    seconds after this is set ("Rebooting the device in 3 seconds by internal
+    request", measured on K0008004), and app settings written in those seconds
+    are gone when it comes back. So it is set only where the run is about to
+    restart the unit itself.
+    """
+    if st is not None:
+        was = dict(st.get("splash_was") or {})
+        was.setdefault(SETUP_DONE, False)
+        st.set(splash_was=was)
+    chan = dapi.Session(host, timeout=25.0)
+    try:
+        return chan.set_and_confirm(SETUP_DONE, True)
+    except Exception as e:
+        log.debug("could not set %s: %s" % (SETUP_DONE, e))
+        return False
+    finally:
+        chan.close()
+
+
 def point(host, st=None, url=URL):
     """Tell the unit to draw the page, remembering what it drew before.
 
     What it had is kept so a restore can put it back: a unit returned to
     stock and still showing this tool's picture is the same mistake as one
     that says "unlocked" and is not.
+
+    True when the unit's setup had to be marked done here, which makes it
+    restart itself a few seconds later.
     """
     chan = dapi.Session(host, timeout=25.0)
+    flipped = False
     try:
         if st is not None:
             was = dict(st.get("splash_was") or {})
@@ -319,7 +361,7 @@ def point(host, st=None, url=URL):
                     continue
                 if name != SETUP_DONE and ours(now):
                     continue
-                if name == SETUP_DONE and now in (True, "true", "True", 1, "1"):
+                if name == SETUP_DONE and _done(now):
                     # Only if the unit really had it on. Recording this run's
                     # own `SetupCompleted = True` as the unit's left a
                     # never-set-up unit "set up" after a restore, pointed at
@@ -331,10 +373,18 @@ def point(host, st=None, url=URL):
                     continue
                 was[name] = now
             st.set(splash_was=was)
-        for name, value in ((SETUP_DONE, True), (APP_URL, url), (OOB_URL, url)):
+        try:
+            pending = not _done(chan.value(SETUP_DONE))
+        except Exception:
+            pending = False
+        # The URLs first: marking setup done restarts a unit that booted
+        # without it, and URLs written after that are lost (K0008004).
+        for name, value in ((APP_URL, url), (OOB_URL, url), (SETUP_DONE, True)):
             if not chan.set_and_confirm(name, value):
                 log.warn("this unit would not take %s = %r, so the picture is "
                          "not what it will draw" % (name, value))
+            elif name == SETUP_DONE:
+                flipped = pending
         # Nothing more is asked for, and `appManager.setUrl` least of all. It
         # takes no URL on either firmware (`1 arguments given, but method only
         # takes 0`): it loads the app again from the setting, and the write
@@ -345,6 +395,7 @@ def point(host, st=None, url=URL):
         # the run that put it there.
     finally:
         chan.close()
+    return flipped
 
 
 def bring_forward(host, tries=6, gap=5.0):
@@ -466,11 +517,18 @@ def leave(ctl, host, st=None, revive=None, hub_lines=None):
 
     before = len(hub_lines()) if hub_lines is not None else 0
     try:
-        point(host, st, url=url)
+        flipped = point(host, st, url=url)
     except Exception as e:
         log.warn("no splash screen on this unit: %s: %s"
                  % (e.__class__.__name__, e))
         return False
+    if flipped:
+        log.ok("the splash screen's picture, page and settings are on this "
+               "unit (%s)" % url)
+        log.warn("its out-of-box setup was only marked done just now, and the "
+                 "hub restarts itself a few seconds after that; the splash "
+                 "screen comes up when it is back")
+        return True
 
     # And what the unit makes of it. SUCCESS once the page has loaded;
     # FAIL_INTERNAL is a load that failed, which the hub tries again by

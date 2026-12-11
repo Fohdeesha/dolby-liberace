@@ -885,16 +885,29 @@ def the_reboot_a_locked_unit_needs():
         def alive(self):
             return True
 
-    was = (job.wait_for_reboot, job.stage.bios_cntl)
+    was = (job.wait_for_reboot, job.stage.bios_cntl,
+           job.splash.setup_pending, job.splash.finish_setup)
+    pending = [False]
     try:
         job.wait_for_reboot = lambda *a, **k: True
         job.stage.bios_cntl = lambda ctl: {"ble": 0, "bios_cntl": 0x88}
+        job.splash.setup_pending = lambda host: pending[0]
 
         # a unit that was never locked needs none of this
         j = fresh()
         j.unlock_hardware(RebootCtl(), {"ble": 0})
         check("a unit with the lock already off is not rebooted for it",
               j.did, [])
+
+        # unless this run just wrote its NVRAM: the boot order is variable
+        # writes, which would put the firmware's boot-time copy back
+        j = fresh(back={"uid": 0, "pid": 9})
+        j.nvram_written = True
+        j.check_nvram_survived = lambda ctl: j.did.append("survived")
+        j.unlock_hardware(RebootCtl(), {"ble": 0})
+        check("an unlocked unit whose NVRAM was just written is rebooted",
+              j.did, ["arm", "reboot", "recover", "survived"])
+        check("and the chip and the firmware agree again", j.nvram_written, False)
 
         # the ordinary case: the recovery brings it back
         j = fresh(back={"uid": 0, "pid": 9})
@@ -915,8 +928,30 @@ def the_reboot_a_locked_unit_needs():
               j.did, ["arm", "reboot", "recover", "cli"])
         check("rather than stopping with the fix applied and the lock on",
               True, True)
+
+        # A unit whose out-of-box setup was never finished restarts itself
+        # three seconds after it is marked done, and the URL and the USB boot
+        # written before that are lost - so it is marked done here, on a
+        # restart the run makes and waits for (K0008004, 2026-12-11).
+        pending[0] = True
+        j = fresh(back={"uid": 0, "pid": 9})
+        job.splash.finish_setup = lambda host, st=None: j.did.append("setup") or True
+        j.unlock_hardware(RebootCtl(), {"ble": 0})
+        check("an unfinished setup is a reason to restart on its own",
+              j.did, ["arm", "setup", "reboot", "recover"])
+        j = fresh(back={"uid": 0, "pid": 9})
+        job.splash.finish_setup = lambda host, st=None: j.did.append("setup") or True
+        j.unlock_hardware(RebootCtl(), {"ble": 1})
+        check("and shares the restart a locked unit needs anyway",
+              j.did, ["arm", "setup", "reboot", "recover"])
+        j = fresh(back={"uid": 0, "pid": 9})
+        j.st.set(unsafe_to_restart="the DXE volume is half written")
+        job.splash.finish_setup = lambda host, st=None: j.did.append("setup") or True
+        j.unlock_hardware(RebootCtl(), {"ble": 0})
+        check("but never on a unit that must not restart", "setup" in j.did, False)
     finally:
-        (job.wait_for_reboot, job.stage.bios_cntl) = was
+        (job.wait_for_reboot, job.stage.bios_cntl,
+         job.splash.setup_pending, job.splash.finish_setup) = was
 
 
 def only_a_new_browser_is_proof():
@@ -1502,6 +1537,73 @@ def no_variable_is_written_over_a_rewritten_chip():
         _bo.keep_this_os = keep
 
 
+def the_setup_prompt_waits_for_flashrom():
+    """The new NVRAM entry never goes through the firmware's own write window.
+
+    K0008004, 2026-12-11: the spi writer programmed all 72 bytes of a stock
+    unit's patch, the entry included, and read each one back. Ten seconds
+    later the firmware had written `Ep` of its own, found the entry where its
+    free space should start, and rebuilt the store from its boot copy: the
+    whole fix was gone and the store holding it retired.
+    """
+    print("")
+    print("the setup prompt waits for flashrom")
+    import inspect as _i
+    check("a locked unit cannot take a new entry",
+          job.can_append({"ble": 1, "smm_bwp": 1}), False)
+    check("nor one with SMM_BWP alone", job.can_append({"ble": 0, "smm_bwp": 1}), False)
+    check("an unlocked one can", job.can_append({"ble": 0, "smm_bwp": 0}), True)
+    check("but not through AFU", job.can_append({"ble": 0, "smm_bwp": 0}, "afu"), False)
+
+    un = _i.getsource(job.Job._unlock)
+    check("the first write appends only where it can",
+          "can_append(facts" in un and "self.phase_patch(data, append)" in un, True)
+    check("the entry goes on after the restart",
+          un.index('self.unlock_hardware(ctl, facts, " and ".join(wants))')
+          < un.index("self.phase_setup_prompt(ctl, facts)"), True)
+    check("and is restarted over before the boot order writes a variable",
+          un.index("self.phase_setup_prompt(ctl, facts)")
+          < un.rindex("self.unlock_hardware(")
+          < un.index("bootorder.make_removable_first"), True)
+    rs = _i.getsource(job.Job._restore_stock)
+    check("the restore's lock-clearing write never appends",
+          "self.phase_patch(data, append=False)" in rs, True)
+    chk = _i.getsource(job.Job.check_nvram_survived)
+    check("the entry is looked for only once it was written",
+          "wrote_prompt" in chk, True)
+
+    class Opt:
+        writer = "auto"
+        keep_bios_lock = False
+        keep_pk = False
+
+    class St(FakeState):
+        def file(self, name):
+            return name
+
+    j = job.Job.__new__(job.Job)
+    j.host = "192.0.2.9"
+    j.opt = Opt()
+    j.st = St()
+    j.step = lambda *a, **k: None
+    did = []
+    j.pin_this_boot = lambda ctl: did.append("pin")
+    j.phase_patch = lambda data, append=False: (did.append(("patch", append))
+                                                or (b"", [(1, 0xFF, 0)]))
+    j.phase_write = lambda ctl, img, patch, facts: did.append("write") or True
+    read = job.stage.read_flash
+    try:
+        job.stage.read_flash = lambda ctl, path, label=None: (did.append("read")
+                                                              or (b"x", "0"))
+        check("a unit still locked is left for the next run",
+              (j.phase_setup_prompt(None, {"ble": 1, "smm_bwp": 1}), did), (True, []))
+        check("an unlocked one is pinned, read, patched with the entry, written",
+              (j.phase_setup_prompt(None, {"ble": 0, "smm_bwp": 0}), did),
+              (True, ["pin", "read", ("patch", True), "write"]))
+    finally:
+        job.stage.read_flash = read
+
+
 def stock_means_on_everywhere():
     """"On in at least one record, in either store" called a half-unlocked
     unit stock, and `--expect stock` passed on it."""
@@ -1609,6 +1711,44 @@ def the_splash_is_proved_not_claimed():
     point = _i2.getsource(_s.point)
     check("its three settings are confirmed, not assumed",
           "set_and_confirm" in point, True)
+
+    # Marking setup done restarts a unit that booted without it, and URLs
+    # written after that were gone when it came back (K0008004, 2026-12-11).
+    class Chan:
+        def __init__(self, done):
+            self.values = {"Device.SetupCompleted": done,
+                           "Dvms.HubApp.Url": _s.STOCK_URL,
+                           "Dvms.HubApp.OobUrl": ""}
+            self.order = []
+
+        def value(self, name):
+            return self.values.get(name)
+
+        def set_and_confirm(self, name, value, tries=2):
+            self.order.append(name)
+            self.values[name] = value
+            return True
+
+        def close(self):
+            pass
+
+    session = _s.dapi.Session
+    try:
+        chan = Chan(False)
+        _s.dapi.Session = lambda *a, **k: chan
+        flipped = _s.point("192.0.2.9", None)
+        check("the URLs go on before setup is marked done", chan.order,
+              ["Dvms.HubApp.Url", "Dvms.HubApp.OobUrl", "Device.SetupCompleted"])
+        check("and the restart that follows is reported", flipped, True)
+        chan = Chan(True)
+        check("a unit already set up does not restart",
+              _s.point("192.0.2.9", None), False)
+    finally:
+        _s.dapi.Session = session
+    leave = _i2.getsource(_s.leave)
+    check("nothing is claimed about a unit that is about to restart",
+          leave.index("if flipped:") < leave.index("on this boot and every one after"),
+          True)
 
 
 class AppManager:
@@ -1997,6 +2137,7 @@ def main():
     a_write_that_did_not_take_still_tidies_up()
     a_restart_is_checked_not_announced()
     no_variable_is_written_over_a_rewritten_chip()
+    the_setup_prompt_waits_for_flashrom()
     stock_means_on_everywhere()
     the_splash_is_proved_not_claimed()
     the_splash_comes_forward_on_both_firmwares()

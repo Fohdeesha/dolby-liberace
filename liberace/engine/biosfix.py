@@ -50,6 +50,14 @@ RECORD_LENGTHS = {"Setup": 0x104F, "AMITSESetup": 0x8D, "SecureBootSetup": 7}
 # eMMC lives in the TPM's own NV (index 0x1d01b72) and a clear would destroy it.
 TPM_VARS = ("TPMPERBIOSFLAGS", "AMITCGPPIVAR", "TpmServFlags", "TcgInternalSyncFlag")
 
+GLOBAL_GUID = uuid.UUID("8BE4DF61-93CA-11D2-AA0D-00E098032B8C").bytes_le
+STORE_FLAG = 0x8F
+STORE_LIVE = 0xF0
+
+FULL_SCREEN_LOGO = 0x8C
+SETUP_PROMPT_SECONDS = 5
+FREE_RESERVE = 0x100
+
 
 def diff_span(a, b, block=0x1000):
     """(first, last) offsets where two equal-length buffers differ.
@@ -147,19 +155,80 @@ def find_nvram_stores(img):
     return stores
 
 
-def patch_nvram(img, keep_bios_lock, keep_pk):
+def live_store(img, stores):
+    live = [st for st in stores if img[st[0] + STORE_FLAG] == STORE_LIVE]
+    return live[0] if len(live) == 1 else None
+
+
+def guid_table(img, lo, hi):
+    table = []
+    k = hi - 16
+    while k >= lo and img[k:k + 16] != b"\xff" * 16:
+        table.append(bytes(img[k:k + 16]))
+        k -= 16
+    return table, k + 16
+
+
+def _is_global(img, o, attr, table):
+    if attr & 0x04:
+        return bytes(img[o + 10:o + 26]) == GLOBAL_GUID
+    gi = img[o + 10]
+    return gi < len(table) and table[gi] == GLOBAL_GUID
+
+
+def _timeout_value(img, o, hi):
+    last = chain(img, o, hi)[-1]
+    _, _, _, _, ds, de = entry_layout(img, last)
+    return u16(img, ds) if de - ds == 2 else None
+
+
+def find_timeout(img, store):
+    """(live head or None, live seconds, default seconds, end of entries, GUID table)."""
+    vo, s, e = store
+    table, _ = guid_table(img, s, e)
+    head = live = default = None
+    end = s
+    for o in walk(img, s, e):
+        size, nxt, attr, name, ds, de = entry_layout(img, o)
+        end = o + size
+        if name == "StdDefaults" and not attr & 0x10:
+            dtable, _ = guid_table(img, ds, de)
+            for d in walk(img, ds, de):
+                _, _, da, dn, _, _ = entry_layout(img, d)
+                if dn == "Timeout" and _is_global(img, d, da, dtable):
+                    default = _timeout_value(img, d, de)
+            continue
+        if (name == "Timeout" and attr & 0x80 and not attr & 0x08
+                and _is_global(img, o, attr, table)):
+            head = o
+            live = _timeout_value(img, o, e)
+    return head, live, default, end, table
+
+
+def timeout_entry(guid_index, seconds):
+    name = b"Timeout\0"
+    return (b"NVAR" + struct.pack("<H", 10 + 1 + len(name) + 2) + b"\xff\xff\xff"
+            + bytes([0x83, guid_index]) + name + struct.pack("<H", seconds))
+
+
+def patch_nvram(img, keep_bios_lock, keep_pk, append=True):
     counts = {"AMITSESetup": 0, "SecureBootSetup": 0, "Setup.BiosLock": 0,
               "stock_hash_cleared": 0, "PK.invalidated": 0, "FactoryKeyProvision": 0,
-              "PK.entries": 0, "PK.valid": 0,
+              "PK.entries": 0, "PK.valid": 0, "FullScreenLogo": 0,
+              "Timeout.added": 0,
               # records this build lays out differently, which the fix cannot
               # reach into and does not pretend to have
               "other_length": 0}
     log = []
     touched = set()
+    extra = set()
+    last = []
 
-    def put(off, val):
+    def put(off, val, is_extra=False):
         if img[off] != val:
             touched.add(off)
+            if is_extra:
+                extra.add(off)
             img[off] = val
 
     def handle(start, end, depth):
@@ -200,6 +269,11 @@ def patch_nvram(img, keep_bios_lock, keep_pk):
                         for i in range(ds, ds + 0x8C):
                             put(i, 0)
                         log.append(f"cleared passwords in AMITSESetup entry {e:#x}")
+                    if img[ds + FULL_SCREEN_LOGO]:
+                        log.append(f"AMITSESetup entry {e:#x}: Full Screen Logo "
+                                   f"{img[ds + FULL_SCREEN_LOGO]} -> 0")
+                        put(ds + FULL_SCREEN_LOGO, 0, is_extra=True)
+                        counts["FullScreenLogo"] += 1
                     counts["AMITSESetup"] += 1
                 elif name == "SecureBootSetup" and dlen == 7:
                     log.append(f"SecureBootSetup entry {e:#x}: Attempt Secure Boot {img[ds]} -> 0")
@@ -239,7 +313,48 @@ def patch_nvram(img, keep_bios_lock, keep_pk):
     util.info(f"NVRAM stores: {len(stores)} " + " ".join(f"{vo:#x}" for vo, _, _ in stores))
     for vo, s, e in stores:
         handle(s, e, 0)
-    return stores, counts, log, touched
+    if append:
+        add_timeout(img, stores, counts, log, put, last)
+    return stores, counts, log, touched, extra, last
+
+
+def add_timeout(img, stores, counts, log, put, last):
+    # Stock units have no live Timeout: the firmware serves the 1 s from
+    # StdDefaults. A live entry is appended into the store's free space, which
+    # is all 0xFF, so it is still bit-clearing only.
+    store = live_store(img, stores)
+    if store is None:
+        log.append("setup prompt left alone: no single live NVRAM store to add it to")
+        return
+    vo, s, e = store
+    head, live, default, end, table = find_timeout(img, store)
+    if head is not None:
+        log.append(f"setup prompt already set on this unit: {live} s, left alone")
+        return
+    if GLOBAL_GUID not in table:
+        log.append("setup prompt left alone: the live store has no EFI global GUID")
+        return
+    entry = timeout_entry(table.index(GLOBAL_GUID), SETUP_PROMPT_SECONDS)
+    _, gtop = guid_table(img, s, e)
+    if gtop - end < len(entry) + FREE_RESERVE:
+        log.append(f"setup prompt left alone: only {gtop - end:#x} bytes free in "
+                   f"the live store")
+        return
+    here = img[end:end + len(entry)]
+    if (any(c != 0xFF and c != w for c, w in zip(here, entry))
+            or any(c != 0xFF for c in img[end + len(entry):gtop])):
+        log.append(f"setup prompt left alone: the free space at {end:#x} is not empty")
+        return
+    # The signature goes on last, so a write cut short leaves no half entry
+    # the firmware would take for a variable.
+    for k in range(4, len(entry)):
+        put(end + k, entry[k], is_extra=True)
+    for k in range(4):
+        put(end + k, entry[k], is_extra=True)
+        last.append(end + k)
+    counts["Timeout.added"] += 1
+    log.append(f"Timeout entry at {end:#x} in store {vo:#x}: setup prompt "
+               f"{'?' if default is None else default} -> {SETUP_PROMPT_SECONDS} s")
 
 
 def tpm_var_ranges(img, stores):
@@ -411,11 +526,19 @@ def dxe_volume_range(img):
     return best
 
 
-def compute_nvram_patch(data, keep_bios_lock=False, keep_pk=False):
+def compute_nvram_patch(data, keep_bios_lock=False, keep_pk=False, append=True):
     """Patch a dump's NVRAM in memory and return (image, patch, counts, log).
 
-    `patch` is a sorted list of (offset, old, new); every entry is a 1 -> 0 bit
-    change inside a live NVRAM store, so applying it needs no flash erase.
+    `patch` is a list of (offset, old, new) in offset order, except that a new
+    entry's signature comes last; every entry is a 1 -> 0 bit change inside a
+    live NVRAM store, so applying it needs no flash erase.
+
+    `append=False` leaves out the one new entry, the setup prompt, for a write
+    through the firmware's own window: the firmware writes a variable of its
+    own when that window is used (`Ep`), finds the new entry where its free
+    space should start, and rebuilds the store from the copy it took at boot.
+    Measured on K0008004: every byte of the fix gone ten seconds after it
+    verified.
     Every self-check runs here, and any failure raises SystemExit before a
     caller can write anything.
     """
@@ -427,7 +550,8 @@ def compute_nvram_patch(data, keep_bios_lock=False, keep_pk=False):
     stores = find_nvram_stores(img)
     tpm_ranges = tpm_var_ranges(img, stores)
 
-    stores, counts, log, touched = patch_nvram(img, keep_bios_lock, keep_pk)
+    stores, counts, log, touched, extra, last = patch_nvram(img, keep_bios_lock, keep_pk,
+                                                            append)
 
     # Only when NOTHING of any kind was found. 0.1.45 gave the caller a
     # careful path for a firmware that lays one kind of record out
@@ -469,7 +593,11 @@ def compute_nvram_patch(data, keep_bios_lock=False, keep_pk=False):
 
     log.append(f"TPM variables untouched ({len(tpm_ranges)} entries checked: {', '.join(TPM_VARS)})")
     log.append(f"NVRAM bytes changed: {len(diff)}")
-    return img, sorted((i, orig[i], img[i]) for i in diff), counts, log
+    counts["extra_bytes"] = len(diff & extra)
+    tail = [i for i in last if i in diff]
+    patch = sorted((i, orig[i], img[i]) for i in diff if i not in tail)
+    patch += [(i, orig[i], img[i]) for i in tail]
+    return img, patch, counts, log
 
 
 def compute_full_patch(data, keep_bios_lock=False, keep_pk=False, tools=None,

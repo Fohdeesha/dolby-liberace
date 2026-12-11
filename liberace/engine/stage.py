@@ -21,9 +21,9 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def compute_patch(image_bytes, keep_bios_lock=False, keep_pk=False):
+def compute_patch(image_bytes, keep_bios_lock=False, keep_pk=False, append=True):
     """(patched image, [(offset, old, new)], counts, log) for a dump."""
-    return biosfix.compute_nvram_patch(image_bytes, keep_bios_lock, keep_pk)
+    return biosfix.compute_nvram_patch(image_bytes, keep_bios_lock, keep_pk, append)
 
 
 # ------------------------------------------------------------------ on-hub

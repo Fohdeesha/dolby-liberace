@@ -2435,10 +2435,11 @@ class Job:
         return True
 
     # ---- 9. the patch ---------------------------------------------------
-    def phase_patch(self, data):
+    def phase_patch(self, data, append=False):
         self.step("working out the patch")
         img, patch, counts, lines = stage.compute_patch(
-            data, self.opt.keep_bios_lock, self.opt.keep_pk)
+            data, self.opt.keep_bios_lock, self.opt.keep_pk, append)
+        self.patch_appends = bool(counts.get("Timeout.added"))
         for line in lines:
             log.info(line)
         log.info("counts: %s" % json.dumps(counts, sort_keys=True))
@@ -2577,6 +2578,8 @@ class Job:
             return False
         log.ok("all %d byte changes are on the chip" % len(patch))
         self.nvram_written = True
+        if getattr(self, "patch_appends", False):
+            self.wrote_prompt = True
         self._report_state(back)
         stage.set_biosw(ctl, False)
         log.info("BIOSWE put back to 0")
@@ -2644,6 +2647,24 @@ class Job:
                 return ("this board's flash part is %d MiB and every offset "
                         "here is for a 16 MiB part" % (n >> 20))
         return None
+
+    def phase_setup_prompt(self, ctl, facts):
+        """Add the setup prompt's NVRAM entry, once flashrom can write it."""
+        if not can_append(facts, self.opt.writer):
+            log.warn("BIOS Lock is still on in hardware, so the %d s setup "
+                     "prompt was not added; running unlock again adds it"
+                     % biosfix.SETUP_PROMPT_SECONDS)
+            return True
+        self.step("adding the %d s setup prompt" % biosfix.SETUP_PROMPT_SECONDS)
+        # The pin first, while the chip and the firmware's copy of NVRAM
+        # agree, so the restart after this write comes back to Dolby OS.
+        self.pin_this_boot(ctl)
+        data, _ = stage.read_flash(ctl, self.st.file("before-prompt.bin"),
+                                   label="before-prompt")
+        img, patch = self.phase_patch(data, append=True)
+        if not patch:
+            return True
+        return self.phase_write(ctl, img, patch, facts)
 
     # ---- full mode: the DXE modules -------------------------------------
     def _no_full(self, why):
@@ -2779,7 +2800,8 @@ class Job:
             return None
         self.step("what this unit reports now")
         restore.print_stock_facts(facts,
-                                  bios_cntl=(self.facts or {}).get("bios_cntl"))
+                                  bios_cntl=(self.facts or {}).get("bios_cntl"),
+                                  later=not getattr(self, "wrote_prompt", False))
         self.st.set(stock_facts=facts)
         return facts
 
@@ -2796,10 +2818,22 @@ class Job:
         stop the browser starting an agent every few seconds for the rest of
         the run. (That churn used to kill the working agent; see
         `_orphan_agent`.)
+
+        A unit an earlier run unlocked has the lock off already, and is
+        restarted here only when this run has written its NVRAM: the boot
+        order after this is variable writes, and the firmware is still serving
+        the copy it took at boot (see `pin_this_boot`).
+
+        A unit whose out-of-box setup was never finished has it marked done
+        just before this restart, because the hub restarts itself for that
+        anyway. Left to the splash screen at the end, that restart came after
+        the run and took the app's URL and the USB boot it had just armed.
         """
-        if not facts.get("ble"):
+        written = getattr(self, "nvram_written", False)
+        setup = not self.unsafe and splash.setup_pending(self.host)
+        if not facts.get("ble") and not written and not setup:
             return facts
-        if "Setup" in (self.st.get("fix_missing") or []):
+        if facts.get("ble") and "Setup" in (self.st.get("fix_missing") or []):
             # A reboot cannot clear a lock that was never cleared in NVRAM,
             # and the register is the one thing here that does not depend on
             # the layout - so say it now rather than spend a reboot finding
@@ -2811,7 +2845,14 @@ class Job:
                 "fix could reach is applied and verified. Send this unit's own "
                 "dump - %s - and the offset for this firmware build can be "
                 "found in it." % self.st.get("backup"))
-        self.step("rebooting so BIOS Lock is off in hardware before %s is written" % what)
+        if facts.get("ble"):
+            self.step("rebooting so BIOS Lock is off in hardware before %s is "
+                      "written" % what)
+        elif written:
+            self.step("rebooting so the firmware reads the new settings before "
+                      "anything else is written")
+        else:
+            self.step("rebooting to finish this unit's out-of-box setup")
         # This is the first restart after the NVRAM fix, so it is the first
         # boot of this unit's life with Secure Boot off - which means it is
         # also the first boot on which an unsigned USB installer can start.
@@ -2829,6 +2870,13 @@ class Job:
         # `pin_this_boot`). `_unlock` does it before `phase_write`.
         self.pin_this_boot(ctl)
         self._arm_payload(ctl)
+        if setup:
+            if splash.finish_setup(self.host, self.st):
+                log.ok("marked this unit's out-of-box setup done, so its app "
+                       "runs after this restart")
+            else:
+                log.warn("this unit would not take %s = True; the splash "
+                         "screen at the end tries again" % splash.SETUP_DONE)
         since = time.time()
         if not self._restart(ctl):
             self.fail(
@@ -2898,7 +2946,8 @@ class Job:
             data, _ = stage.read_flash(ctl, self.st.file("after-reboot.bin"),
                                        label="after-reboot")
             _, patch, _, _ = stage.compute_patch(
-                data, self.opt.keep_bios_lock, self.opt.keep_pk)
+                data, self.opt.keep_bios_lock, self.opt.keep_pk,
+                getattr(self, "wrote_prompt", False))
         except Exception as e:
             log.warn("could not read the chip back after the restart (%s), so "
                      "nothing here can say whether the fix survived it" % e)
@@ -3682,7 +3731,13 @@ class Job:
             if facts.get("ble"):
                 self.pin_this_boot(ctl)
             data = self.phase_backup(ctl)
-            img, patch = self.phase_patch(data)
+            append = can_append(facts, self.opt.writer)
+            img, patch = self.phase_patch(data, append)
+            if not append:
+                log.info("the %d s setup prompt is a new NVRAM entry, which the "
+                         "firmware's own write window cannot take; it goes on "
+                         "after the restart, once BIOS Lock is off"
+                         % biosfix.SETUP_PROMPT_SECONDS)
             if self.opt.no_write:
                 self.step("stopping before the write")
                 log.info("patched image: %s" % self.st.get("patched"))
@@ -3723,6 +3778,9 @@ class Job:
             if done and wants:
                 facts = self.unlock_hardware(ctl, facts, " and ".join(wants))
 
+            if done and not append:
+                done = self.phase_setup_prompt(ctl, facts)
+
             if done and self.opt.mode == "full":
                 # "skipped" is a full mode this board cannot have, not a
                 # failure: the NVRAM fix is already written and verified, and
@@ -3733,6 +3791,11 @@ class Job:
 
             if done and self.opt.microcode:
                 done = self.phase_microcode(ctl, facts)
+
+            if done and getattr(self, "nvram_written", False):
+                facts = self.unlock_hardware(
+                    ctl, facts, "the boot order" if self.opt.boot_order
+                    else "anything else")
 
             if done and self.opt.boot_order:
                 # A convenience, and the last thing that happens: everything
@@ -4024,7 +4087,7 @@ class Job:
                 # of NVRAM still agree. After `phase_write` a variable write
                 # makes the firmware put that copy back over what was written.
                 self.pin_this_boot(ctl)
-                img, patch = self.phase_patch(data)
+                img, patch = self.phase_patch(data, append=False)
                 if patch and not self.phase_write(ctl, img, patch, facts):
                     self.fail("could not clear BIOS Lock, so the restore cannot write")
                 self.step("rebooting so the hardware picks the lock up")
@@ -4246,6 +4309,18 @@ def choose_writer(facts, want="auto"):
     if want != "auto":
         return want, None
     return ("spi" if locked else "flashrom"), None
+
+
+def can_append(facts, want="auto"):
+    """Can a write add a new NVRAM entry, rather than only clear bits?
+
+    Only where it reaches the chip directly. Through the firmware's own write
+    window the firmware writes a variable of its own and rebuilds the store
+    around the new entry from its boot-time copy.
+    """
+    if facts.get("ble") or facts.get("smm_bwp"):
+        return False
+    return choose_writer(facts, want)[0] in ("flashrom", "spi")
 
 
 def _switch_value(shown):
