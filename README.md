@@ -12,7 +12,7 @@ it. No more disassembly and BIOS SPI flashing required. These were [once popular
 - **Storage** 8 GB SanDisk eMMC on the board
 - **Free slots** one M.2 2242, NVMe works. The E-key and the mini-PCIe are taken by the Wi-Fi and the capture card
 - **Video out** 2x HDMI, 4K30 max
-- **Video in** 1x HDMI, 1080p30 max - AverMedia C353 capture card
+- **Video in** 1x HDMI, 1080p60 4:2:0 max - AverMedia C353 capture card
 - **Ports** three USB 3.0 plus a USB OTG port
 - **Power** 19V 2A on a standard 5.5x2.5mm locking barrel jack, 10w idle
 - **Also on board** Infineon SLB9665 TPM 2.0, IT8528 EC, 16 MB SPI flash
